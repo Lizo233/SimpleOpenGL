@@ -44,9 +44,10 @@ public:
         glfwSetMouseButtonCallback(window, &Controller::onMouseButton);
         glfwSetWindowFocusCallback(window, &Controller::onFocus);
 
-        // 默认捕获鼠标（FPS 手感）；Tab 可切换。
-        // 若窗口启动时没有焦点，先不捕获，等用户点一下窗口再说。
-        setCapture(glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0);
+        // 启动时一律不捕获鼠标、不抢焦点。
+        // 之前按「有焦点就捕获」会让程序一启动就把光标锁进窗口、强行把鼠标拽过去，
+        // 这对用户是侵入性的。改为必须由用户点击窗口后才进入捕获状态。
+        setCapture(false);
     }
 
     // 每帧调用：取走鼠标增量并清零

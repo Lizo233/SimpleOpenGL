@@ -144,10 +144,13 @@ static bool selfCheck(const std::vector<unsigned char>& rgb, int width, int heig
     const double coverage = 100.0 * nonBackground / (double)total;
 
     // 覆盖率下限由几何推导，而不是写死百分比：
-    // 立方体边长 1、位于距相机约 3.2 处，正面投影占画面比例 ≈ (1/可视高)×(1/可视宽)。
+    // 方块边长 1，顶点占据 [0,1]³，中心在 (0.5,0.5,0.5)；
+    // 自校验相机在 (0,0,3.2) 看向原点，故方块中心到相机距离 = |(0.5,0.5,3.2-0.5)|。
     // 可视高 = 2·d·tan(fovY/2)，可视宽 = 可视高·aspect。
-    // 这样换 FOV 或分辨率时判据自动跟随，不会像固定 5% 那样在 70° 下误判。
-    const double dist = 3.2;
+    // 这样换 FOV、分辨率或场景布局时判据自动跟随，不会像固定 5% 那样误判。
+    const glm::vec3 camPos(0.0f, 0.0f, 3.2f);
+    const glm::vec3 cubeCenter(0.5f, 0.5f, 0.5f);
+    const double dist = (double)glm::length(cubeCenter - camPos);
     const double tanHalf = std::tan(glm::radians(render::kFovYDegrees) * 0.5);
     const double viewH = 2.0 * dist * tanHalf;
     const double viewW = viewH * ((double)width / (double)height);
@@ -233,6 +236,9 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_SAMPLES, 4);
+    // 启动时不抢焦点：否则程序一开就把用户正在用的窗口顶掉，鼠标也会被拽走。
+    // 用户点一下窗口即可正常操作（见 input::Controller 的点击捕获）。
+    glfwWindowHint(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
     if (captureMode) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 
     const int kWidth = render::kWindowWidth;
@@ -286,6 +292,12 @@ int main(int argc, char** argv) {
         const GLint uModel = glGetUniformLocation(program, "uModel");
         const GLint uView = glGetUniformLocation(program, "uView");
         const GLint uProjection = glGetUniformLocation(program, "uProjection");
+        // 雾参数：自校验路径也用了同一个着色器，不设这些 uniform 会取到 0，
+        // 导致 fog = clamp((d-0)/0.001) 直接全雾、画面全黑
+        const GLint uFogColor = glGetUniformLocation(program, "uFogColor");
+        const GLint uFogStart = glGetUniformLocation(program, "uFogStart");
+        const GLint uFogEnd = glGetUniformLocation(program, "uFogEnd");
+        const GLint uEyePos = glGetUniformLocation(program, "uEyePos");
 
         bool pass = false;
         for (int frame = 0; frame < 5; ++frame) {
@@ -293,9 +305,17 @@ int main(int argc, char** argv) {
             glClearColor(0.08f, 0.10f, 0.14f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
+            // 顶点是 [0,1]³（一格），要绕自身中心转需先平移到中心再转回来，
+            // 最后整体放到相机前方。相机在 (0,0,3.2) 看向原点。
             glm::mat4 model(1.0f);
-            model = glm::rotate(model, glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-            model = glm::rotate(model, glm::radians(-25.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+            {
+                const glm::vec3 center(0.5f, 0.5f, 0.5f);
+                model = glm::translate(model, glm::vec3(0.0f, 0.0f, 0.0f));
+                model = glm::translate(model, center);
+                model = glm::rotate(model, glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+                model = glm::rotate(model, glm::radians(-25.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+                model = glm::translate(model, -center);
+            }
             const glm::mat4 view = glm::lookAt(glm::vec3(0.0f, 0.0f, 3.2f),
                                                glm::vec3(0.0f, 0.0f, 0.0f),
                                                glm::vec3(0.0f, 1.0f, 0.0f));
@@ -306,6 +326,13 @@ int main(int argc, char** argv) {
             glUniformMatrix4fv(uModel, 1, GL_FALSE, glm::value_ptr(model));
             glUniformMatrix4fv(uView, 1, GL_FALSE, glm::value_ptr(view));
             glUniformMatrix4fv(uProjection, 1, GL_FALSE, glm::value_ptr(projection));
+
+            // 雾：自校验场景把雾推到很远，等价于关闭，避免影响像素统计
+            const glm::vec3 fogColor(0.08f, 0.10f, 0.14f);
+            glUniform3fv(uFogColor, 1, glm::value_ptr(fogColor));
+            glUniform1f(uFogStart, 1.0e6f);
+            glUniform1f(uFogEnd, 1.0e6f + 1.0f);
+            glUniform3f(uEyePos, 0.0f, 0.0f, 3.2f);
             glBindVertexArray(vao);
             glDrawArrays(GL_TRIANGLES, 0, 36);
             glBindVertexArray(0);

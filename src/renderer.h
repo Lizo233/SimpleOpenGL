@@ -17,6 +17,8 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include "terrain.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -38,6 +40,10 @@ inline constexpr int   kWindowWidth  = 1920;
 inline constexpr int   kWindowHeight = 1080;
 inline constexpr float kFovYDegrees  = 60.0f;   // 垂直视场角
 
+// 距离雾：远处地面淡入天空色，避免地平线处无限延伸的格子感
+inline constexpr float kFogStart = 22.0f;
+inline constexpr float kFogEnd   = 30.0f;
+
 // PNG 编码回调：由外部注入（main.cpp 用 stb_image_write 实现）。
 // 参数：路径、宽、高、RGB 像素（行序已是左上原点）、每行字节数。
 // 返回 true 表示写盘成功。
@@ -51,6 +57,7 @@ layout (location = 0) in vec3 aPos;
 layout (location = 1) in vec3 aColor;
 
 out vec3 vColor;
+out vec3 vWorldPos;
 
 uniform mat4 uModel;
 uniform mat4 uView;
@@ -59,71 +66,86 @@ uniform mat4 uProjection;
 void main()
 {
     vColor = aColor;
-    gl_Position = uProjection * uView * uModel * vec4(aPos, 1.0);
+    vec4 world = uModel * vec4(aPos, 1.0);
+    vWorldPos = world.xyz;
+    gl_Position = uProjection * uView * world;
 }
 )GLSL";
 
 inline const char* kFragmentShader = R"GLSL(
 #version 330 core
 in vec3 vColor;
+in vec3 vWorldPos;
 out vec4 FragColor;
+
+uniform vec3  uFogColor;
+uniform float uFogStart;
+uniform float uFogEnd;
+uniform vec3  uEyePos;
 
 void main()
 {
-    FragColor = vec4(vColor, 1.0);
+    // 距离雾：让远处地面自然淡入天空色，避免地平线处无限延伸的格子感
+    float d = length(uEyePos - vWorldPos);
+    float fog = clamp((d - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
+    FragColor = vec4(mix(vColor, uFogColor, fog), 1.0);
 }
 )GLSL";
 
-// ---------------- 立方体几何 ----------------
-// 36 个顶点，每顶点 6 个 float：位置 xyz + 颜色 rgb
+// ---------------- 方块几何 ----------------
+// 36 个顶点，每顶点 6 个 float：位置 xyz + 颜色 rgb。
+//
+// 顶点范围是 [0,1]³ 而不是以原点为中心的 [-0.5,0.5]³：
+// 方块占据「一格」的世界坐标区间，与地形网格（terrain 的整数格）对齐。
+// 这样放置方块时直接 translate 到整数坐标即可，不需要额外的 +0.5 偏移。
 inline const float kCubeVertices[] = {
     // 前面 (+Z)  红
-    -0.5f, -0.5f,  0.5f,  1.0f, 0.0f, 0.0f,
-     0.5f, -0.5f,  0.5f,  1.0f, 0.0f, 0.0f,
-     0.5f,  0.5f,  0.5f,  1.0f, 0.0f, 0.0f,
-     0.5f,  0.5f,  0.5f,  1.0f, 0.0f, 0.0f,
-    -0.5f,  0.5f,  0.5f,  1.0f, 0.0f, 0.0f,
-    -0.5f, -0.5f,  0.5f,  1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f,
+    1.0f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f,
+    1.0f, 1.0f, 1.0f,  1.0f, 0.0f, 0.0f,
+    1.0f, 1.0f, 1.0f,  1.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 1.0f,  1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f,
 
     // 后面 (-Z)  绿
-    -0.5f, -0.5f, -0.5f,  0.0f, 1.0f, 0.0f,
-    -0.5f,  0.5f, -0.5f,  0.0f, 1.0f, 0.0f,
-     0.5f,  0.5f, -0.5f,  0.0f, 1.0f, 0.0f,
-     0.5f,  0.5f, -0.5f,  0.0f, 1.0f, 0.0f,
-     0.5f, -0.5f, -0.5f,  0.0f, 1.0f, 0.0f,
-    -0.5f, -0.5f, -0.5f,  0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+    0.0f, 1.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+    1.0f, 1.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+    1.0f, 1.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+    1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
 
     // 左面 (-X)  蓝
-    -0.5f, -0.5f, -0.5f,  0.0f, 0.0f, 1.0f,
-    -0.5f, -0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
-    -0.5f,  0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
-    -0.5f,  0.5f,  0.5f,  0.0f, 0.0f, 1.0f,
-    -0.5f,  0.5f, -0.5f,  0.0f, 0.0f, 1.0f,
-    -0.5f, -0.5f, -0.5f,  0.0f, 0.0f, 1.0f,
+    0.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,
+    0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f,
+    0.0f, 1.0f, 1.0f,  0.0f, 0.0f, 1.0f,
+    0.0f, 1.0f, 1.0f,  0.0f, 0.0f, 1.0f,
+    0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f,
+    0.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,
 
     // 右面 (+X)  黄
-     0.5f, -0.5f, -0.5f,  1.0f, 1.0f, 0.0f,
-     0.5f,  0.5f, -0.5f,  1.0f, 1.0f, 0.0f,
-     0.5f,  0.5f,  0.5f,  1.0f, 1.0f, 0.0f,
-     0.5f,  0.5f,  0.5f,  1.0f, 1.0f, 0.0f,
-     0.5f, -0.5f,  0.5f,  1.0f, 1.0f, 0.0f,
-     0.5f, -0.5f, -0.5f,  1.0f, 1.0f, 0.0f,
+    1.0f, 0.0f, 0.0f,  1.0f, 1.0f, 0.0f,
+    1.0f, 1.0f, 0.0f,  1.0f, 1.0f, 0.0f,
+    1.0f, 1.0f, 1.0f,  1.0f, 1.0f, 0.0f,
+    1.0f, 1.0f, 1.0f,  1.0f, 1.0f, 0.0f,
+    1.0f, 0.0f, 1.0f,  1.0f, 1.0f, 0.0f,
+    1.0f, 0.0f, 0.0f,  1.0f, 1.0f, 0.0f,
 
     // 底面 (-Y)  青
-    -0.5f, -0.5f, -0.5f,  0.0f, 1.0f, 1.0f,
-     0.5f, -0.5f, -0.5f,  0.0f, 1.0f, 1.0f,
-     0.5f, -0.5f,  0.5f,  0.0f, 1.0f, 1.0f,
-     0.5f, -0.5f,  0.5f,  0.0f, 1.0f, 1.0f,
-    -0.5f, -0.5f,  0.5f,  0.0f, 1.0f, 1.0f,
-    -0.5f, -0.5f, -0.5f,  0.0f, 1.0f, 1.0f,
+    0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 1.0f,
+    1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 1.0f,
+    1.0f, 0.0f, 1.0f,  0.0f, 1.0f, 1.0f,
+    1.0f, 0.0f, 1.0f,  0.0f, 1.0f, 1.0f,
+    0.0f, 0.0f, 1.0f,  0.0f, 1.0f, 1.0f,
+    0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 1.0f,
 
     // 顶面 (+Y)  品红
-    -0.5f,  0.5f, -0.5f,  1.0f, 0.0f, 1.0f,
-    -0.5f,  0.5f,  0.5f,  1.0f, 0.0f, 1.0f,
-     0.5f,  0.5f,  0.5f,  1.0f, 0.0f, 1.0f,
-     0.5f,  0.5f,  0.5f,  1.0f, 0.0f, 1.0f,
-     0.5f,  0.5f, -0.5f,  1.0f, 0.0f, 1.0f,
-    -0.5f,  0.5f, -0.5f,  1.0f, 0.0f, 1.0f,
+    0.0f, 1.0f, 0.0f,  1.0f, 0.0f, 1.0f,
+    0.0f, 1.0f, 1.0f,  1.0f, 0.0f, 1.0f,
+    1.0f, 1.0f, 1.0f,  1.0f, 0.0f, 1.0f,
+    1.0f, 1.0f, 1.0f,  1.0f, 0.0f, 1.0f,
+    1.0f, 1.0f, 0.0f,  1.0f, 0.0f, 1.0f,
+    0.0f, 1.0f, 0.0f,  1.0f, 0.0f, 1.0f,
 };
 
 // ---------------- 着色器编译工具 ----------------
@@ -175,9 +197,10 @@ struct CameraState {
     float yaw = 0.0f;
     float pitch = 0.0f;
     float roll = 0.0f;
+    // 站在地面原点、眼高 1.6，视线朝 -Z（正对远处的立方体）
     float x = 0.0f;
-    float y = 0.0f;
-    float z = 3.2f;
+    float y = terrain::kGroundY + terrain::kEyeHeight;
+    float z = 0.0f;
 };
 
 // ---------------- 截图请求 / 结果 ----------------
@@ -456,18 +479,50 @@ private:
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindVertexArray(0);
 
+        // ---------------- 草方块地面 ----------------
+        {
+            constexpr GLsizei gStride = 6 * sizeof(float);
+            const std::vector<float> ground = terrain::buildGroundVertices();
+            groundVertexCount_ = (GLsizei)(ground.size() / 6);
+
+            glGenVertexArrays(1, &groundVao_);
+            glGenBuffers(1, &groundVbo_);
+            glBindVertexArray(groundVao_);
+            glBindBuffer(GL_ARRAY_BUFFER, groundVbo_);
+            glBufferData(GL_ARRAY_BUFFER,
+                         (GLsizeiptr)(ground.size() * sizeof(float)),
+                         ground.data(), GL_STATIC_DRAW);
+
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, gStride, (void*)0);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, gStride, (void*)(3 * sizeof(float)));
+            glEnableVertexAttribArray(1);
+
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glBindVertexArray(0);
+
+            std::printf("[renderer] 地面：%d 方块/边，%d 顶点\n",
+                        terrain::kGroundSize, (int)groundVertexCount_);
+        }
+
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_MULTISAMPLE);
 
         uModel_ = glGetUniformLocation(program_, "uModel");
         uView_ = glGetUniformLocation(program_, "uView");
         uProjection_ = glGetUniformLocation(program_, "uProjection");
+        uFogColor_ = glGetUniformLocation(program_, "uFogColor");
+        uFogStart_ = glGetUniformLocation(program_, "uFogStart");
+        uFogEnd_ = glGetUniformLocation(program_, "uFogEnd");
+        uEyePos_ = glGetUniformLocation(program_, "uEyePos");
         return true;
     }
 
     void destroyGl() {
         if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
         if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
+        if (groundVao_) { glDeleteVertexArrays(1, &groundVao_); groundVao_ = 0; }
+        if (groundVbo_) { glDeleteBuffers(1, &groundVbo_); groundVbo_ = 0; }
         if (program_) { glDeleteProgram(program_); program_ = 0; }
     }
 
@@ -501,11 +556,22 @@ private:
         const float aspect = (float)fbw / (float)fbh;
 
         glm::mat4 model = glm::mat4(1.0f);
+        // 顶点是 [0,1]³（一格）。要让它「站在地面上」就 translate 到
+        // (x, kGroundY, z)，这样它自然占据 y=kGroundY..kGroundY+1，底面贴地。
+        // 位置：相机正前方 7 格。
+        model = glm::translate(model, glm::vec3(0.0f, terrain::kGroundY, -7.0f));
         if (fixedView_) {
+            // 自校验用固定斜视角：绕方块自身中心转，需要先平移到中心再转回来
+            const glm::vec3 c(0.5f, 0.5f, 0.5f);
+            model = glm::translate(model, c);
             model = glm::rotate(model, glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
             model = glm::rotate(model, glm::radians(-25.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+            model = glm::translate(model, -c);
         } else {
+            const glm::vec3 c(0.5f, 0.5f, 0.5f);
+            model = glm::translate(model, c);
             model = glm::rotate(model, glm::radians(spinAngle), glm::vec3(0.5f, 1.0f, 0.0f));
+            model = glm::translate(model, -c);
         }
 
         glm::mat4 view = glm::mat4(1.0f);
@@ -530,6 +596,24 @@ private:
         glUniformMatrix4fv(uView_, 1, GL_FALSE, glm::value_ptr(view));
         glUniformMatrix4fv(uProjection_, 1, GL_FALSE, glm::value_ptr(projection));
 
+        // 雾参数：雾色与清屏色一致，远处地面才能自然融入天空
+        const glm::vec3 fogColor(0.08f, 0.10f, 0.14f);
+        glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
+        glUniform1f(uFogStart_, kFogStart);
+        glUniform1f(uFogEnd_, kFogEnd);
+        glUniform3f(uEyePos_, cam.x, cam.y, cam.z);
+
+        // 先画地面（单位矩阵，顶点已是世界坐标）
+        if (groundVertexCount_ > 0) {
+            const glm::mat4 identity(1.0f);
+            glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(identity));
+            glBindVertexArray(groundVao_);
+            glDrawArrays(GL_TRIANGLES, 0, groundVertexCount_);
+            glBindVertexArray(0);
+        }
+
+        // 再画立方体
+        glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
         glBindVertexArray(vao_);
         glDrawArrays(GL_TRIANGLES, 0, 36);
         glBindVertexArray(0);
@@ -631,9 +715,16 @@ private:
     GLuint program_ = 0;
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
+    GLuint groundVao_ = 0;
+    GLuint groundVbo_ = 0;
+    GLsizei groundVertexCount_ = 0;
     GLint uModel_ = -1;
     GLuint uView_ = 0;
     GLuint uProjection_ = 0;
+    GLint uFogColor_ = -1;
+    GLint uFogStart_ = -1;
+    GLint uFogEnd_ = -1;
+    GLint uEyePos_ = -1;
 };
 
 } // namespace render
