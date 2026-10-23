@@ -1,0 +1,26 @@
+# 构建产物
+build/
+out/
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.lib
+!libs/*.lib
+
+# 运行时产物
+control/
+shots/
+log/
+*.log
+
+# 自校验输出
+output.png
+
+# 复制到运行目录的 DLL（源在 libs/）
+/glfw3.dll
+
+# IDE
+.vs/
+CMakeSettings.json
+CMakeUserPresets.json

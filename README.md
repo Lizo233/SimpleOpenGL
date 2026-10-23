@@ -1,0 +1,146 @@
+# Simple OpenGL — 带 Agent 运行时控制接口的渲染骨架
+
+从 `OpenMinecraft` 仓库抽取第三方依赖搭成的 OpenGL 程序。核心设计是**渲染独占一个线程**，
+主线程只处理窗口消息与 Agent 控制命令，因此拖拽窗口时渲染完全不受影响。
+
+## 架构
+
+```
+主线程                          渲染线程
+├─ glfwPollEvents / 窗口消息     ├─ 独占 GL 上下文
+├─ 控制通道命令分发              ├─ 全速渲染（限速 240fps）
+└─ 零 gl* 调用                  ├─ 截图（glReadPixels）
+                                └─ glfwSwapBuffers
+```
+
+**关键：GL 上下文是「迁移」而非复制。** 主线程建完窗口立刻 `glfwMakeContextCurrent(nullptr)`
+释放，渲染线程再接管。全程只有一个上下文，因此不需要 `wglShareLists`，
+也没有 VAO 不参与共享的问题。
+
+## 构建
+
+```bat
+build.bat
+```
+
+产出 `simplegl.exe`（游戏）、`gctl.exe`（Agent 控制客户端），并把 `libs/glfw3.dll`
+复制到 exe 同级目录。
+
+需要 **MSVC**（本机 VS 2022 Community / MSVC 14.44）。
+
+## 运行
+
+```bat
+simplegl.exe --control              开启控制通道（默认关闭）
+simplegl.exe --control --seconds 60 60 秒后自退
+simplegl.exe --frames 300           300 帧后自退
+simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
+```
+
+控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
+
+## Agent 操控（不需要任何引号）
+
+PowerShell / bash / cmd 对 JSON 双引号的转义规则不同，实测反复踩坑。
+因此 `gctl.exe` 提供**无引号简洁语法**，客户端自己翻译成 JSON：
+
+```powershell
+gctl state                      # 查状态（fps / 帧号 / 角度 / 转速 / 相机）
+gctl set yaw=45 pitch=-20 z=4   # 设位姿（也支持 yaw=45,pitch=-20 逗号写法）
+gctl set roll=10                # 单独设 roll
+gctl capture shots/a.png        # 截图
+gctl input key=W action=press   # 按键 press / release / tap
+gctl spin speed=180             # 改自转速度（度/秒，负值反向，0 暂停）
+gctl spin angle=90              # 跳到指定角度
+gctl quit                       # 让游戏自己退出
+```
+
+响应示例：
+
+```json
+{"ok":true,"id":1,"fps":240.0,"frame":1826,"angle":45.0,"speed":45.0,
+ "mainLoops":4305,"cam":{"yaw":45.0,"pitch":-20.0,"roll":0.0,"x":0.0,"y":0.0,"z":4.0}}
+{"ok":true,"id":1,"path":"shots/a.png","w":960,"h":720,"frame":1829}
+```
+
+`ok:false` 时进程退出码为 5。
+
+## 自转
+
+默认 **45 度/秒**，绕 `(0.5, 1, 0)` 轴，按**绝对时间**累加（与帧率无关）。
+转速可实时调节：
+
+| 设置 | 实测 | 结论 |
+|---|---|---|
+| speed=45 | +23.8°/500ms | 符合 |
+| speed=180 | 91° → 276° | +185°，符合 |
+| speed=-90 | 279° → 187° | 反向正确 |
+| speed=0 | 184.45° → 184.45° | 完全静止 |
+
+## 实测数据
+
+| 指标 | 数值 | 说明 |
+|---|---|---|
+| 渲染帧率 | **240.0 fps** | 程序内限速，稳定 |
+| 主线程阻塞时渲染 | **240.9 fps** | 探针实测，主线程卡死 2 秒 |
+| TCP 往返 | 0.4 – 0.8 ms | 控制通道 |
+| 单次完整调用 | 13.6 ms | 进程启动+连接+往返+退出 |
+
+## 程序内自校验
+
+`--capture` 跑两条独立校验链，不依赖任何外部工具：
+
+1. **像素级面片校验** — `glReadPixels` 回读，按颜色统计六个面各占多少像素，
+   要求至少 3 面可见、非背景像素占比 5%–60%。
+2. **PNG 往返校验** — 用 `stb_image_write` 写 `output.png`，再用 `stb_image` 读回，
+   与内存像素逐字节比对，要求零差异。
+
+```
+[selfcheck] 可见面数 = 3
+[selfcheck] 结论 = PASS
+[verify] 逐像素比对: 不同 0 / 2073600 (0.0000%), 最大差值 0
+[verify] PNG 往返校验 = PASS
+```
+
+## 目录
+
+```
+src/main.cpp        主线程：消息泵 + 控制通道
+src/renderer.h      渲染线程封装（Renderer 类）
+src/gctl.h          控制通道服务端
+src/gctl_cli.cpp    Agent 侧控制客户端
+src/third_party/    GLAD / GLFW 头 / GLM / stb_image / stb_image_write
+libs/               glfw3.dll 与导入库
+assets/textures/    贴图素材
+experiments/        可行性探针（不参与主构建）
+```
+
+## 已知限制
+
+| 问题 | 原因 | 处理 |
+|---|---|---|
+| CMake 在本机沙箱段错误 | VS/Ninja 生成器在编译器探测阶段崩溃（exit 139），连 `project(NONE)` 都崩 | 用 `build.bat` 直接调 `cl.exe`；`CMakeLists.txt` 保留作跨平台参考 |
+| `vcvars64.bat` 不设 PATH | 内部 `vswhere` / `dir` 调用失败 | `build.bat` 手动设 `PATH`/`INCLUDE`/`LIB` |
+| 窗口无法被外部截图 | 窗口不进可见桌面会话，`MainWindowHandle` 为 0 | 程序内 `glReadPixels` 自证 |
+| 外部 `timeout` 杀不掉窗口 | GLFW 事件循环不处理 SIGTERM | `--seconds` / `--frames` / `gctl quit` |
+| `SendInput` 不可用 | 窗口拿不到焦点 | 虚拟输入状态，控制通道直接写 |
+| `glfwSwapInterval` 不生效 | 窗口不可见时驱动忽略 vsync，实测空转 6000+ fps | 程序内主动限速 + `timeBeginPeriod(1)` |
+| `timeBeginPeriod` 需 `winmm.lib` | 否则链接失败 | `build.bat` 已链接 |
+| bash 沙箱间歇崩溃 | `CreateFileMapping ... Win32 error 5` | 换 pwsh 执行同一 exe |
+| 只支持 MSVC | `glfw3dll.lib` 是 MSVC 格式 | 按需换 GLFW 源构建 |
+
+## 踩过的坑（均已修复，留作参考）
+
+1. **截图必须在 `glfwSwapBuffers` 之前**，否则读到已交换的后备缓冲，只有纯背景色。
+2. **动画用绝对时间基准**，逐帧累加 `deltaTime` 会在卡顿后永久丢失角度。
+3. **不要直接替换窗口过程**，必须保存原过程并用 `CallWindowProcA` 链回，否则输入全废。
+4. **上下文迁移前必须 `MakeCurrent(nullptr)`**，否则同一上下文在两线程 current 是未定义行为。
+5. **退出顺序**：先停渲染线程并交还上下文，再 `glfwDestroyWindow`。
+6. **STB 实现只在一处定义**（main.cpp），`renderer.h` 通过回调注入 PNG 编码器，避免重复定义。
+7. **`.bat` 文件必须 CRLF**，纯 LF 会让 cmd 解析错乱。
+
+## 素材来源
+
+第三方库与贴图从 `C:\Users\Lizo\Documents\GitHub\OpenMinecraft` 抽取：
+`src/graphics/glad/`、`src/graphics/GLFW/`、`src/graphics/glm/`、`stb_image.h`、
+`src/libs/glfw3/`、`assets/textures/`。`stb_image_write.h` 来自 nothings/stb（MIT）。

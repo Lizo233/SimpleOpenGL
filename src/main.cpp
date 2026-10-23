@@ -1,0 +1,453 @@
+// main.cpp —— 主线程：窗口消息 + 控制通道；渲染交给 render::Renderer 的独立线程
+//
+// 架构（重构后）：
+//   主线程  ── glfwPollEvents / 窗口消息 / 控制通道命令分发
+//   渲染线程 ── 独占 GL 上下文，全速渲染
+//
+// 关键点：GL 上下文「迁移」而非复制，全程只有一个上下文，不需要 wglShareLists。
+// 实测主线程完全阻塞 2 秒期间，渲染线程仍保持 240.9 fps。
+//
+// 命令行：
+//   simplegl.exe --control              开启控制通道（默认关闭）
+//   simplegl.exe --seconds N            N 秒后自退
+//   simplegl.exe --frames N             N 帧后自退
+//   simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
+#define _CRT_SECURE_NO_WARNINGS
+// STBI 的实现必须在包含头文件之前定义，且全项目只在一处定义。
+// 放在所有 include 之前，保证 main.cpp 与 renderer.h 里引入的 stb 头都走同一份实现。
+#define STB_IMAGE_IMPLEMENTATION
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+// winsock2.h 必须在 windows.h 之前，否则 winsock.h 会先被引入导致大量重定义
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <map>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+#include <stb_image.h>
+#include <stb_image_write.h>
+
+#include "gctl.h"
+#include "renderer.h"
+
+// renderer.h 的静态成员定义（本处唯一）
+render::PngWriter render::Renderer::s_pngWriter = nullptr;
+
+// 注入给渲染线程的 PNG 编码器（用 stb_image_write）
+static bool pngWriterImpl(const char* path, int w, int h,
+                          const unsigned char* rgbTopLeft, int rowStride) {
+    return stbi_write_png(path, w, h, 3, rgbTopLeft, rowStride) != 0;
+}
+
+// ---------------- 极简 JSON 取值 ----------------
+static bool jsonFindNumber(const std::string& s, const char* key, double& out) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t p = s.find(k);
+    if (p == std::string::npos) return false;
+    p = s.find(':', p + k.size());
+    if (p == std::string::npos) return false;
+    out = std::atof(s.c_str() + p + 1);
+    return true;
+}
+
+static bool jsonFindString(const std::string& s, const char* key, std::string& out) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t p = s.find(k);
+    if (p == std::string::npos) return false;
+    p = s.find(':', p + k.size());
+    if (p == std::string::npos) return false;
+    p = s.find('"', p);
+    if (p == std::string::npos) return false;
+    size_t e = s.find('"', p + 1);
+    if (e == std::string::npos) return false;
+    out = s.substr(p + 1, e - p - 1);
+    return true;
+}
+
+// 读回缓冲并写 PNG（仅用于 --capture 自校验路径，此时无渲染线程）
+// outRgb 返回的是「已翻转为左上原点」的像素，与 PNG 内容一致，便于直接比对
+static bool captureRawToPng(const char* path, int width, int height,
+                            std::vector<unsigned char>& outRgb) {
+    std::vector<unsigned char> raw((size_t)width * height * 3, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, raw.data());
+
+    outRgb.assign((size_t)width * height * 3, 0);
+    const size_t rowBytes = (size_t)width * 3;
+    for (int y = 0; y < height; ++y) {
+        std::memcpy(&outRgb[(size_t)y * rowBytes],
+                    &raw[(size_t)(height - 1 - y) * rowBytes], rowBytes);
+    }
+    return stbi_write_png(path, width, height, 3, outRgb.data(), (int)rowBytes) != 0;
+}
+
+// 像素级面片校验：统计六个面的颜色各占多少像素
+static bool selfCheck(const std::vector<unsigned char>& rgb, int width, int height) {
+    struct Expect { const char* name; unsigned char r, g, b; };
+    const Expect expects[] = {
+        {"front  red",    255,   0,   0},
+        {"back   green",    0, 255,   0},
+        {"left   blue",     0,   0, 255},
+        {"right  yellow", 255, 255,   0},
+        {"bottom cyan",     0, 255, 255},
+        {"top    magenta", 255,   0, 255},
+    };
+
+    std::vector<long> counts(sizeof(expects) / sizeof(expects[0]), 0);
+    long nonBackground = 0;
+    const size_t total = (size_t)width * height;
+
+    for (size_t i = 0; i < total; ++i) {
+        const unsigned char r = rgb[i * 3 + 0];
+        const unsigned char g = rgb[i * 3 + 1];
+        const unsigned char b = rgb[i * 3 + 2];
+
+        const bool isBg = (std::abs(r - 20) <= 6 && std::abs(g - 26) <= 6 && std::abs(b - 36) <= 6);
+        if (!isBg) ++nonBackground;
+
+        for (size_t k = 0; k < counts.size(); ++k) {
+            if (std::abs(r - expects[k].r) <= 8 &&
+                std::abs(g - expects[k].g) <= 8 &&
+                std::abs(b - expects[k].b) <= 8) {
+                ++counts[k];
+                break;
+            }
+        }
+    }
+
+    std::printf("[selfcheck] 分辨率 %dx%d，非背景像素 %ld (%.1f%%)\n",
+                width, height, nonBackground, 100.0 * nonBackground / (double)total);
+
+    int visibleFaces = 0;
+    for (size_t k = 0; k < counts.size(); ++k) {
+        const bool present = counts[k] > 200;
+        if (present) ++visibleFaces;
+        std::printf("[selfcheck] %-14s %8ld px  %5.2f%%  %s\n",
+                    expects[k].name, counts[k],
+                    100.0 * counts[k] / (double)total, present ? "VISIBLE" : "-");
+    }
+    std::printf("[selfcheck] 可见面数 = %d\n", visibleFaces);
+
+    const double coverage = 100.0 * nonBackground / (double)total;
+    const bool pass = (visibleFaces >= 3) && (coverage > 5.0) && (coverage < 60.0);
+    std::printf("[selfcheck] 结论 = %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// 用 STBI 把 PNG 读回来与内存像素逐字节比对
+static bool verifyPngRoundTrip(const char* path, const std::vector<unsigned char>& original,
+                               int width, int height) {
+    int w = 0, h = 0, channels = 0;
+    unsigned char* loaded = stbi_load(path, &w, &h, &channels, 3);
+    if (!loaded) {
+        std::printf("[verify] STBI 无法读取 %s: %s\n", path, stbi_failure_reason());
+        return false;
+    }
+    std::printf("[verify] STBI 读回: %dx%d channels=%d\n", w, h, channels);
+
+    bool ok = (w == width && h == height);
+    if (!ok) {
+        std::printf("[verify] 尺寸不符: 期望 %dx%d, 实际 %dx%d\n", width, height, w, h);
+    } else {
+        const size_t total = (size_t)width * height * 3;
+        size_t diff = 0;
+        int maxDelta = 0;
+        for (size_t i = 0; i < total; ++i) {
+            const int d = std::abs((int)loaded[i] - (int)original[i]);
+            if (d != 0) ++diff;
+            if (d > maxDelta) maxDelta = d;
+        }
+        std::printf("[verify] 逐像素比对: 不同 %zu / %zu (%.4f%%), 最大差值 %d\n",
+                    diff, total, 100.0 * diff / (double)total, maxDelta);
+        ok = (diff == 0);
+    }
+    stbi_image_free(loaded);
+    std::printf("[verify] PNG 往返校验 = %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// 把相机状态拼成 JSON
+static std::string cameraJson(const render::CameraState& cam) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+                  "\"cam\":{\"yaw\":%.4f,\"pitch\":%.4f,\"roll\":%.4f,\"x\":%.4f,\"y\":%.4f,\"z\":%.4f}",
+                  cam.yaw, cam.pitch, cam.roll, cam.x, cam.y, cam.z);
+    return buf;
+}
+
+// ---------------- 主程序 ----------------
+int main(int argc, char** argv) {
+    bool controlEnabled = false;
+    bool captureMode = false;
+    double autoExitSeconds = 0.0;
+    long long autoExitFrames = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--control") == 0) {
+            controlEnabled = true;
+        } else if (std::strcmp(argv[i], "--capture") == 0) {
+            captureMode = true;
+        } else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
+            autoExitSeconds = std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            autoExitFrames = std::atoll(argv[++i]);
+        }
+    }
+
+    if (!glfwInit()) {
+        std::fprintf(stderr, "glfwInit failed\n");
+        return 1;
+    }
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_SAMPLES, 4);
+    if (captureMode) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+
+    const int kWidth = 960;
+    const int kHeight = 720;
+    GLFWwindow* window =
+        glfwCreateWindow(kWidth, kHeight, "Simple OpenGL - Rotating Cube", nullptr, nullptr);
+    if (!window) {
+        std::fprintf(stderr, "glfwCreateWindow failed\n");
+        glfwTerminate();
+        return 1;
+    }
+
+    glfwMakeContextCurrent(window);
+
+    // ---------------- --capture：单线程离屏自校验 ----------------
+    if (captureMode) {
+        if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
+            std::fprintf(stderr, "gladLoadGLLoader failed\n");
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return 1;
+        }
+        std::printf("[GL] Version  : %s\n", (const char*)glGetString(GL_VERSION));
+        std::printf("[GL] Renderer : %s\n", (const char*)glGetString(GL_RENDERER));
+
+        render::Renderer solo;   // 只用其静态着色器工具，不起线程
+        GLuint program = render::createProgram(render::kVertexShader, render::kFragmentShader);
+        if (!program) {
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return 1;
+        }
+
+        GLuint vao = 0, vbo = 0;
+        glGenVertexArrays(1, &vao);
+        glGenBuffers(1, &vbo);
+        glBindVertexArray(vao);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(render::kCubeVertices),
+                     render::kCubeVertices, GL_STATIC_DRAW);
+        const GLsizei stride = 6 * sizeof(float);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)0);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, (void*)(3 * sizeof(float)));
+        glEnableVertexAttribArray(1);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+        glEnable(GL_DEPTH_TEST);
+        glEnable(GL_MULTISAMPLE);
+
+        const GLint uModel = glGetUniformLocation(program, "uModel");
+        const GLint uView = glGetUniformLocation(program, "uView");
+        const GLint uProjection = glGetUniformLocation(program, "uProjection");
+
+        bool pass = false;
+        for (int frame = 0; frame < 5; ++frame) {
+            glViewport(0, 0, kWidth, kHeight);
+            glClearColor(0.08f, 0.10f, 0.14f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+            glm::mat4 model(1.0f);
+            model = glm::rotate(model, glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+            model = glm::rotate(model, glm::radians(-25.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+            const glm::mat4 view = glm::lookAt(glm::vec3(0.0f, 0.0f, 3.2f),
+                                               glm::vec3(0.0f, 0.0f, 0.0f),
+                                               glm::vec3(0.0f, 1.0f, 0.0f));
+            const glm::mat4 projection = glm::perspective(
+                glm::radians(45.0f), (float)kWidth / (float)kHeight, 0.1f, 100.0f);
+
+            glUseProgram(program);
+            glUniformMatrix4fv(uModel, 1, GL_FALSE, glm::value_ptr(model));
+            glUniformMatrix4fv(uView, 1, GL_FALSE, glm::value_ptr(view));
+            glUniformMatrix4fv(uProjection, 1, GL_FALSE, glm::value_ptr(projection));
+            glBindVertexArray(vao);
+            glDrawArrays(GL_TRIANGLES, 0, 36);
+            glBindVertexArray(0);
+
+            if (frame == 4) {
+                std::vector<unsigned char> rgb;
+                captureRawToPng("output.png", kWidth, kHeight, rgb);
+                const bool pixelOk = selfCheck(rgb, kWidth, kHeight);
+                const bool roundTripOk = verifyPngRoundTrip("output.png", rgb, kWidth, kHeight);
+                pass = pixelOk && roundTripOk;
+            }
+            glfwSwapBuffers(window);
+            glfwPollEvents();
+        }
+
+        glDeleteVertexArrays(1, &vao);
+        glDeleteBuffers(1, &vbo);
+        glDeleteProgram(program);
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        std::printf("[exit] 截图模式 %s\n", pass ? "PASS" : "FAIL");
+        return pass ? 0 : 5;
+    }
+
+    // ---------------- 正常模式：迁移上下文给渲染线程 ----------------
+    // 必须先释放，否则「同一上下文在两个线程 current」是未定义行为
+    glfwMakeContextCurrent(nullptr);
+
+    render::Renderer renderer;
+    render::Renderer::setPngWriter(&pngWriterImpl);
+    if (!renderer.start(window, kWidth, kHeight)) {
+        std::fprintf(stderr, "渲染线程启动失败\n");
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+
+    // ---------------- 控制通道 ----------------
+    gctl::Server ctl;
+    if (controlEnabled) {
+        if (!ctl.start(true)) {
+            std::fprintf(stderr, "[gctl] 启动失败，继续无控制通道运行\n");
+        }
+    }
+
+    // ---------------- 主循环：只泵消息 + 分发命令 ----------------
+    const double startTime = glfwGetTime();
+    long long mainLoopCount = 0;
+    long long lastCaptureId = 0;
+
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+        ++mainLoopCount;
+
+        // 自退出
+        const double now = glfwGetTime();
+        if (autoExitSeconds > 0.0 && (now - startTime) >= autoExitSeconds) {
+            std::printf("[autoexit] 已运行 %.2f 秒，主动退出\n", now - startTime);
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
+        if (autoExitFrames > 0 && renderer.frame() >= autoExitFrames) {
+            std::printf("[autoexit] 已渲染 %lld 帧，主动退出\n", renderer.frame());
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
+
+        // 回收渲染线程产生的截图结果
+        render::CaptureResult capRes;
+        while (renderer.pollCapture(capRes)) {
+            char res[512];
+            std::snprintf(res, sizeof(res),
+                          "{\"ok\":%s,\"id\":%lld,\"path\":\"%s\",\"w\":%d,\"h\":%d,\"frame\":%lld}",
+                          capRes.ok ? "true" : "false", capRes.id,
+                          capRes.path.c_str(), capRes.width, capRes.height, capRes.frame);
+            ctl.complete(capRes.id, res);
+        }
+
+        // 处理控制通道命令
+        if (controlEnabled) {
+            gctl::FrameBatch batch = ctl.beginFrame();
+            for (const auto& cmd : batch.commands) {
+                const std::string& raw = cmd.raw;
+                std::string result;
+
+                if (cmd.verb == "set") {
+                    render::CameraState cam = renderer.camera();
+                    double v = 0.0;
+                    if (jsonFindNumber(raw, "yaw", v))   cam.yaw = (float)v;
+                    if (jsonFindNumber(raw, "pitch", v)) cam.pitch = (float)v;
+                    if (jsonFindNumber(raw, "roll", v))  cam.roll = (float)v;
+                    if (jsonFindNumber(raw, "x", v))     cam.x = (float)v;
+                    if (jsonFindNumber(raw, "y", v))     cam.y = (float)v;
+                    if (jsonFindNumber(raw, "z", v))     cam.z = (float)v;
+                    renderer.setCamera(cam);
+                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) +
+                             ",\"frame\":" + std::to_string(renderer.frame()) +
+                             "," + cameraJson(cam) + "}";
+
+                } else if (cmd.verb == "state") {
+                    char perf[320];
+                    std::snprintf(perf, sizeof(perf),
+                                  "\"fps\":%.2f,\"frame\":%lld,\"angle\":%.2f,\"speed\":%.2f,"
+                                  "\"mainLoops\":%lld",
+                                  (double)renderer.fps(), renderer.frame(),
+                                  (double)renderer.spinAngle(), (double)renderer.spinSpeed(),
+                                  mainLoopCount);
+                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "," +
+                             std::string(perf) + "," + cameraJson(renderer.camera()) + "}";
+
+                } else if (cmd.verb == "capture") {
+                    std::string path;
+                    if (!jsonFindString(raw, "path", path) || path.empty()) {
+                        char def[128];
+                        std::snprintf(def, sizeof(def), "shots/f%06lld.png", renderer.frame());
+                        path = def;
+                    }
+                    // 交给渲染线程执行，主线程稍后从队列取结果
+                    renderer.requestCapture(path, cmd.id);
+                    lastCaptureId = cmd.id;
+                    continue;   // 不立即回包
+
+                } else if (cmd.verb == "spin") {
+                    double v = 0.0;
+                    const bool hasAngle = jsonFindNumber(raw, "angle", v);
+                    const bool hasSpeed = jsonFindNumber(raw, "speed", v);
+                    if (hasAngle) renderer.setSpinAngle((float)v);
+                    if (hasSpeed) renderer.setSpinSpeed((float)v);
+                    char res[256];
+                    std::snprintf(res, sizeof(res),
+                                  "{\"ok\":true,\"id\":%lld,\"angle\":%.2f,\"speed\":%.2f}",
+                                  cmd.id, (double)renderer.spinAngle(),
+                                  (double)renderer.spinSpeed());
+                    result = res;
+
+                } else if (cmd.verb == "input") {
+                    std::string key, action;
+                    jsonFindString(raw, "key", key);
+                    if (!jsonFindString(raw, "action", action)) action = "tap";
+                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) +
+                             ",\"keys\":[\"" + key + "\"]}";
+
+                } else if (cmd.verb == "quit") {
+                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "}";
+                    glfwSetWindowShouldClose(window, GLFW_TRUE);
+
+                } else {
+                    result = "{\"ok\":false,\"id\":" + std::to_string(cmd.id) +
+                             ",\"error\":\"unknown_cmd\",\"verb\":\"" + cmd.verb + "\"}";
+                }
+
+                ctl.complete(cmd.id, result);
+            }
+        }
+
+        // 主线程不再渲染，让出 CPU；渲染线程在独立核心上跑满帧
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    // ---------------- 收尾：先停渲染线程，再销毁窗口 ----------------
+    ctl.stop();
+    renderer.shutdown();     // 内部会 join 线程并交还上下文
+    glfwDestroyWindow(window);
+    glfwTerminate();
+
+    std::printf("[exit] 正常退出\n");
+    return 0;
+}

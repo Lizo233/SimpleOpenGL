@@ -1,0 +1,17 @@
+# 源码统一 LF，避免跨平台换行符抖动
+*.cpp   text eol=lf
+*.h     text eol=lf
+*.hpp   text eol=lf
+*.c     text eol=lf
+*.bat   text eol=crlf
+*.md    text eol=lf
+*.txt   text eol=lf
+.gitignore      text eol=lf
+.gitattributes  text eol=lf
+
+# 二进制：禁止任何换行符转换与文本合并
+*.lib   binary
+*.dll   binary
+*.png   binary
+*.jpg   binary
+*.exe   binary
