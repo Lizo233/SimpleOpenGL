@@ -39,17 +39,59 @@ simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
 
 控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
 
+## 键鼠操控
+
+第一人称自由移动。真实键盘与 Agent 虚拟输入写进**同一个输入状态**，
+因此沙箱里没有焦点、`SendInput` 不可用时，仍可用控制通道完整验证移动逻辑。
+
+| 按键 | 动作 |
+|---|---|
+| **W / S** | 前进 / 后退（沿视线水平方向，不受俯仰影响） |
+| **A / D** | 左移 / 右移 |
+| **Space / Shift** | 上升 / 下降 |
+| **Ctrl** | 加速（3 倍） |
+| **鼠标移动** | 转视角（灵敏度 0.12 度/像素，俯仰夹紧 ±89°） |
+| **Tab** | 切换鼠标捕获（释放后才能拖窗口标题栏） |
+| **左键**（未捕获时） | 重新捕获鼠标 |
+| **ESC** | 未捕获时按一次退出；捕获时先释放鼠标 |
+
+移动速度默认 **3.0 单位/秒**，可用 `gctl movespeed speed=5` 调整。
+
+### Agent 侧验证移动
+
+```powershell
+gctl input key=W action=press      # 按住前进
+gctl state                          # 观察 cam.z 变化
+gctl input key=W action=release    # 松开
+gctl mouse 100,0                    # 鼠标右移 100px（yaw +12°）
+gctl clearinput                     # 清空所有虚拟按键
+```
+
+实测 `[实测]`（速度 3.0，各按 1 秒）：
+
+| 操作 | 位移 | 结论 |
+|---|---|---|
+| W 前进 | z: 3.2 → 0.109 | 3.09 单位，符合 |
+| D 右移 | x: 0 → 3.085 | 符合 |
+| Space 上升 | y: 0 → 3.092 | 符合 |
+| Ctrl+W | z: 10 → 0.766 | 9.23 单位，3 倍速符合 |
+| 鼠标 100px | yaw: 0° → 12.0° | 100×0.12，精确 |
+| 鼠标 50px | pitch: 0° → −6.0° | 50×0.12，精确 |
+
 ## Agent 操控（不需要任何引号）
 
 PowerShell / bash / cmd 对 JSON 双引号的转义规则不同，实测反复踩坑。
 因此 `gctl.exe` 提供**无引号简洁语法**，客户端自己翻译成 JSON：
 
 ```powershell
-gctl state                      # 查状态（fps / 帧号 / 角度 / 转速 / 相机）
+gctl state                      # 查状态（fps / 帧号 / 角度 / 相机 / 输入）
 gctl set yaw=45 pitch=-20 z=4   # 设位姿（也支持 yaw=45,pitch=-20 逗号写法）
 gctl set roll=10                # 单独设 roll
 gctl capture shots/a.png        # 截图
 gctl input key=W action=press   # 按键 press / release / tap
+gctl mouse 120,-40              # 鼠标增量（等价于移动鼠标）
+gctl clearinput                 # 清空所有虚拟按键
+gctl movespeed speed=5          # 设移动速度
 gctl spin speed=180             # 改自转速度（度/秒，负值反向，0 暂停）
 gctl spin angle=90              # 跳到指定角度
 gctl quit                       # 让游戏自己退出

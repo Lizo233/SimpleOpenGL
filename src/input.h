@@ -1,0 +1,190 @@
+// input.h —— 键鼠输入采集与统一输入状态
+//
+// 设计要点：
+//  1. 真实键盘（glfwGetKey）与 Agent 虚拟输入（gctl input）写入**同一个 State**，
+//     因此沙箱里没有焦点、SendInput 不可用时，仍可用控制通道完整验证移动逻辑。
+//  2. 鼠标视角走 GLFW_CURSOR_DISABLED 的原始增量，Tab 切换捕获状态
+//     （不捕获时才能拖动窗口标题栏）。
+//  3. 所有回调都在主线程注册与触发，渲染线程不碰输入。
+#pragma once
+
+#include <GLFW/glfw3.h>
+
+#include <cmath>
+#include <cstring>
+#include <string>
+
+namespace input {
+
+// 统一输入状态：真实键盘与虚拟按键的并集
+struct State {
+    bool forward = false;   // W
+    bool back = false;      // S
+    bool left = false;      // A
+    bool right = false;     // D
+    bool up = false;        // Space
+    bool down = false;      // Shift
+    bool fast = false;      // Ctrl：加速
+
+    // 本帧累计鼠标位移（已被视角灵敏度处理前的原始像素增量）
+    float mouseDx = 0.0f;
+    float mouseDy = 0.0f;
+};
+
+// ---------------- 控制器 ----------------
+class Controller {
+public:
+    // 绑定窗口并注册回调
+    void attach(GLFWwindow* window) {
+        window_ = window;
+        glfwSetWindowUserPointer(window, this);
+
+        glfwSetKeyCallback(window, &Controller::onKey);
+        glfwSetCursorPosCallback(window, &Controller::onCursor);
+        glfwSetMouseButtonCallback(window, &Controller::onMouseButton);
+
+        // 默认捕获鼠标（FPS 手感）；Tab 可切换
+        setCapture(true);
+    }
+
+    // 每帧调用：取走鼠标增量并清零
+    void pump() {
+        virtualDx_ += pendingDx_;
+        virtualDy_ += pendingDy_;
+        pendingDx_ = 0.0f;
+        pendingDy_ = 0.0f;
+    }
+
+    // 合成当前输入状态（真实键盘 OR 虚拟按键）
+    State state() const {
+        State s;
+        if (window_) {
+            s.forward = glfwGetKey(window_, GLFW_KEY_W) == GLFW_PRESS;
+            s.back    = glfwGetKey(window_, GLFW_KEY_S) == GLFW_PRESS;
+            s.left    = glfwGetKey(window_, GLFW_KEY_A) == GLFW_PRESS;
+            s.right   = glfwGetKey(window_, GLFW_KEY_D) == GLFW_PRESS;
+            s.up      = glfwGetKey(window_, GLFW_KEY_SPACE) == GLFW_PRESS;
+            s.down    = (glfwGetKey(window_, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                         glfwGetKey(window_, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
+            s.fast    = (glfwGetKey(window_, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
+                         glfwGetKey(window_, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS);
+        }
+        // 虚拟按键叠加
+        s.forward = s.forward || vForward_;
+        s.back    = s.back    || vBack_;
+        s.left    = s.left    || vLeft_;
+        s.right   = s.right   || vRight_;
+        s.up      = s.up      || vUp_;
+        s.down    = s.down    || vDown_;
+        s.fast    = s.fast    || vFast_;
+
+        s.mouseDx = virtualDx_;
+        s.mouseDy = virtualDy_;
+        return s;
+    }
+
+    // 消费掉鼠标增量（调用后归零）
+    void consumeMouse() { virtualDx_ = 0.0f; virtualDy_ = 0.0f; }
+
+    // ---------------- Agent 虚拟输入 ----------------
+    // 支持 W/A/S/D/SPACE/SHIFT/CTRL，也接受 UP/DOWN/LEFT/RIGHT 别名
+    bool setVirtualKey(const std::string& nameIn, bool down) {
+        std::string k = nameIn;
+        for (char& c : k) c = (char)std::toupper((unsigned char)c);
+
+        if (k == "W" || k == "FORWARD")       { vForward_ = down; return true; }
+        if (k == "S" || k == "BACK")          { vBack_    = down; return true; }
+        if (k == "A" || k == "LEFT")          { vLeft_    = down; return true; }
+        if (k == "D" || k == "RIGHT")         { vRight_   = down; return true; }
+        if (k == "SPACE" || k == "UP")        { vUp_      = down; return true; }
+        if (k == "SHIFT" || k == "DOWN")      { vDown_    = down; return true; }
+        if (k == "CTRL" || k == "CONTROL" || k == "FAST") { vFast_ = down; return true; }
+        return false;
+    }
+
+    void clearVirtualKeys() {
+        vForward_ = vBack_ = vLeft_ = vRight_ = vUp_ = vDown_ = vFast_ = false;
+    }
+
+    // 虚拟鼠标增量（等价于移动鼠标）
+    void addVirtualMouse(float dx, float dy) {
+        pendingDx_ += dx;
+        pendingDy_ += dy;
+    }
+
+    // 鼠标捕获状态
+    bool captured() const { return captured_; }
+
+    void setCapture(bool on) {
+        if (!window_) return;
+        captured_ = on;
+        glfwSetInputMode(window_, GLFW_CURSOR,
+                         on ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+        firstMouse_ = true;   // 切换后重置，避免跳变
+    }
+
+    void toggleCapture() { setCapture(!captured_); }
+
+    // 请求退出（ESC 未捕获时触发）
+    bool quitRequested() const { return quitRequested_; }
+    void clearQuit() { quitRequested_ = false; }
+
+private:
+    static void onKey(GLFWwindow* w, int key, int, int action, int) {
+        auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
+        if (!self) return;
+
+        if (action == GLFW_PRESS) {
+            if (key == GLFW_KEY_TAB) {
+                self->toggleCapture();
+            } else if (key == GLFW_KEY_ESCAPE) {
+                if (self->captured_) {
+                    self->setCapture(false);    // 先释放鼠标
+                } else {
+                    self->quitRequested_ = true; // 再按一次退出
+                }
+            }
+        }
+    }
+
+    static void onCursor(GLFWwindow* w, double x, double y) {
+        auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
+        if (!self || !self->captured_) return;
+
+        if (self->firstMouse_) {
+            self->lastX_ = x;
+            self->lastY_ = y;
+            self->firstMouse_ = false;
+            return;
+        }
+        self->pendingDx_ += (float)(x - self->lastX_);
+        self->pendingDy_ += (float)(y - self->lastY_);
+        self->lastX_ = x;
+        self->lastY_ = y;
+    }
+
+    static void onMouseButton(GLFWwindow* w, int button, int action, int) {
+        auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
+        if (!self) return;
+        // 左键在未捕获时点击画面 -> 重新捕获（常见 FPS 交互）
+        if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS && !self->captured_) {
+            self->setCapture(true);
+        }
+    }
+
+    GLFWwindow* window_ = nullptr;
+
+    bool captured_ = false;
+    bool firstMouse_ = true;
+    double lastX_ = 0.0, lastY_ = 0.0;
+
+    float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
+    float virtualDx_ = 0.0f, virtualDy_ = 0.0f;
+
+    bool vForward_ = false, vBack_ = false, vLeft_ = false, vRight_ = false;
+    bool vUp_ = false, vDown_ = false, vFast_ = false;
+
+    bool quitRequested_ = false;
+};
+
+} // namespace input

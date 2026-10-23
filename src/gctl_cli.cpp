@@ -179,9 +179,21 @@ int main(int argc, char** argv) {
             body = "\"path\":\"" + jsonEscape(positional[1]) + "\"";
         }
 
-        payload = "{\"id\":1,\"cmd\":\"" + jsonEscape(verb) + "\"";
-        if (!body.empty()) payload += "," + body;
-        payload += "}\n";
+        // mouse 是 input 的简写：mouse 120,-40 或 mouse mdx=120 mdy=-40
+        if (verb == "mouse") {
+            if (kvOnly.empty() && positional.size() >= 2) {
+                const std::string arg = positional[1];
+                const size_t comma = arg.find(',');
+                const std::string dx = (comma == std::string::npos) ? arg : arg.substr(0, comma);
+                const std::string dy = (comma == std::string::npos) ? "0" : arg.substr(comma + 1);
+                body = "\"mdx\":" + dx + ",\"mdy\":" + dy;
+            }
+            payload = "{\"id\":1,\"cmd\":\"input\"," + body + "}\n";
+        } else {
+            payload = "{\"id\":1,\"cmd\":\"" + jsonEscape(verb) + "\"";
+            if (!body.empty()) payload += "," + body;
+            payload += "}\n";
+        }
     }
 
     if (verbose) {

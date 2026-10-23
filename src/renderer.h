@@ -240,6 +240,47 @@ public:
         return cam_;
     }
 
+    // ---------------- 键鼠驱动：每帧推进相机 ----------------
+    // moveFwd/moveRight/moveUp 为 -1..1 的输入轴；
+    // lookDx/lookDy 为本帧鼠标像素增量；dt 为帧时长（秒）。
+    void applyInput(float moveFwd, float moveRight, float moveUp,
+                    float lookDx, float lookDy, float dt, bool fast) {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+
+        // 鼠标视角：灵敏度 0.12 度/像素
+        constexpr float kSensitivity = 0.12f;
+        cam_.yaw   += lookDx * kSensitivity;
+        cam_.pitch -= lookDy * kSensitivity;
+        // 俯仰夹紧，避免万向死锁与画面翻转
+        if (cam_.pitch >  89.0f) cam_.pitch =  89.0f;
+        if (cam_.pitch < -89.0f) cam_.pitch = -89.0f;
+        // yaw 归一到 [-180,180]
+        while (cam_.yaw >  180.0f) cam_.yaw -= 360.0f;
+        while (cam_.yaw < -180.0f) cam_.yaw += 360.0f;
+
+        // 水平移动：只受 yaw 影响（保持与地面平行），不受 pitch 影响
+        const float yawRad = glm::radians(cam_.yaw);
+        const glm::vec3 fwd(std::sin(yawRad), 0.0f, -std::cos(yawRad));
+        const glm::vec3 right(std::cos(yawRad), 0.0f, std::sin(yawRad));
+
+        float speed = moveSpeed_;
+        if (fast) speed *= 3.0f;
+
+        cam_.x += (fwd.x * moveFwd + right.x * moveRight) * speed * dt;
+        cam_.z += (fwd.z * moveFwd + right.z * moveRight) * speed * dt;
+        cam_.y += moveUp * speed * dt;
+    }
+
+    // 移动速度（单位/秒），可被控制通道调整
+    void setMoveSpeed(float s) {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        if (s > 0.0f) moveSpeed_ = s;
+    }
+    float moveSpeed() const {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        return moveSpeed_;
+    }
+
     // 设自转：speed 度/秒；angle 若 >= 0 则同时跳角度
     void setSpin(float speed, float angle) {
         std::lock_guard<std::mutex> lk(stateMutex_);
@@ -571,6 +612,7 @@ private:
 
     mutable std::mutex stateMutex_;
     CameraState cam_;
+    float  moveSpeed_ = 3.0f;   // 单位/秒
     float  spinBaseAngle_ = 0.0f;
     double spinBaseTime_ = 0.0;
     float  spinSpeed_ = 45.0f;

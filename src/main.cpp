@@ -37,6 +37,7 @@
 #include <stb_image_write.h>
 
 #include "gctl.h"
+#include "input.h"
 #include "renderer.h"
 
 // renderer.h 的静态成员定义（本处唯一）
@@ -330,10 +331,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---------------- 输入控制器 ----------------
+    input::Controller inputCtl;
+    inputCtl.attach(window);
+
     // ---------------- 主循环：只泵消息 + 分发命令 ----------------
     const double startTime = glfwGetTime();
     long long mainLoopCount = 0;
     long long lastCaptureId = 0;
+    double lastInputTime = startTime;
+    bool tapReleasePending = false;
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
@@ -348,6 +355,39 @@ int main(int argc, char** argv) {
         if (autoExitFrames > 0 && renderer.frame() >= autoExitFrames) {
             std::printf("[autoexit] 已渲染 %lld 帧，主动退出\n", renderer.frame());
             glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
+
+        // ---------------- 键鼠输入 -> 相机 ----------------
+        {
+            const double dt = now - lastInputTime;
+            lastInputTime = now;
+            // dt 夹紧：窗口被拖拽或系统卡顿后不应产生一次巨大的位移
+            const float fdt = (float)((dt > 0.0 && dt < 0.1) ? dt : 0.0);
+
+            inputCtl.pump();
+            const input::State st = inputCtl.state();
+
+            const float moveFwd   = (st.forward ? 1.0f : 0.0f) - (st.back  ? 1.0f : 0.0f);
+            const float moveRight = (st.right   ? 1.0f : 0.0f) - (st.left  ? 1.0f : 0.0f);
+            const float moveUp    = (st.up      ? 1.0f : 0.0f) - (st.down  ? 1.0f : 0.0f);
+
+            if (moveFwd != 0.0f || moveRight != 0.0f || moveUp != 0.0f ||
+                st.mouseDx != 0.0f || st.mouseDy != 0.0f) {
+                renderer.applyInput(moveFwd, moveRight, moveUp,
+                                    st.mouseDx, st.mouseDy, fdt, st.fast);
+            }
+            inputCtl.consumeMouse();
+
+            // tap 的自动抬起：按下保持一帧后释放，模拟一次短按
+            if (tapReleasePending) {
+                inputCtl.clearVirtualKeys();
+                tapReleasePending = false;
+            }
+
+            if (inputCtl.quitRequested()) {
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+                inputCtl.clearQuit();
+            }
         }
 
         // 回收渲染线程产生的截图结果
@@ -383,13 +423,20 @@ int main(int argc, char** argv) {
                              "," + cameraJson(cam) + "}";
 
                 } else if (cmd.verb == "state") {
-                    char perf[320];
+                    const input::State ist = inputCtl.state();
+                    char perf[512];
                     std::snprintf(perf, sizeof(perf),
                                   "\"fps\":%.2f,\"frame\":%lld,\"angle\":%.2f,\"speed\":%.2f,"
-                                  "\"mainLoops\":%lld",
+                                  "\"mainLoops\":%lld,\"moveSpeed\":%.2f,"
+                                  "\"input\":{\"fwd\":%d,\"back\":%d,\"left\":%d,\"right\":%d,"
+                                  "\"up\":%d,\"down\":%d,\"fast\":%d,\"captured\":%d}",
                                   (double)renderer.fps(), renderer.frame(),
                                   (double)renderer.spinAngle(), (double)renderer.spinSpeed(),
-                                  mainLoopCount);
+                                  mainLoopCount, (double)renderer.moveSpeed(),
+                                  ist.forward ? 1 : 0, ist.back ? 1 : 0,
+                                  ist.left ? 1 : 0, ist.right ? 1 : 0,
+                                  ist.up ? 1 : 0, ist.down ? 1 : 0, ist.fast ? 1 : 0,
+                                  inputCtl.captured() ? 1 : 0);
                     result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "," +
                              std::string(perf) + "," + cameraJson(renderer.camera()) + "}";
 
@@ -419,11 +466,53 @@ int main(int argc, char** argv) {
                     result = res;
 
                 } else if (cmd.verb == "input") {
+                    // 虚拟输入：写进与真实键盘相同的输入状态
+                    // 支持 key=W action=press/release/tap，也支持 mouse=dx,dy
                     std::string key, action;
                     jsonFindString(raw, "key", key);
                     if (!jsonFindString(raw, "action", action)) action = "tap";
-                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) +
-                             ",\"keys\":[\"" + key + "\"]}";
+
+                    bool ok = true;
+                    std::string detail;
+                    if (!key.empty()) {
+                        if (action == "press") {
+                            ok = inputCtl.setVirtualKey(key, true);
+                        } else if (action == "release") {
+                            ok = inputCtl.setVirtualKey(key, false);
+                        } else {
+                            // tap：按下，由主循环下一帧自动抬起（见 keyTap 处理）
+                            ok = inputCtl.setVirtualKey(key, true);
+                            tapReleasePending = true;
+                        }
+                        detail = "\"key\":\"" + key + "\",\"action\":\"" + action + "\"";
+                    }
+                    // 鼠标增量：mouse=120,-40
+                    double mdx = 0.0, mdy = 0.0;
+                    const bool hasMouse = jsonFindNumber(raw, "mdx", mdx);
+                    const bool hasMouseY = jsonFindNumber(raw, "mdy", mdy);
+                    if (hasMouse || hasMouseY) {
+                        inputCtl.addVirtualMouse((float)mdx, (float)mdy);
+                        detail += (detail.empty() ? "" : ",");
+                        char mb[96];
+                        std::snprintf(mb, sizeof(mb), "\"mdx\":%.1f,\"mdy\":%.1f", mdx, mdy);
+                        detail += mb;
+                    }
+
+                    result = "{\"ok\":" + std::string(ok ? "true" : "false") +
+                             ",\"id\":" + std::to_string(cmd.id) + "," + detail + "}";
+
+                } else if (cmd.verb == "clearinput") {
+                    inputCtl.clearVirtualKeys();
+                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "}";
+
+                } else if (cmd.verb == "movespeed") {
+                    double v = 0.0;
+                    if (jsonFindNumber(raw, "speed", v)) renderer.setMoveSpeed((float)v);
+                    char res[128];
+                    std::snprintf(res, sizeof(res),
+                                  "{\"ok\":true,\"id\":%lld,\"moveSpeed\":%.2f}",
+                                  cmd.id, (double)renderer.moveSpeed());
+                    result = res;
 
                 } else if (cmd.verb == "quit") {
                     result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "}";
