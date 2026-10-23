@@ -17,8 +17,11 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include "chunk.h"
+#include "chunkmesh.h"
 #include "sky.h"
 #include "terrain.h"
+#include "world.h"
 
 #include <atomic>
 #include <chrono>
@@ -44,6 +47,9 @@ inline constexpr float kFovYDegrees  = 60.0f;   // 垂直视场角
 // 距离雾：远处地面淡入天空色，避免地平线处无限延伸的格子感
 inline constexpr float kFogStart = 22.0f;
 inline constexpr float kFogEnd   = 30.0f;
+
+// 每帧最多上传多少个 chunk 的网格（限量避免一次性上传造成掉帧）
+inline constexpr int kUploadBudgetPerFrame = 2;
 
 // PNG 编码回调：由外部注入（main.cpp 用 stb_image_write 实现）。
 // 参数：路径、宽、高、RGB 像素（行序已是左上原点）、每行字节数。
@@ -480,31 +486,8 @@ private:
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindVertexArray(0);
 
-        // ---------------- 草方块地面 ----------------
-        {
-            constexpr GLsizei gStride = 6 * sizeof(float);
-            const std::vector<float> ground = terrain::buildGroundVertices();
-            groundVertexCount_ = (GLsizei)(ground.size() / 6);
-
-            glGenVertexArrays(1, &groundVao_);
-            glGenBuffers(1, &groundVbo_);
-            glBindVertexArray(groundVao_);
-            glBindBuffer(GL_ARRAY_BUFFER, groundVbo_);
-            glBufferData(GL_ARRAY_BUFFER,
-                         (GLsizeiptr)(ground.size() * sizeof(float)),
-                         ground.data(), GL_STATIC_DRAW);
-
-            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, gStride, (void*)0);
-            glEnableVertexAttribArray(0);
-            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, gStride, (void*)(3 * sizeof(float)));
-            glEnableVertexAttribArray(1);
-
-            glBindBuffer(GL_ARRAY_BUFFER, 0);
-            glBindVertexArray(0);
-
-            std::printf("[renderer] 地面：%d 方块/边，%d 顶点\n",
-                        terrain::kGroundSize, (int)groundVertexCount_);
-        }
+        // 地面改由 Chunk 系统提供，这里不再预生成整体网格。
+        // Chunk 的 GPU 资源由 submitMesh()/processUploads() 动态创建。
 
         // ---------------- 天空盒 ----------------
         {
@@ -550,8 +533,7 @@ private:
     void destroyGl() {
         if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
         if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
-        if (groundVao_) { glDeleteVertexArrays(1, &groundVao_); groundVao_ = 0; }
-        if (groundVbo_) { glDeleteBuffers(1, &groundVbo_); groundVbo_ = 0; }
+        destroyChunks();
         if (skyVao_) { glDeleteVertexArrays(1, &skyVao_); skyVao_ = 0; }
         if (skyVbo_) { glDeleteBuffers(1, &skyVbo_); skyVbo_ = 0; }
         if (skyProgram_) { glDeleteProgram(skyProgram_); skyProgram_ = 0; }
@@ -661,14 +643,11 @@ private:
         glUniform1f(uFogEnd_, kFogEnd);
         glUniform3f(uEyePos_, cam.x, cam.y, cam.z);
 
-        // 先画地面（单位矩阵，顶点已是世界坐标）
-        if (groundVertexCount_ > 0) {
-            const glm::mat4 identity(1.0f);
-            glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(identity));
-            glBindVertexArray(groundVao_);
-            glDrawArrays(GL_TRIANGLES, 0, groundVertexCount_);
-            glBindVertexArray(0);
-        }
+        // 上传本帧限额内的 chunk 网格（渲染线程独占 GL）
+        processUploads(kUploadBudgetPerFrame);
+
+        // 画所有 chunk（顶点已是世界坐标，用单位矩阵）
+        drawChunks();
 
         // 再画立方体
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
@@ -773,9 +752,119 @@ private:
     GLuint program_ = 0;
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
-    GLuint groundVao_ = 0;
+    GLuint groundVao_ = 0;   // 已废弃：地面改由 chunk 系统提供
     GLuint groundVbo_ = 0;
     GLsizei groundVertexCount_ = 0;
+
+    // ---------------- Chunk GPU 资源 ----------------
+    struct ChunkGpu {
+        GLuint vao = 0;
+        GLuint vbo = 0;
+        GLsizei vertexCount = 0;
+        uint32_t version = 0;
+    };
+
+public:
+    // 工作线程调用：投递一块已算好的网格，由渲染线程上传
+    void submitMesh(world::MeshResult&& result) {
+        std::lock_guard<std::mutex> lk(uploadMutex_);
+        uploadQueue_.push_back(std::move(result));
+        uploadPending_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // 统计：当前 chunk 数 / 待上传数 / 总顶点数
+    int chunkGpuCount() const { return chunkGpuCount_.load(); }
+    int uploadPending() const { return uploadPending_.load(); }
+    long long totalVertices() const { return totalVertices_.load(); }
+    long long uploadedChunks() const { return uploaded_.load(); }
+    long long skippedUploads() const { return skipped_.load(); }
+
+private:
+    // 渲染线程调用：从队列取出若干块并上传（每帧限量，避免卡顿）
+    void processUploads(int budget) {
+        for (int i = 0; i < budget; ++i) {
+            world::MeshResult job;
+            {
+                std::lock_guard<std::mutex> lk(uploadMutex_);
+                if (uploadQueue_.empty()) return;
+                job = std::move(uploadQueue_.front());
+                uploadQueue_.pop_front();
+                uploadPending_.fetch_sub(1, std::memory_order_relaxed);
+            }
+
+            auto& gpu = chunkGpu_[job.pos];
+            if (gpu.version > job.version) {
+                // 已有更新的版本，丢弃这次过期的结果
+                skipped_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+
+            const GLsizeiptr bytes = (GLsizeiptr)(job.vertices.size() * sizeof(float));
+            if (gpu.vao == 0) {
+                glGenVertexArrays(1, &gpu.vao);
+                glGenBuffers(1, &gpu.vbo);
+                glBindVertexArray(gpu.vao);
+                glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
+                constexpr GLsizei stride = 6 * sizeof(float);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)0);
+                glEnableVertexAttribArray(0);
+                glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                                      (void*)(3 * sizeof(float)));
+                glEnableVertexAttribArray(1);
+            } else {
+                glBindVertexArray(gpu.vao);
+                glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
+            }
+
+            glBufferData(GL_ARRAY_BUFFER, bytes, job.vertices.data(), GL_DYNAMIC_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glBindVertexArray(0);
+
+            gpu.vertexCount = (GLsizei)(job.vertices.size() / 6);
+            gpu.version = job.version;
+            uploaded_.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        // 重算总量统计（chunk 数量少，直接遍历即可）
+        long long total = 0;
+        for (auto& kv : chunkGpu_) total += kv.second.vertexCount;
+        totalVertices_.store(total);
+        chunkGpuCount_.store((int)chunkGpu_.size());
+    }
+
+    // 渲染线程调用：画所有 chunk
+    void drawChunks() {
+        const glm::mat4 identity(1.0f);
+        glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(identity));
+        for (auto& kv : chunkGpu_) {
+            const ChunkGpu& g = kv.second;
+            if (g.vao == 0 || g.vertexCount == 0) continue;
+            glBindVertexArray(g.vao);
+            glDrawArrays(GL_TRIANGLES, 0, g.vertexCount);
+        }
+        glBindVertexArray(0);
+    }
+
+    void destroyChunks() {
+        for (auto& kv : chunkGpu_) {
+            if (kv.second.vao) glDeleteVertexArrays(1, &kv.second.vao);
+            if (kv.second.vbo) glDeleteBuffers(1, &kv.second.vbo);
+        }
+        chunkGpu_.clear();
+        chunkGpuCount_.store(0);
+        totalVertices_.store(0);
+    }
+
+private:
+    std::unordered_map<world::ChunkPos, ChunkGpu, world::ChunkPosHash> chunkGpu_;
+
+    std::mutex uploadMutex_;
+    std::deque<world::MeshResult> uploadQueue_;
+    std::atomic<int> uploadPending_{0};
+    std::atomic<int> chunkGpuCount_{0};
+    std::atomic<long long> totalVertices_{0};
+    std::atomic<long long> uploaded_{0};
+    std::atomic<long long> skipped_{0};
 
     GLuint skyProgram_ = 0;
     GLuint skyVao_ = 0;

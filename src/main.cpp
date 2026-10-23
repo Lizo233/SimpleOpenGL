@@ -40,6 +40,7 @@
 #include "input.h"
 #include "renderer.h"
 #include "sky.h"
+#include "world.h"
 
 // renderer.h 的静态成员定义（本处唯一）
 render::PngWriter render::Renderer::s_pngWriter = nullptr;
@@ -379,6 +380,21 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // ---------------- 世界（Chunk 系统） ----------------
+    world::World gameWorld;
+    // 地表下方 4 层实心：只有 1 层时挖穿会直接看到天空
+    constexpr int kGroundDepth = 4;
+    const int chunkCount = gameWorld.generateFlatGround(
+        terrain::kGroundSize, terrain::kGroundSize,
+        (int)terrain::kGroundY, kGroundDepth);
+    std::printf("[world] 生成 %d 个 chunk，%d 个实心方块（地表下 %d 层）\n",
+                chunkCount, gameWorld.solidCount(), kGroundDepth);
+
+    // 启动网格工作线程：算好的顶点投递给渲染线程上传
+    gameWorld.startWorkers(1, [&renderer](world::MeshResult&& r) {
+        renderer.submitMesh(std::move(r));
+    });
+
     // ---------------- 控制通道 ----------------
     gctl::Server ctl;
     if (controlEnabled) {
@@ -570,6 +586,60 @@ int main(int argc, char** argv) {
                                   cmd.id, (double)renderer.moveSpeed());
                     result = res;
 
+                } else if (cmd.verb == "setblock") {
+                    // 改一个方块，触发脏标记 -> 工作线程重建 -> 渲染线程上传
+                    //
+                    // 注意：方块 id 用键名 "block" 而不是 "id"。
+                    // 命令 JSON 里已有 "id"（命令序号），若方块也用 "id"，
+                    // jsonFindNumber 会匹配到第一个（命令序号），导致设置错误的方块类型。
+                    double wx = 0, wy = 0, wz = 0, bid = 0;
+                    const bool hasX = jsonFindNumber(raw, "x", wx);
+                    const bool hasY = jsonFindNumber(raw, "y", wy);
+                    const bool hasZ = jsonFindNumber(raw, "z", wz);
+                    const bool hasId = jsonFindNumber(raw, "block", bid);
+                    if (!hasX || !hasY || !hasZ) {
+                        result = "{\"ok\":false,\"id\":" + std::to_string(cmd.id) +
+                                 ",\"error\":\"need x,y,z\"}";
+                    } else {
+                        const world::ChunkPos cp =
+                            world::chunkOf((int)wx, (int)wy, (int)wz);
+                        auto chunk = gameWorld.find(cp);
+                        if (!chunk) {
+                            result = "{\"ok\":false,\"id\":" + std::to_string(cmd.id) +
+                                     ",\"error\":\"chunk_not_found\"}";
+                        } else {
+                            int lx, ly, lz;
+                            world::localOf((int)wx, (int)wy, (int)wz, lx, ly, lz);
+                            const uint8_t newId = (uint8_t)(hasId ? (int)bid : 0);
+                            const uint8_t oldId = chunk->get(lx, ly, lz);
+                            chunk->set(lx, ly, lz, newId);
+                            char res[384];
+                            std::snprintf(res, sizeof(res),
+                                          "{\"ok\":true,\"id\":%lld,\"chunk\":[%d,%d,%d],"
+                                          "\"local\":[%d,%d,%d],\"old\":%d,\"new\":%d,"
+                                          "\"version\":%u,\"dirty\":%s}",
+                                          cmd.id, cp.x, cp.y, cp.z, lx, ly, lz,
+                                          (int)oldId, (int)newId,
+                                          chunk->version.load(),
+                                          chunk->dirty.load() ? "true" : "false");
+                            result = res;
+                        }
+                    }
+
+                } else if (cmd.verb == "chunks") {
+                    char res[512];
+                    std::snprintf(res, sizeof(res),
+                                  "{\"ok\":true,\"id\":%lld,\"chunks\":%zu,\"solid\":%d,"
+                                  "\"gpuChunks\":%d,\"uploadPending\":%d,\"totalVertices\":%lld,"
+                                  "\"built\":%lld,\"dropped\":%lld,\"uploaded\":%lld,"
+                                  "\"skipped\":%lld}",
+                                  cmd.id, gameWorld.chunkCount(), gameWorld.solidCount(),
+                                  renderer.chunkGpuCount(), renderer.uploadPending(),
+                                  renderer.totalVertices(),
+                                  gameWorld.builtChunks(), gameWorld.droppedChunks(),
+                                  renderer.uploadedChunks(), renderer.skippedUploads());
+                    result = res;
+
                 } else if (cmd.verb == "quit") {
                     result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "}";
                     glfwSetWindowShouldClose(window, GLFW_TRUE);
@@ -587,9 +657,12 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    // ---------------- 收尾：先停渲染线程，再销毁窗口 ----------------
+    // ---------------- 收尾：先停工作线程，再停渲染器 ----------------
+    // 顺序不能反：工作线程可能正往渲染器的上传队列投递数据，
+    // 若先销毁渲染器，工作线程会访问已析构对象。
     ctl.stop();
-    renderer.shutdown();     // 内部会 join 线程并交还上下文
+    gameWorld.shutdown();
+    renderer.shutdown();
     glfwDestroyWindow(window);
     glfwTerminate();
 
