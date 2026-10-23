@@ -39,6 +39,21 @@ simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
 
 控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
 
+## 显示参数
+
+窗口 **1920×1080**，垂直视场角 **70°**。两者集中定义在 `renderer.h` 顶部：
+
+```cpp
+inline constexpr int   kWindowWidth  = 1920;
+inline constexpr int   kWindowHeight = 1080;
+inline constexpr float kFovYDegrees  = 70.0f;
+```
+
+`main.cpp` 与 `renderer.h` 都从这里取值，避免两处投影矩阵不一致。
+
+自校验的覆盖率判据也随 FOV 自动推导（`可视高 = 2·d·tan(fovY/2)`），
+不写死百分比——否则从 45° 改到 70° 时立方体占比从 8% 掉到 2.8%，固定阈值会误判。
+
 ## 键鼠操控
 
 第一人称自由移动。真实键盘与 Agent 虚拟输入写进**同一个输入状态**，

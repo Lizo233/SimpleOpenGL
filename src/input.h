@@ -42,9 +42,11 @@ public:
         glfwSetKeyCallback(window, &Controller::onKey);
         glfwSetCursorPosCallback(window, &Controller::onCursor);
         glfwSetMouseButtonCallback(window, &Controller::onMouseButton);
+        glfwSetWindowFocusCallback(window, &Controller::onFocus);
 
-        // 默认捕获鼠标（FPS 手感）；Tab 可切换
-        setCapture(true);
+        // 默认捕获鼠标（FPS 手感）；Tab 可切换。
+        // 若窗口启动时没有焦点，先不捕获，等用户点一下窗口再说。
+        setCapture(glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0);
     }
 
     // 每帧调用：取走鼠标增量并清零
@@ -151,16 +153,38 @@ private:
         auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
         if (!self || !self->captured_) return;
 
+        // 只在窗口真正获得焦点时才采纳鼠标增量。
+        // 原因：GLFW_CURSOR_DISABLED 下若窗口失焦（或被沙箱置于后台），
+        // 光标位置会被反复重置，产生巨大的 dx/dy 跳变，把视角瞬间推到 ±89° 极限。
+        if (glfwGetWindowAttrib(w, GLFW_FOCUSED) == 0) return;
+
         if (self->firstMouse_) {
             self->lastX_ = x;
             self->lastY_ = y;
             self->firstMouse_ = false;
             return;
         }
-        self->pendingDx_ += (float)(x - self->lastX_);
-        self->pendingDy_ += (float)(y - self->lastY_);
+        const double dx = x - self->lastX_;
+        const double dy = y - self->lastY_;
         self->lastX_ = x;
         self->lastY_ = y;
+
+        // 单帧增量过大视为异常跳变（如光标被系统重置），丢弃这一帧
+        if (std::fabs(dx) > 200.0 || std::fabs(dy) > 200.0) return;
+
+        self->pendingDx_ += (float)dx;
+        self->pendingDy_ += (float)dy;
+    }
+
+    // 失焦时自动释放鼠标捕获，重新聚焦时不自动捕获（由用户点左键或 Tab）
+    static void onFocus(GLFWwindow* w, int focused) {
+        auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
+        if (!self) return;
+        if (!focused && self->captured_) {
+            glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+            self->captured_ = false;
+        }
+        self->firstMouse_ = true;
     }
 
     static void onMouseButton(GLFWwindow* w, int button, int action, int) {

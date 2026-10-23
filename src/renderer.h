@@ -33,6 +33,11 @@
 
 namespace render {
 
+// ---------------- 全局显示参数（单一来源，避免两处投影不一致） ----------------
+inline constexpr int   kWindowWidth  = 1920;
+inline constexpr int   kWindowHeight = 1080;
+inline constexpr float kFovYDegrees  = 70.0f;   // 垂直视场角
+
 // PNG 编码回调：由外部注入（main.cpp 用 stb_image_write 实现）。
 // 参数：路径、宽、高、RGB 像素（行序已是左上原点）、每行字节数。
 // 返回 true 表示写盘成功。
@@ -518,7 +523,7 @@ private:
         }
 
         const glm::mat4 projection =
-            glm::perspective(glm::radians(45.0f), aspect, 0.1f, 100.0f);
+            glm::perspective(glm::radians(kFovYDegrees), aspect, 0.1f, 100.0f);
 
         glUseProgram(program_);
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));

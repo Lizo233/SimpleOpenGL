@@ -128,9 +128,12 @@ static bool selfCheck(const std::vector<unsigned char>& rgb, int width, int heig
     std::printf("[selfcheck] 分辨率 %dx%d，非背景像素 %ld (%.1f%%)\n",
                 width, height, nonBackground, 100.0 * nonBackground / (double)total);
 
+    // 判定阈值按分辨率比例缩放：固定像素数在换分辨率后会失真，
+    // 这里用「总像素的 0.02%」作为某个面算「可见」的最小面积。
+    const long minFacePixels = (long)(total * 0.0002);
     int visibleFaces = 0;
     for (size_t k = 0; k < counts.size(); ++k) {
-        const bool present = counts[k] > 200;
+        const bool present = counts[k] > minFacePixels;
         if (present) ++visibleFaces;
         std::printf("[selfcheck] %-14s %8ld px  %5.2f%%  %s\n",
                     expects[k].name, counts[k],
@@ -139,7 +142,24 @@ static bool selfCheck(const std::vector<unsigned char>& rgb, int width, int heig
     std::printf("[selfcheck] 可见面数 = %d\n", visibleFaces);
 
     const double coverage = 100.0 * nonBackground / (double)total;
-    const bool pass = (visibleFaces >= 3) && (coverage > 5.0) && (coverage < 60.0);
+
+    // 覆盖率下限由几何推导，而不是写死百分比：
+    // 立方体边长 1、位于距相机约 3.2 处，正面投影占画面比例 ≈ (1/可视高)×(1/可视宽)。
+    // 可视高 = 2·d·tan(fovY/2)，可视宽 = 可视高·aspect。
+    // 这样换 FOV 或分辨率时判据自动跟随，不会像固定 5% 那样在 70° 下误判。
+    const double dist = 3.2;
+    const double tanHalf = std::tan(glm::radians(render::kFovYDegrees) * 0.5);
+    const double viewH = 2.0 * dist * tanHalf;
+    const double viewW = viewH * ((double)width / (double)height);
+    // 斜视角能看到最多 3 个面，实际投影面积约为单面的 1~1.8 倍；取 0.6 作为保守下界
+    const double expectedMin = 100.0 * (1.0 / viewH) * (1.0 / viewW) * 0.6;
+    const double expectedMax = expectedMin * 4.0;
+
+    std::printf("[selfcheck] 覆盖率 %.2f%%（几何期望区间 %.2f%% ~ %.2f%%）\n",
+                coverage, expectedMin, expectedMax);
+
+    const bool pass = (visibleFaces >= 3) &&
+                      (coverage >= expectedMin) && (coverage <= expectedMax);
     std::printf("[selfcheck] 结论 = %s\n", pass ? "PASS" : "FAIL");
     return pass;
 }
@@ -215,8 +235,8 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_SAMPLES, 4);
     if (captureMode) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
 
-    const int kWidth = 960;
-    const int kHeight = 720;
+    const int kWidth = render::kWindowWidth;
+    const int kHeight = render::kWindowHeight;
     GLFWwindow* window =
         glfwCreateWindow(kWidth, kHeight, "Simple OpenGL - Rotating Cube", nullptr, nullptr);
     if (!window) {
@@ -280,7 +300,7 @@ int main(int argc, char** argv) {
                                                glm::vec3(0.0f, 0.0f, 0.0f),
                                                glm::vec3(0.0f, 1.0f, 0.0f));
             const glm::mat4 projection = glm::perspective(
-                glm::radians(45.0f), (float)kWidth / (float)kHeight, 0.1f, 100.0f);
+                glm::radians(render::kFovYDegrees), (float)kWidth / (float)kHeight, 0.1f, 100.0f);
 
             glUseProgram(program);
             glUniformMatrix4fv(uModel, 1, GL_FALSE, glm::value_ptr(model));
