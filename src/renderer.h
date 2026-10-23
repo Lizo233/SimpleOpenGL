@@ -17,6 +17,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
+#include "sky.h"
 #include "terrain.h"
 
 #include <atomic>
@@ -505,6 +506,34 @@ private:
                         terrain::kGroundSize, (int)groundVertexCount_);
         }
 
+        // ---------------- 天空盒 ----------------
+        {
+            skyProgram_ = createProgram(sky::kVertexShader, sky::kFragmentShader);
+            if (!skyProgram_) {
+                std::fprintf(stderr, "[renderer] 天空盒着色器编译失败\n");
+                return false;
+            }
+
+            const std::vector<float> cube = sky::buildSkyCubeVertices();
+            glGenVertexArrays(1, &skyVao_);
+            glGenBuffers(1, &skyVbo_);
+            glBindVertexArray(skyVao_);
+            glBindBuffer(GL_ARRAY_BUFFER, skyVbo_);
+            glBufferData(GL_ARRAY_BUFFER,
+                         (GLsizeiptr)(cube.size() * sizeof(float)),
+                         cube.data(), GL_STATIC_DRAW);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void*)0);
+            glEnableVertexAttribArray(0);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glBindVertexArray(0);
+
+            skyUView_ = glGetUniformLocation(skyProgram_, "uView");
+            skyUProj_ = glGetUniformLocation(skyProgram_, "uProjection");
+            skyUZenith_ = glGetUniformLocation(skyProgram_, "uZenith");
+            skyUHorizon_ = glGetUniformLocation(skyProgram_, "uHorizon");
+            skyUGround_ = glGetUniformLocation(skyProgram_, "uGround");
+        }
+
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_MULTISAMPLE);
 
@@ -523,6 +552,9 @@ private:
         if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
         if (groundVao_) { glDeleteVertexArrays(1, &groundVao_); groundVao_ = 0; }
         if (groundVbo_) { glDeleteBuffers(1, &groundVbo_); groundVbo_ = 0; }
+        if (skyVao_) { glDeleteVertexArrays(1, &skyVao_); skyVao_ = 0; }
+        if (skyVbo_) { glDeleteBuffers(1, &skyVbo_); skyVbo_ = 0; }
+        if (skyProgram_) { glDeleteProgram(skyProgram_); skyProgram_ = 0; }
         if (program_) { glDeleteProgram(program_); program_ = 0; }
     }
 
@@ -550,7 +582,8 @@ private:
             fbh = height_;
         }
 
-        glClearColor(0.08f, 0.10f, 0.14f, 1.0f);
+        // 清屏色用地平线色：天空盒没覆盖到的边缘也不会露出深灰
+        glClearColor(sky::kHorizonColor.r, sky::kHorizonColor.g, sky::kHorizonColor.b, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
         const float aspect = (float)fbw / (float)fbh;
@@ -596,8 +629,33 @@ private:
         glUniformMatrix4fv(uView_, 1, GL_FALSE, glm::value_ptr(view));
         glUniformMatrix4fv(uProjection_, 1, GL_FALSE, glm::value_ptr(projection));
 
+        // ---------------- 天空盒 ----------------
+        // 最先画，且关深度写入：它永远在远平面（gl_Position.xyww），
+        // 让后续几何正常覆盖它。必须先画，否则深度测试会把天空挡掉。
+        if (skyProgram_) {
+            glDepthMask(GL_FALSE);
+            glDepthFunc(GL_LEQUAL);
+            // 天空盒是从内侧看，默认的背面剔除会把它整个剔掉
+            glDisable(GL_CULL_FACE);
+            glUseProgram(skyProgram_);
+            glUniformMatrix4fv(skyUView_, 1, GL_FALSE, glm::value_ptr(view));
+            glUniformMatrix4fv(skyUProj_, 1, GL_FALSE, glm::value_ptr(projection));
+            glUniform3fv(skyUZenith_, 1, glm::value_ptr(sky::kZenithColor));
+            glUniform3fv(skyUHorizon_, 1, glm::value_ptr(sky::kHorizonColor));
+            glUniform3fv(skyUGround_, 1, glm::value_ptr(sky::kGroundColor));
+            glBindVertexArray(skyVao_);
+            glDrawArrays(GL_TRIANGLES, 0, sky::kSkyVertexCount);
+            glBindVertexArray(0);
+            // 本项目全程未启用面剔除，这里恢复为关闭，避免状态与初始化时不一致
+            glDisable(GL_CULL_FACE);
+            glDepthFunc(GL_LESS);
+            glDepthMask(GL_TRUE);
+            glUseProgram(program_);
+        }
+
         // 雾参数：雾色与清屏色一致，远处地面才能自然融入天空
-        const glm::vec3 fogColor(0.08f, 0.10f, 0.14f);
+        // 雾色用地平线色：地面远处淡出后与天空无缝衔接
+        const glm::vec3 fogColor = sky::kHorizonColor;
         glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
         glUniform1f(uFogStart_, kFogStart);
         glUniform1f(uFogEnd_, kFogEnd);
@@ -718,6 +776,15 @@ private:
     GLuint groundVao_ = 0;
     GLuint groundVbo_ = 0;
     GLsizei groundVertexCount_ = 0;
+
+    GLuint skyProgram_ = 0;
+    GLuint skyVao_ = 0;
+    GLuint skyVbo_ = 0;
+    GLint skyUView_ = -1;
+    GLint skyUProj_ = -1;
+    GLint skyUZenith_ = -1;
+    GLint skyUHorizon_ = -1;
+    GLint skyUGround_ = -1;
     GLint uModel_ = -1;
     GLuint uView_ = 0;
     GLuint uProjection_ = 0;

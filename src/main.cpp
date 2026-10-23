@@ -39,6 +39,7 @@
 #include "gctl.h"
 #include "input.h"
 #include "renderer.h"
+#include "sky.h"
 
 // renderer.h 的静态成员定义（本处唯一）
 render::PngWriter render::Renderer::s_pngWriter = nullptr;
@@ -107,12 +108,18 @@ static bool selfCheck(const std::vector<unsigned char>& rgb, int width, int heig
     long nonBackground = 0;
     const size_t total = (size_t)width * height;
 
+    // 背景色取自天空地平线色（与清屏色一致），不能写死旧深灰色值
+    const int bgR = (int)(sky::kHorizonColor.r * 255.0f + 0.5f);
+    const int bgG = (int)(sky::kHorizonColor.g * 255.0f + 0.5f);
+    const int bgB = (int)(sky::kHorizonColor.b * 255.0f + 0.5f);
+    std::printf("[selfcheck] 背景色基准 = (%d,%d,%d)\n", bgR, bgG, bgB);
+
     for (size_t i = 0; i < total; ++i) {
         const unsigned char r = rgb[i * 3 + 0];
         const unsigned char g = rgb[i * 3 + 1];
         const unsigned char b = rgb[i * 3 + 2];
 
-        const bool isBg = (std::abs(r - 20) <= 6 && std::abs(g - 26) <= 6 && std::abs(b - 36) <= 6);
+        const bool isBg = (std::abs(r - bgR) <= 6 && std::abs(g - bgG) <= 6 && std::abs(b - bgB) <= 6);
         if (!isBg) ++nonBackground;
 
         for (size_t k = 0; k < counts.size(); ++k) {
@@ -302,7 +309,9 @@ int main(int argc, char** argv) {
         bool pass = false;
         for (int frame = 0; frame < 5; ++frame) {
             glViewport(0, 0, kWidth, kHeight);
-            glClearColor(0.08f, 0.10f, 0.14f, 1.0f);
+            // 与主渲染路径一致的天空色背景
+            glClearColor(sky::kHorizonColor.r, sky::kHorizonColor.g,
+                         sky::kHorizonColor.b, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
             // 顶点是 [0,1]³（一格），要绕自身中心转需先平移到中心再转回来，
