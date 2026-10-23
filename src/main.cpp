@@ -216,6 +216,41 @@ static std::string cameraJson(const render::CameraState& cam) {
     return buf;
 }
 
+// 加载一张贴图为 RGBA8（供纹理数组使用）
+static bool loadTextureRgba(const char* path, render::TextureData& out) {
+    int w = 0, h = 0, ch = 0;
+    stbi_set_flip_vertically_on_load(0);   // 纹理数组按行自上而下，不翻转
+    unsigned char* data = stbi_load(path, &w, &h, &ch, 4);   // 强制 RGBA
+    if (!data) {
+        std::fprintf(stderr, "[texture] 加载失败 %s: %s\n", path, stbi_failure_reason());
+        return false;
+    }
+    out.name = path;
+    out.width = w;
+    out.height = h;
+    out.pixels.assign(data, data + (size_t)w * h * 4);
+    stbi_image_free(data);
+    return true;
+}
+
+// 按 chunkmesh.h 约定的层顺序加载三张草方块贴图
+static bool loadBlockAtlas(std::vector<render::TextureData>& out) {
+    struct Entry { const char* path; int expectLayer; };
+    const Entry entries[] = {
+        { "assets/textures/grass_top.png",    world::kLayerGrassTop    },
+        { "assets/textures/grass_side.png",   world::kLayerGrassSide   },
+        { "assets/textures/grass_bottom.png", world::kLayerGrassBottom },
+    };
+
+    out.resize(world::kLayerCount);
+    for (const auto& e : entries) {
+        render::TextureData tex;
+        if (!loadTextureRgba(e.path, tex)) return false;
+        out[e.expectLayer] = std::move(tex);
+    }
+    return true;
+}
+
 // ---------------- 主程序 ----------------
 int main(int argc, char** argv) {
     bool controlEnabled = false;
@@ -240,8 +275,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    // 请求 4.6 Core：纹理数组本身 3.3 就有，但 glTexStorage3D 是 4.2 的函数。
+    // 用 3.3 上下文时 GLAD 不会加载 4.2 的入口点，调用会直接访问空指针崩溃（实际踩过）。
+    // 4.6 是 GLAD 与这块显卡（RTX 5070 Ti）共同支持的上限。
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 6);
     glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
     glfwWindowHint(GLFW_SAMPLES, 4);
     // 启动时不抢焦点：否则程序一开就把用户正在用的窗口顶掉，鼠标也会被拽走。
@@ -373,6 +411,19 @@ int main(int argc, char** argv) {
 
     render::Renderer renderer;
     render::Renderer::setPngWriter(&pngWriterImpl);
+
+    // 加载方块贴图（纹理数组），必须在 start 之前注入
+    {
+        std::vector<render::TextureData> atlas;
+        if (!loadBlockAtlas(atlas)) {
+            std::fprintf(stderr, "贴图加载失败，无法继续\n");
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return 1;
+        }
+        renderer.setAtlas(std::move(atlas));
+    }
+
     if (!renderer.start(window, kWidth, kHeight)) {
         std::fprintf(stderr, "渲染线程启动失败\n");
         glfwDestroyWindow(window);

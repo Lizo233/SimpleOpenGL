@@ -85,20 +85,20 @@ static void testRoundTrip() {
     std::printf("  往返 %d 个坐标\n", tested);
 }
 
-// 3. 网格生成：验证隐藏面剔除与「侧面分两段」的顶点计数
+// 3. 网格生成：验证隐藏面剔除的顶点计数
 //
-// 顶点计数规则（重要）：
-//   顶面 = 1 个四边形 = 6 顶点
-//   底面 = 1 个四边形 = 6 顶点
-//   侧面 = 2 段（草边 + 泥土），每段 1 个四边形 = 6 顶点，共 12 顶点
-// 所以一个六面全可见的方块 = 6 + 6 + 4*12 = 60 顶点，不是 36。
+// 顶点计数规则（改为纹理数组后）：
+//   每个面 = 1 个四边形 = 6 顶点（pos 3 + uv 2 + layer 1 = 6 float）
+//   侧面不再拆两段 —— grass_side.png 自带草边，一张贴图即可
+//   所以六面全可见的方块 = 6 × 6 = 36 顶点
+//
+// 历史：纯顶点色方案里侧面要拆「草边 + 泥土」两段，那时是 60 顶点。
 static void testMesh() {
     std::printf("[test] 隐藏面剔除\n");
     using namespace world;
 
-    constexpr int kFaceVerts = 6;      // 一个四边形
-    constexpr int kSideVerts = 12;     // 侧面分两段
-    constexpr int kFullBlock = kFaceVerts + kFaceVerts + 4 * kSideVerts;   // 60
+    constexpr int kFaceVerts = 6;                       // 一个四边形
+    constexpr int kFullBlock = 6 * kFaceVerts;          // 36
 
     // --- 单方块：6 面全出 ---
     {
@@ -109,11 +109,10 @@ static void testMesh() {
         buildChunkVertices(c, v);
         const int verts = (int)(v.size() / 6);
         std::printf("  单方块顶点数 = %d（期望 %d）\n", verts, kFullBlock);
-        check(verts == kFullBlock, "单方块应为 60 顶点");
+        check(verts == kFullBlock, "单方块应为 36 顶点");
     }
 
-    // --- 两个水平相邻（+X 方向）：中间两个侧面被剔除 ---
-    // 各去掉一个侧面 = 2 * 12 = 24 顶点
+    // --- 两个水平相邻（+X 方向）：中间两个面被剔除，少 2 面 = 12 顶点 ---
     {
         Chunk c;
         c.pos = { 0, 0, 0 };
@@ -122,14 +121,14 @@ static void testMesh() {
         std::vector<float> v;
         buildChunkVertices(c, v);
         const int verts = (int)(v.size() / 6);
-        const int expect = kFullBlock * 2 - 2 * kSideVerts;
+        const int expect = kFullBlock * 2 - 2 * kFaceVerts;
         std::printf("  两相邻方块顶点数 = %d（期望 %d）\n", verts, expect);
         check(verts == expect, "两相邻方块顶点数");
     }
 
     // --- 一个 16x16 满层（y=0 平面）---
-    // 顶面 256 面 + 底面 256 面 = 512 四边形 = 3072 顶点
-    // 四周：4 边 × 16 格 × 12 顶点 = 768 顶点
+    // 顶面 256 + 底面 256 = 512 四边形；四周 4 边 × 16 格 = 64 四边形
+    // 合计 576 面 × 6 顶点 = 3456
     {
         Chunk c;
         c.pos = { 0, 0, 0 };
@@ -140,7 +139,7 @@ static void testMesh() {
         std::vector<float> v;
         buildChunkVertices(c, v);
         const int verts = (int)(v.size() / 6);
-        const int expect = 512 * kFaceVerts + 4 * kChunkSize * kSideVerts;
+        const int expect = (512 + 4 * kChunkSize) * kFaceVerts;
         std::printf("  满层 16x16 顶点数 = %d（期望 %d）\n", verts, expect);
         check(verts == expect, "满层顶点数");
     }
@@ -154,7 +153,7 @@ static void testMesh() {
         buildChunkVertices(c, v);
         const int verts = (int)(v.size() / 6);
         std::printf("  角落方块顶点数 = %d（期望 %d，边缘面可见）\n", verts, kFullBlock);
-        check(verts == kFullBlock, "角落方块应为 60 顶点");
+        check(verts == kFullBlock, "角落方块应为 36 顶点");
     }
 
     // --- 全空气：无顶点 ---
@@ -164,6 +163,22 @@ static void testMesh() {
         buildChunkVertices(c, v);
         std::printf("  空 chunk 顶点数 = %d（期望 0）\n", (int)(v.size() / 6));
         check(v.empty(), "空 chunk 应无顶点");
+    }
+
+    // --- 顶点属性：layer 必须落在 [0, kLayerCount) ---
+    {
+        Chunk c;
+        c.pos = { 0, 0, 0 };
+        c.set(4, 4, 4, kBlockGrass);
+        std::vector<float> v;
+        buildChunkVertices(c, v);
+        bool layerOk = true;
+        for (size_t i = 5; i < v.size(); i += 6) {
+            const float layer = v[i];
+            if (layer < 0.0f || layer >= (float)kLayerCount) { layerOk = false; break; }
+        }
+        std::printf("  layer 取值范围合法 = %s\n", layerOk ? "是" : "否");
+        check(layerOk, "layer 必须落在 [0, kLayerCount)");
     }
 }
 

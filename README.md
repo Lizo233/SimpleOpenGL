@@ -39,6 +39,41 @@ simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
 
 控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
 
+## 方块材质：纹理数组
+
+方块用 `GL_TEXTURE_2D_ARRAY` 贴图，不再是纯顶点色。
+
+| 层 | 贴图 | 用途 |
+|---|---|---|
+| 0 | `grass_top.png` | 顶面 |
+| 1 | `grass_side.png` | 侧面（**自带草边**） |
+| 2 | `grass_bottom.png` | 底面 / 泥土 |
+
+顶点格式 `pos(3) + uv(2) + layer(1)` = 6 float，`layer` 指向纹理层。
+
+### 关键发现：侧面不需要拆两段
+
+`grass_side.png` 第 0~3 行是绿色、第 4 行起是泥土色，**贴图本身已带草边**。
+所以每面就是 1 个四边形，方块顶点数从纯色方案的 60 降回 **36**。
+
+（纯色方案里必须拆「草边 + 泥土」两段才能模拟这个效果，那是权宜之计。）
+
+### 必须用最近邻过滤
+
+```cpp
+glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+```
+
+否则 16×16 像素图会被线性插值糊成一片，失去像素风。
+
+### 上下文必须是 4.2+
+
+`glTexStorage3D` 是 **GL 4.2** 的函数。用 3.3 上下文时 GLAD 不会加载它的入口点
+（`glad.c` 里 `if(!GLAD_GL_VERSION_4_2) return;`），函数指针保持 NULL，
+**调用会直接访问空指针崩溃**（`0xC0000005`，无任何输出）。
+
+所以 `main.cpp` 请求 **4.6 Core**。这是 GLAD 与这块显卡共同支持的上限。
+
 ## Chunk 系统
 
 地形由 16×16×16 的 Chunk 组成，取代了早期的整体地面网格。

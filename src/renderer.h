@@ -21,6 +21,7 @@
 #include "chunkmesh.h"
 #include "sky.h"
 #include "terrain.h"
+#include "textures.h"
 #include "world.h"
 
 #include <atomic>
@@ -58,6 +59,11 @@ using PngWriter = bool (*)(const char* path, int w, int h,
                            const unsigned char* rgbTopLeft, int rowStride);
 
 // ---------------- 着色器源码 ----------------
+// 注意：这里有两套着色器。
+//   kVertexShader / kFragmentShader        —— 顶点色，用于调试立方体
+//   kChunkVertexShader / kChunkFragmentShader —— 纹理数组，用于地形 chunk
+// 分开是因为顶点属性布局不同（颜色 vs uv+layer），混用会互相拖累。
+
 inline const char* kVertexShader = R"GLSL(
 #version 330 core
 layout (location = 0) in vec3 aPos;
@@ -92,10 +98,59 @@ uniform vec3  uEyePos;
 
 void main()
 {
-    // 距离雾：让远处地面自然淡入天空色，避免地平线处无限延伸的格子感
     float d = length(uEyePos - vWorldPos);
     float fog = clamp((d - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
     FragColor = vec4(mix(vColor, uFogColor, fog), 1.0);
+}
+)GLSL";
+
+// ---------------- Chunk 着色器（纹理数组） ----------------
+inline const char* kChunkVertexShader = R"GLSL(
+#version 330 core
+layout (location = 0) in vec3 aPos;
+layout (location = 1) in vec2 aUV;
+layout (location = 2) in float aLayer;
+
+out vec2 vUV;
+out float vLayer;
+out vec3 vWorldPos;
+
+uniform mat4 uModel;
+uniform mat4 uView;
+uniform mat4 uProjection;
+
+void main()
+{
+    vUV = aUV;
+    vLayer = aLayer;
+    vec4 world = uModel * vec4(aPos, 1.0);
+    vWorldPos = world.xyz;
+    gl_Position = uProjection * uView * world;
+}
+)GLSL";
+
+inline const char* kChunkFragmentShader = R"GLSL(
+#version 330 core
+in vec2 vUV;
+in float vLayer;
+in vec3 vWorldPos;
+out vec4 FragColor;
+
+uniform sampler2DArray uAtlas;   // 纹理数组
+uniform vec3  uFogColor;
+uniform float uFogStart;
+uniform float uFogEnd;
+uniform vec3  uEyePos;
+
+void main()
+{
+    // layer 是 flat 传下来的整数层索引，取该层对应 UV
+    vec4 tex = texture(uAtlas, vec3(vUV, vLayer));
+
+    // 距离雾：远处淡入天空色
+    float d = length(uEyePos - vWorldPos);
+    float fog = clamp((d - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
+    FragColor = vec4(mix(tex.rgb, uFogColor, fog), 1.0);
 }
 )GLSL";
 
@@ -470,6 +525,21 @@ private:
         program_ = createProgram(kVertexShader, kFragmentShader);
         if (!program_) return false;
 
+        // chunk 专用着色器（纹理数组 + uv + layer）
+        chunkProgram_ = createProgram(kChunkVertexShader, kChunkFragmentShader);
+        if (!chunkProgram_) {
+            std::fprintf(stderr, "[renderer] chunk 着色器编译失败\n");
+            return false;
+        }
+        chunkUModel_ = glGetUniformLocation(chunkProgram_, "uModel");
+        chunkUView_ = glGetUniformLocation(chunkProgram_, "uView");
+        chunkUProj_ = glGetUniformLocation(chunkProgram_, "uProjection");
+        chunkUAtlas_ = glGetUniformLocation(chunkProgram_, "uAtlas");
+        chunkUFogColor_ = glGetUniformLocation(chunkProgram_, "uFogColor");
+        chunkUFogStart_ = glGetUniformLocation(chunkProgram_, "uFogStart");
+        chunkUFogEnd_ = glGetUniformLocation(chunkProgram_, "uFogEnd");
+        chunkUEyePos_ = glGetUniformLocation(chunkProgram_, "uEyePos");
+
         glGenVertexArrays(1, &vao_);
         glGenBuffers(1, &vbo_);
 
@@ -486,7 +556,11 @@ private:
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindVertexArray(0);
 
-        // 地面改由 Chunk 系统提供，这里不再预生成整体网格。
+        // ---------------- 纹理数组 ----------------
+        if (!uploadAtlasLocked()) {
+            std::fprintf(stderr, "[renderer] 纹理数组创建失败\n");
+            return false;
+        }
         // Chunk 的 GPU 资源由 submitMesh()/processUploads() 动态创建。
 
         // ---------------- 天空盒 ----------------
@@ -646,10 +720,15 @@ private:
         // 上传本帧限额内的 chunk 网格（渲染线程独占 GL）
         processUploads(kUploadBudgetPerFrame);
 
-        // 画所有 chunk（顶点已是世界坐标，用单位矩阵）
-        drawChunks();
+        // 画所有 chunk（纹理数组着色器；顶点已是世界坐标，用单位矩阵）
+        drawChunks(view, projection, glm::vec3(cam.x, cam.y, cam.z), fogColor);
 
-        // 再画立方体
+        // 再画调试立方体（顶点色着色器）
+        glUseProgram(program_);
+        glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
+        glUniform1f(uFogStart_, kFogStart);
+        glUniform1f(uFogEnd_, kFogEnd);
+        glUniform3f(uEyePos_, cam.x, cam.y, cam.z);
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
         glBindVertexArray(vao_);
         glDrawArrays(GL_TRIANGLES, 0, 36);
@@ -756,6 +835,23 @@ private:
     GLuint groundVbo_ = 0;
     GLsizei groundVertexCount_ = 0;
 
+    // ---------------- 纹理数组 ----------------
+    GLuint atlasTex_ = 0;
+    std::mutex atlasMutex_;
+    std::vector<TextureData> atlasPending_;
+    bool atlasDirty_ = false;
+
+    // chunk 着色器
+    GLuint chunkProgram_ = 0;
+    GLint chunkUModel_ = -1;
+    GLint chunkUView_ = -1;
+    GLint chunkUProj_ = -1;
+    GLint chunkUAtlas_ = -1;
+    GLint chunkUFogColor_ = -1;
+    GLint chunkUFogStart_ = -1;
+    GLint chunkUFogEnd_ = -1;
+    GLint chunkUEyePos_ = -1;
+
     // ---------------- Chunk GPU 资源 ----------------
     struct ChunkGpu {
         GLuint vao = 0;
@@ -763,6 +859,76 @@ private:
         GLsizei vertexCount = 0;
         uint32_t version = 0;
     };
+
+public:
+    // 主线程调用（start 之前）：提供贴图数据，渲染线程创建上下文后上传
+    void setAtlas(std::vector<TextureData> texs) {
+        std::lock_guard<std::mutex> lk(atlasMutex_);
+        atlasPending_ = std::move(texs);
+        atlasDirty_ = true;
+    }
+
+private:
+    // 渲染线程调用：把待上传的贴图做成 GL_TEXTURE_2D_ARRAY
+    bool uploadAtlasLocked() {
+        std::vector<TextureData> texs;
+        {
+            std::lock_guard<std::mutex> lk(atlasMutex_);
+            if (!atlasDirty_ || atlasPending_.empty()) {
+                std::fprintf(stderr, "[renderer] 没有待上传的贴图\n");
+                return true;
+            }
+            texs = atlasPending_;
+            atlasDirty_ = false;
+        }
+
+        std::printf("[renderer] 开始创建纹理数组，%d 层\n", (int)texs.size());
+        std::fflush(stdout);
+
+        const int layers = (int)texs.size();
+        const int w = texs[0].width;
+        const int h = texs[0].height;
+
+        // 所有层必须同尺寸，否则 glTexSubImage3D 会写错
+        for (const auto& t : texs) {
+            if (t.width != w || t.height != h) {
+                std::fprintf(stderr, "[renderer] 贴图尺寸不一致：%s %dx%d vs %dx%d\n",
+                             t.name.c_str(), t.width, t.height, w, h);
+                return false;
+            }
+            if (t.pixels.size() != (size_t)w * h * 4) {
+                std::fprintf(stderr, "[renderer] 贴图像素数据大小不符：%s 期望 %zu 实际 %zu\n",
+                             t.name.c_str(), (size_t)w * h * 4, t.pixels.size());
+                return false;
+            }
+        }
+
+        if (atlasTex_) glDeleteTextures(1, &atlasTex_);
+        glGenTextures(1, &atlasTex_);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, atlasTex_);
+
+        // 16x16 贴图，4 级 mipmap 足够（16->8->4->2->1 需要 5 级，取 5）
+        glTexStorage3D(GL_TEXTURE_2D_ARRAY, 5, GL_RGBA8, w, h, layers);
+
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        for (int i = 0; i < layers; ++i) {
+            glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i, w, h, 1,
+                            GL_RGBA, GL_UNSIGNED_BYTE, texs[i].pixels.data());
+        }
+
+        // 像素风必须用最近邻，否则会被插值糊掉
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+
+        std::printf("[renderer] 纹理数组：%d 层 %dx%d\n", layers, w, h);
+        return true;
+    }
+
+private:
 
 public:
     // 工作线程调用：投递一块已算好的网格，由渲染线程上传
@@ -805,12 +971,16 @@ private:
                 glGenBuffers(1, &gpu.vbo);
                 glBindVertexArray(gpu.vao);
                 glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
+                // 顶点格式：pos(3) + uv(2) + layer(1) = 6 float
                 constexpr GLsizei stride = 6 * sizeof(float);
                 glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)0);
                 glEnableVertexAttribArray(0);
-                glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride,
                                       (void*)(3 * sizeof(float)));
                 glEnableVertexAttribArray(1);
+                glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, stride,
+                                      (void*)(5 * sizeof(float)));
+                glEnableVertexAttribArray(2);
             } else {
                 glBindVertexArray(gpu.vao);
                 glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
@@ -832,10 +1002,25 @@ private:
         chunkGpuCount_.store((int)chunkGpu_.size());
     }
 
-    // 渲染线程调用：画所有 chunk
-    void drawChunks() {
+    // 渲染线程调用：画所有 chunk（使用纹理数组着色器）
+    void drawChunks(const glm::mat4& view, const glm::mat4& projection,
+                    const glm::vec3& eye, const glm::vec3& fogColor) {
+        if (!chunkProgram_ || !atlasTex_) return;
+
+        glUseProgram(chunkProgram_);
         const glm::mat4 identity(1.0f);
-        glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniformMatrix4fv(chunkUModel_, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniformMatrix4fv(chunkUView_, 1, GL_FALSE, glm::value_ptr(view));
+        glUniformMatrix4fv(chunkUProj_, 1, GL_FALSE, glm::value_ptr(projection));
+        glUniform3fv(chunkUFogColor_, 1, glm::value_ptr(fogColor));
+        glUniform1f(chunkUFogStart_, kFogStart);
+        glUniform1f(chunkUFogEnd_, kFogEnd);
+        glUniform3f(chunkUEyePos_, eye.x, eye.y, eye.z);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, atlasTex_);
+        glUniform1i(chunkUAtlas_, 0);
+
         for (auto& kv : chunkGpu_) {
             const ChunkGpu& g = kv.second;
             if (g.vao == 0 || g.vertexCount == 0) continue;
