@@ -489,6 +489,20 @@ int main(int argc, char** argv) {
             }
             inputCtl.consumeMouse();
 
+            // 鼠标点击 -> 挖 / 放（真机左键右键，和 Agent 的 dig/place 走同一条链路）
+            for (int n = inputCtl.takeDigClicks(); n > 0; --n) {
+                const std::string r = handler.doDig();
+                if (r.find("\"ok\":false") != std::string::npos) {
+                    LOG_DEBUG << "挖掘失败: " << r;
+                }
+            }
+            for (int n = inputCtl.takePlaceClicks(); n > 0; --n) {
+                const std::string r = handler.doPlace();
+                if (r.find("\"ok\":false") != std::string::npos) {
+                    LOG_DEBUG << "放置失败: " << r;
+                }
+            }
+
             if (inputCtl.quitRequested()) {
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
                 inputCtl.clearQuit();

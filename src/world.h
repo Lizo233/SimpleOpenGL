@@ -81,6 +81,18 @@ public:
         return (int)chunks_.size();
     }
 
+    // 按世界坐标写一个方块；目标 chunk 不存在时自动创建。
+    // 供命令与自检使用（不含依赖上层的逻辑）。
+    bool setBlockAt(int wx, int wy, int wz, uint8_t id) {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        const ChunkPos cp = chunkOf(wx, wy, wz);
+        Chunk* c = getOrCreateLocked(cp);
+        int lx, ly, lz;
+        localOf(wx, wy, wz, lx, ly, lz);
+        c->set(lx, ly, lz, id);
+        return true;
+    }
+
     // 取 chunk（可能为空）
     std::shared_ptr<Chunk> find(const ChunkPos& p) {
         std::lock_guard<std::mutex> lk(chunkMutex_);

@@ -191,17 +191,50 @@ private:
     static void onMouseButton(GLFWwindow* w, int button, int action, int) {
         auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
         if (!self) return;
-        // 左键在未捕获时点击画面 -> 重新捕获（常见 FPS 交互）
-        if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS && !self->captured_) {
-            self->setCapture(true);
+
+        // 未捕获时左键点击画面 -> 重新捕获（常见 FPS 交互），
+        // 这一次点击只用于捕获，不再当作挖掘指令。
+        if (!self->captured_) {
+            if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
+                self->setCapture(true);
+            }
+            return;
+        }
+
+        if (action != GLFW_PRESS) return;
+        if (button == GLFW_MOUSE_BUTTON_LEFT) {
+            ++self->digClicks_;      // 左键：挖
+        } else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
+            ++self->placeClicks_;    // 右键：放
         }
     }
 
+public:
+    // 取走本帧累计的点击次数（取完归零）
+    int takeDigClicks() {
+        const int n = digClicks_;
+        digClicks_ = 0;
+        return n;
+    }
+    int takePlaceClicks() {
+        const int n = placeClicks_;
+        placeClicks_ = 0;
+        return n;
+    }
+
+    // 供 Agent 模拟点击（等价于按一次左/右键）
+    void queueDigClick()   { ++digClicks_; }
+    void queuePlaceClick() { ++placeClicks_; }
+
+private:
     GLFWwindow* window_ = nullptr;
 
     bool captured_ = false;
     bool firstMouse_ = true;
     double lastX_ = 0.0, lastY_ = 0.0;
+
+    int digClicks_ = 0;
+    int placeClicks_ = 0;
 
     float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
     float virtualDx_ = 0.0f, virtualDy_ = 0.0f;

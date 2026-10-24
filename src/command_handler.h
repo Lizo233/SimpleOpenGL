@@ -19,10 +19,14 @@
 
 #include "gctl.h"
 #include "input.h"
+#include "raycast.h"
 #include "renderer.h"
 #include "world.h"
 
 namespace game {
+
+// 拾取距离上限（格）。Minecraft 是 5 格（创造模式）到 4.5 格（生存），这里取 5。
+inline constexpr float kReachDistance = 5.0f;
 
 // ---------------- JSON 取值工具 ----------------
 // 极简实现：只处理本项目用到的顶层标量，不引第三方 JSON 库。
@@ -83,12 +87,20 @@ public:
         if (cmd.verb == "movespeed")   return cmdMoveSpeed(raw, id);
         if (cmd.verb == "setblock")    return cmdSetBlock(raw, id);
         if (cmd.verb == "getblock")    return cmdGetBlock(raw, id);
+        if (cmd.verb == "pick")        return cmdPick(id);
+        if (cmd.verb == "dig")         return cmdDig(id);
+        if (cmd.verb == "place")       return cmdPlace(raw, id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
         if (cmd.verb == "quit")        return cmdQuit(id);
 
         return "{\"ok\":false,\"id\":" + std::to_string(id) +
                ",\"error\":\"unknown_cmd\",\"verb\":\"" + cmd.verb + "\"}";
     }
+
+    // ---------------- 供主循环驱动：鼠标点击 ----------------
+    // 返回给调用方的响应 JSON 仅用于日志，不参与控制通道回包
+    std::string doDig() { return cmdDig(0); }
+    std::string doPlace() { return cmdPlace("", 0); }
 
     // ---------------- 供主循环查询的状态 ----------------
     // 主循环每帧调用，处理完命令后取走标志
@@ -277,6 +289,129 @@ private:
                       "{\"ok\":true,\"id\":%lld,\"chunk\":[%d,%d,%d],"
                       "\"local\":[%d,%d,%d],\"block\":%d}",
                       id, cp.x, cp.y, cp.z, lx, ly, lz, block);
+        return res;
+    }
+
+    // ---------------- pick：准星指向的方块 ----------------
+    // 从相机位置沿视线方向做射线拾取，返回命中的方块与命中面法线。
+    std::string cmdPick(long long id) {
+        const render::CameraState cam = renderer_.camera();
+        const glm::vec3 eye(cam.x, cam.y, cam.z);
+        // 与渲染器用的是同一个公式，保证拾取方向 == 画面中心方向
+        const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
+
+        const world::RayHit hit =
+            world::raycastVoxel(world_, eye, dir, kReachDistance);
+
+        char res[512];
+        if (!hit.hit) {
+            std::snprintf(res, sizeof(res),
+                          "{\"ok\":true,\"id\":%lld,\"hit\":false,"
+                          "\"eye\":[%.3f,%.3f,%.3f],\"dir\":[%.4f,%.4f,%.4f],\"reach\":%.1f}",
+                          id, eye.x, eye.y, eye.z, dir.x, dir.y, dir.z,
+                          (double)kReachDistance);
+            return res;
+        }
+
+        std::snprintf(res, sizeof(res),
+                      "{\"ok\":true,\"id\":%lld,\"hit\":true,"
+                      "\"block\":[%d,%d,%d],\"normal\":[%d,%d,%d],"
+                      "\"type\":%d,\"dist\":%.3f}",
+                      id, hit.bx, hit.by, hit.bz, hit.nx, hit.ny, hit.nz,
+                      (int)hit.block, (double)hit.distance);
+        return res;
+    }
+
+    // ---------------- dig：挖掉准星指向的方块 ----------------
+    std::string cmdDig(long long id) {
+        const render::CameraState cam = renderer_.camera();
+        const glm::vec3 eye(cam.x, cam.y, cam.z);
+        const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
+
+        const world::RayHit hit =
+            world::raycastVoxel(world_, eye, dir, kReachDistance);
+
+        if (!hit.hit) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"no_target\"}";
+        }
+
+        auto chunk = world_.find(world::chunkOf(hit.bx, hit.by, hit.bz));
+        if (!chunk) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"chunk_not_found\"}";
+        }
+
+        int lx, ly, lz;
+        world::localOf(hit.bx, hit.by, hit.bz, lx, ly, lz);
+        const uint8_t oldId = chunk->get(lx, ly, lz);
+        chunk->set(lx, ly, lz, world::kBlockAir);
+
+        char res[512];
+        std::snprintf(res, sizeof(res),
+                      "{\"ok\":true,\"id\":%lld,\"block\":[%d,%d,%d],"
+                      "\"old\":%d,\"new\":0,\"dist\":%.3f,\"version\":%u}",
+                      id, hit.bx, hit.by, hit.bz, (int)oldId,
+                      (double)hit.distance, chunk->version.load());
+        return res;
+    }
+
+    // ---------------- place：在准星命中面的外侧放方块 ----------------
+    // 默认放草方块；可用 block= 指定类型。
+    // 若目标位置已被实体方块占据，则拒绝（避免覆盖已有方块）。
+    std::string cmdPlace(const std::string& raw, long long id) {
+        double wantBlock = (double)world::kBlockGrass;
+        jsonFindNumber(raw, "block", wantBlock);
+        const uint8_t newId = (uint8_t)(int)wantBlock;
+
+        const render::CameraState cam = renderer_.camera();
+        const glm::vec3 eye(cam.x, cam.y, cam.z);
+        const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
+
+        const world::RayHit hit =
+            world::raycastVoxel(world_, eye, dir, kReachDistance);
+
+        if (!hit.hit) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"no_target\"}";
+        }
+
+        // 放置位置 = 命中方块 + 命中面法线
+        const int px = hit.bx + hit.nx;
+        const int py = hit.by + hit.ny;
+        const int pz = hit.bz + hit.nz;
+
+        // 先检查该位置是否已被占据
+        if (world::getBlockAt(world_, px, py, pz) != world::kBlockAir) {
+            char res[256];
+            std::snprintf(res, sizeof(res),
+                          "{\"ok\":false,\"id\":%lld,\"error\":\"occupied\","
+                          "\"target\":[%d,%d,%d]}",
+                          id, px, py, pz);
+            return res;
+        }
+
+        const world::ChunkPos cp = world::chunkOf(px, py, pz);
+        auto chunk = world_.find(cp);
+        if (!chunk) {
+            // 目标 chunk 还不存在：目前只允许在已加载的 chunk 内放置
+            char res[256];
+            std::snprintf(res, sizeof(res),
+                          "{\"ok\":false,\"id\":%lld,\"error\":\"chunk_not_loaded\","
+                          "\"target\":[%d,%d,%d],\"chunk\":[%d,%d,%d]}",
+                          id, px, py, pz, cp.x, cp.y, cp.z);
+            return res;
+        }
+
+        int lx, ly, lz;
+        world::localOf(px, py, pz, lx, ly, lz);
+        chunk->set(lx, ly, lz, newId);
+
+        char res[384];
+        std::snprintf(res, sizeof(res),
+                      "{\"ok\":true,\"id\":%lld,\"block\":[%d,%d,%d],"
+                      "\"placed\":%d,\"version\":%u}",
+                      id, px, py, pz, (int)newId, chunk->version.load());
         return res;
     }
 

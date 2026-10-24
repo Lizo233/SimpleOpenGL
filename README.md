@@ -39,6 +39,68 @@ simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
 
 控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
 
+## 挖方块 / 放方块
+
+准星指向哪个方块就挖哪个。用**体素射线 DDA**（Amanatides & Woo）从相机沿视线
+逐格前进，每步只跨一个体素边界，因此不会漏格。
+
+### 操作
+
+| 输入 | 动作 |
+|---|---|
+| **鼠标左键** | 挖掉准星指向的方块 |
+| **鼠标右键** | 在命中面的外侧放一个草方块 |
+
+拾取距离 **5 格**（`game::kReachDistance`）。
+
+### 关键实现点
+
+**1. 拾取方向必须与渲染方向同一公式**
+
+`raycast.h` 的 `forwardFromAngles(yaw, pitch)` 返回 `(sy·cp, sp, -cy·cp)`，
+与 `renderer.h` 里构造 view 矩阵用的公式完全一致。两处若不一致，
+准星指向和实际挖到的方块会错位。
+
+**2. DDA 而不是采样**
+
+采样（沿射线每隔 0.1 格取点）会漏掉薄墙；DDA 每步只跨一个边界，不会漏。
+`experiments/raycast_selftest.cpp` 里专门用一堵 1 格厚的墙验证这点。
+
+**3. 跳过起点所在体素**
+
+站在方块里时不应拾取到自己脚下，所以循环从第一次跨边界开始。
+
+**4. 放置位置 = 命中方块 + 面法线**
+
+挖是去掉 `block`，放是往 `block + normal` 写。法线在 DDA 里由跨越方向取反得到。
+
+**5. 真机与 Agent 走同一条链路**
+
+鼠标点击经 `input::Controller` 累积计数，主循环取出后调用同一个
+`handler.doDig()/doPlace()`；Agent 用 `gctl dig` / `gctl place` 调同样方法。
+
+### 命令
+
+```powershell
+gctl pick                     # 查准星指向：返回 block 坐标、法线、类型、距离
+gctl dig                      # 挖掉指向的方块
+gctl place                    # 在命中面外侧放方块（可加 block=2 指定类型）
+```
+
+### 实测 `[实测]`
+
+| 场景 | 结果 |
+|---|---|
+| 眼高 1.6 低头 60° pick | 命中 `(0,-1,-1)`，法线 `+Y`，距离 1.848 |
+| 平视 pick | `hit:false`（地面在脚下，射不到） |
+| dig | `old:1 → new:0`，getblock 确认变空气 |
+| 挖后重 pick | 射线穿过空洞命中更远的 `(0,-1,-2)`，法线 `+Z` |
+| place | 放在 `(0,-1,-2)+(0,0,1)` = `(0,-1,-1)`，填回原处 |
+| 挖 3×3 坑 | 坑壁草边 + 泥土、坑底泥土纹理，`built` 正常递增 |
+
+`experiments/raycast_selftest.cpp` 覆盖：轴向命中与法线、斜射不漏格、
+超出 reach、跳过起点、视线方向与渲染器一致。
+
 ## 方块材质：纹理数组
 
 方块用 `GL_TEXTURE_2D_ARRAY` 贴图，不再是纯顶点色。
