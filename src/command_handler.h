@@ -57,6 +57,13 @@ inline bool jsonFindString(const std::string& s, const char* key, std::string& o
 }
 
 // 相机状态拼成 JSON 片段
+// 从相机状态取射线起点：必须是「眼睛」位置，不是脚底。
+// cam.y 是脚底，射线要用 eyeY；否则准星与实际命中会差一个眼高（1.62 格）。
+inline glm::vec3 eyePosOf(const render::CameraState& cam) {
+    return glm::vec3(cam.x, cam.y + physics::kEyeHeight, cam.z);
+}
+
+// 相机状态拼成 JSON 片段
 // y 是脚底位置；同时给出 eyeY 便于读数（眼睛 = y + 眼高）
 inline std::string cameraJson(const render::CameraState& cam) {
     char buf[640];
@@ -311,7 +318,7 @@ private:
     // 从相机位置沿视线方向做射线拾取，返回命中的方块与命中面法线。
     std::string cmdPick(long long id) {
         const render::CameraState cam = renderer_.camera();
-        const glm::vec3 eye(cam.x, cam.y, cam.z);
+        const glm::vec3 eye = eyePosOf(cam);
         // 与渲染器用的是同一个公式，保证拾取方向 == 画面中心方向
         const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
 
@@ -340,7 +347,7 @@ private:
     // ---------------- dig：挖掉准星指向的方块 ----------------
     std::string cmdDig(long long id) {
         const render::CameraState cam = renderer_.camera();
-        const glm::vec3 eye(cam.x, cam.y, cam.z);
+        const glm::vec3 eye = eyePosOf(cam);
         const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
 
         const world::RayHit hit =
@@ -380,7 +387,7 @@ private:
         const uint8_t newId = (uint8_t)(int)wantBlock;
 
         const render::CameraState cam = renderer_.camera();
-        const glm::vec3 eye(cam.x, cam.y, cam.z);
+        const glm::vec3 eye = eyePosOf(cam);
         const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
 
         const world::RayHit hit =
