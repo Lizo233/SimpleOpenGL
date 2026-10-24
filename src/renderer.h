@@ -280,16 +280,7 @@ public:
         return view_;
     }
 
-    // 设自转：speed 度/秒；angle 若 >= 0 则同时跳角度
-    void setSpin(float speed, float angle) {
-        std::lock_guard<std::mutex> lk(stateMutex_);
-        spinSpeed_ = speed;
-        if (angle >= 0.0f) {
-            spinBaseAngle_ = angle;
-            spinBaseTime_ = glfwGetTime();
-        }
-    }
-
+    // 设自转速度（度/秒）
     void setSpinSpeed(float speed) {
         std::lock_guard<std::mutex> lk(stateMutex_);
         // 先固化此刻角度为新基准，再换速度，避免角度跳变
@@ -554,20 +545,12 @@ private:
 
         glm::mat4 model = glm::mat4(1.0f);
         // 顶点是 [0,1]³（一格）。位置由 debugcube 提供，渲染器不知道地形常量。
-        model = glm::translate(model, glm::vec3(debugcube::kSpawnX,
-                                               debugcube::kSpawnY,
-                                               debugcube::kSpawnZ));
-        if (fixedView_) {
-            // 自校验用固定斜视角：绕方块自身中心转，需要先平移到中心再转回来
+        // 绕方块自身中心旋转：先平移到中心、转、再移回。
+        {
             const glm::vec3 c(0.5f, 0.5f, 0.5f);
-            model = glm::translate(model, c);
-            model = glm::rotate(model, glm::radians(debugcube::kFixedYawDeg),
-                                glm::vec3(0.0f, 1.0f, 0.0f));
-            model = glm::rotate(model, glm::radians(debugcube::kFixedPitchDeg),
-                                glm::vec3(1.0f, 0.0f, 0.0f));
-            model = glm::translate(model, -c);
-        } else {
-            const glm::vec3 c(0.5f, 0.5f, 0.5f);
+            model = glm::translate(model, glm::vec3(debugcube::kSpawnX,
+                                                   debugcube::kSpawnY,
+                                                   debugcube::kSpawnZ));
             model = glm::translate(model, c);
             model = glm::rotate(model, glm::radians(spinAngle), glm::vec3(0.5f, 1.0f, 0.0f));
             model = glm::translate(model, -c);
@@ -712,9 +695,6 @@ private:
     static PngWriter s_pngWriter;
 
 public:
-    // 自校验模式用固定视角（--capture 时置 true）
-    void setFixedView(bool v) { fixedView_ = v; }
-
     // 帧率上限（默认 240，与显示器刷新率无关，行为确定）
     void setFpsCap(double cap) { if (cap > 1.0) fpsCap_ = cap; }
 
@@ -723,7 +703,6 @@ private:
     double fpsCap_ = 240.0;
     int width_ = 0;
     int height_ = 0;
-    bool fixedView_ = false;
 
     std::thread thread_;
     std::atomic<bool> running_{false};

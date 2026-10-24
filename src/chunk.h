@@ -120,13 +120,4 @@ struct Chunk {
     }
 };
 
-// 统计非空气方块数（自检用）
-inline int countSolid(const Chunk& c) {
-    int n = 0;
-    for (int i = 0; i < kChunkVolume; ++i) {
-        if (c.blocks[i] != kBlockAir) ++n;
-    }
-    return n;
-}
-
 } // namespace world

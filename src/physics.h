@@ -53,7 +53,7 @@ inline bool collides(const world::World& w, const glm::vec3& anchor) {
     for (int x = x0; x <= x1; ++x) {
         for (int y = y0; y <= y1; ++y) {
             for (int z = z0; z <= z1; ++z) {
-                if (world::getBlockAt(w, x, y, z) != world::kBlockAir) {
+                if (w.blockAt(x, y, z) != world::kBlockAir) {
                     return true;
                 }
             }

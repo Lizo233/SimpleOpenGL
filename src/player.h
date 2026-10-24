@@ -241,7 +241,7 @@ public:
         out.distance = hit.distance;
         out.newBlock = blockId;
 
-        if (world::getBlockAt(world, px, py, pz) != world::kBlockAir) {
+        if (world.blockAt(px, py, pz) != world::kBlockAir) {
             out.result = ActResult::Occupied;
             return out;
         }

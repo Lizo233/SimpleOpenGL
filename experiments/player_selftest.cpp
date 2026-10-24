@@ -250,7 +250,7 @@ static void testDig() {
     check(out.newBlock == world::kBlockAir, "新值应是空气");
 
     // 该格应真的变空
-    const int got = (int)world::getBlockAt(w, out.bx, out.by, out.bz);
+    const int got = (int)w.blockAt(out.bx, out.by, out.bz);
     std::printf("  挖后该格 = %d\n", got);
     check(got == world::kBlockAir, "该格应变为空气");
 

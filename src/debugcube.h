@@ -23,10 +23,6 @@ inline constexpr float kSpawnX = 0.0f;
 inline constexpr float kSpawnY = 0.0f;
 inline constexpr float kSpawnZ = -7.0f;
 
-// 自校验用的固定视角（绕方块自身中心旋转）
-inline constexpr float kFixedYawDeg = 35.0f;
-inline constexpr float kFixedPitchDeg = -25.0f;
-
 // ---------------- 方块几何 ----------------
 // 36 个顶点，每顶点 6 个 float：位置 xyz + 颜色 rgb。
 //

@@ -120,9 +120,6 @@ public:
         stats_.currentEmpty = world.emptyChunkCount();
     }
 
-    // 强制下次 update 重新计算（如初始化或测试用）
-    void invalidate() { hasCenter_ = false; }
-
     const LoaderStats& stats() const { return stats_; }
 
     // 当前加载中心（供调试）

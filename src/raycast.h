@@ -25,14 +25,7 @@ struct RayHit {
     float distance = 0.0f;           // 从起点到命中点的距离
 };
 
-// 按世界坐标读方块；chunk 不存在视为空气
-inline uint8_t getBlockAt(const World& w, int wx, int wy, int wz) {
-    auto chunk = w.find(chunkOf(wx, wy, wz));
-    if (!chunk) return kBlockAir;
-    int lx, ly, lz;
-    localOf(wx, wy, wz, lx, ly, lz);
-    return chunk->get(lx, ly, lz);
-}
+// 读方块：统一走 World::blockAt()（归属 World，其他模块也用它）
 
 // 由 yaw / pitch（度）求视线方向，与渲染用的相机方向保持一致
 inline glm::vec3 forwardFromAngles(float yawDeg, float pitchDeg) {
@@ -63,7 +56,7 @@ inline RayHit raycastVoxel(const World& world, const glm::vec3& origin,
     // 但若起点体素是实心的，说明我们已经在方块里了 —— 此时应当直接命中它，
     // 否则射线会从方块内部穿出去，什么也打不到，玩家就永远挖不开困住自己的方块。
     {
-        const uint8_t here = getBlockAt(world, bx, by, bz);
+        const uint8_t here = world.blockAt(bx, by, bz);
         if (here != kBlockAir) {
             result.hit = true;
             result.bx = bx; result.by = by; result.bz = bz;
@@ -124,7 +117,7 @@ inline RayHit raycastVoxel(const World& world, const glm::vec3& origin,
 
         if (t > maxDist) break;
 
-        const uint8_t b = getBlockAt(world, bx, by, bz);
+        const uint8_t b = world.blockAt(bx, by, bz);
         if (b != kBlockAir) {
             result.hit = true;
             result.bx = bx; result.by = by; result.bz = bz;

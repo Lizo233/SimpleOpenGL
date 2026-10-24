@@ -266,7 +266,7 @@ private:
         world::localOf((int)wx, (int)wy, (int)wz, lx, ly, lz);
         const uint8_t newId = (uint8_t)(hasId ? (int)bid : 0);
         // 先读旧值：必须在写入前读，否则读到的就是新值
-        const uint8_t oldId = world::getBlockAt(world_, (int)wx, (int)wy, (int)wz);
+        const uint8_t oldId = world_.blockAt((int)wx, (int)wy, (int)wz);
 
         world_.setBlockAt((int)wx, (int)wy, (int)wz, newId);
         auto chunk = world_.find(cp);

@@ -106,6 +106,18 @@ public:
         return sp;
     }
 
+    // 按世界坐标读一个方块；chunk 不存在视为空气。
+    // 归属 World 而不是 raycast.h：这是「读单个方块」的基本查询，
+    // physics / player / command_handler 都在用，它们和射线无关。
+    uint8_t blockAt(int wx, int wy, int wz) const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(chunkOf(wx, wy, wz));
+        if (it == chunks_.end()) return kBlockAir;
+        int lx, ly, lz;
+        localOf(wx, wy, wz, lx, ly, lz);
+        return it->second->get(lx, ly, lz);
+    }
+
     // 卸载某 chunk。先标 removed，再从 map 移除。
     // 工作线程持有 shared_ptr，所以对象不会立即析构；它算完网格后
     // 检查 removed 标志并丢弃结果，避免为已卸载 chunk 上传 GPU 资源。
