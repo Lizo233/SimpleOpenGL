@@ -37,6 +37,7 @@
 #include <stb_image.h>
 #include <stb_image_write.h>
 
+#include "command_handler.h"
 #include "gctl.h"
 #include "input.h"
 #include "logger.h"
@@ -53,30 +54,7 @@ static bool pngWriterImpl(const char* path, int w, int h,
     return stbi_write_png(path, w, h, 3, rgbTopLeft, rowStride) != 0;
 }
 
-// ---------------- 极简 JSON 取值 ----------------
-static bool jsonFindNumber(const std::string& s, const char* key, double& out) {
-    const std::string k = std::string("\"") + key + "\"";
-    size_t p = s.find(k);
-    if (p == std::string::npos) return false;
-    p = s.find(':', p + k.size());
-    if (p == std::string::npos) return false;
-    out = std::atof(s.c_str() + p + 1);
-    return true;
-}
-
-static bool jsonFindString(const std::string& s, const char* key, std::string& out) {
-    const std::string k = std::string("\"") + key + "\"";
-    size_t p = s.find(k);
-    if (p == std::string::npos) return false;
-    p = s.find(':', p + k.size());
-    if (p == std::string::npos) return false;
-    p = s.find('"', p);
-    if (p == std::string::npos) return false;
-    size_t e = s.find('"', p + 1);
-    if (e == std::string::npos) return false;
-    out = s.substr(p + 1, e - p - 1);
-    return true;
-}
+// JSON 取值工具与 cameraJson 已移到 command_handler.h（命名空间 game）
 
 // 读回缓冲并写 PNG（仅用于 --capture 自校验路径，此时无渲染线程）
 // outRgb 返回的是「已翻转为左上原点」的像素，与 PNG 内容一致，便于直接比对
@@ -209,14 +187,7 @@ static bool verifyPngRoundTrip(const char* path, const std::vector<unsigned char
     return ok;
 }
 
-// 把相机状态拼成 JSON
-static std::string cameraJson(const render::CameraState& cam) {
-    char buf[512];
-    std::snprintf(buf, sizeof(buf),
-                  "\"cam\":{\"yaw\":%.4f,\"pitch\":%.4f,\"roll\":%.4f,\"x\":%.4f,\"y\":%.4f,\"z\":%.4f}",
-                  cam.yaw, cam.pitch, cam.roll, cam.x, cam.y, cam.z);
-    return buf;
-}
+// cameraJson 已移到 command_handler.h
 
 // 加载一张贴图为 RGBA8（供纹理数组使用）
 static bool loadTextureRgba(const char* path, render::TextureData& out) {
@@ -473,12 +444,14 @@ int main(int argc, char** argv) {
     input::Controller inputCtl;
     inputCtl.attach(window);
 
+    // ---------------- 命令处理器 ----------------
+    // 把命令分发与实现从 main 里抽出来，main 只负责编排
+    game::CommandHandler handler(gameWorld, renderer, inputCtl, window);
+
     // ---------------- 主循环：只泵消息 + 分发命令 ----------------
     const double startTime = glfwGetTime();
     long long mainLoopCount = 0;
-    long long lastCaptureId = 0;
     double lastInputTime = startTime;
-    bool tapReleasePending = false;
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
@@ -516,12 +489,6 @@ int main(int argc, char** argv) {
             }
             inputCtl.consumeMouse();
 
-            // tap 的自动抬起：按下保持一帧后释放，模拟一次短按
-            if (tapReleasePending) {
-                inputCtl.clearVirtualKeys();
-                tapReleasePending = false;
-            }
-
             if (inputCtl.quitRequested()) {
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
                 inputCtl.clearQuit();
@@ -541,181 +508,20 @@ int main(int argc, char** argv) {
 
         // 处理控制通道命令
         if (controlEnabled) {
+            handler.setMainLoopCount(mainLoopCount);
             gctl::FrameBatch batch = ctl.beginFrame();
             for (const auto& cmd : batch.commands) {
-                const std::string& raw = cmd.raw;
-                std::string result;
+                std::string result = handler.handle(cmd);
+                // 空串表示延迟回包（如 capture 要等渲染线程）
+                if (!result.empty()) ctl.complete(cmd.id, result);
+            }
 
-                if (cmd.verb == "set") {
-                    render::CameraState cam = renderer.camera();
-                    double v = 0.0;
-                    if (jsonFindNumber(raw, "yaw", v))   cam.yaw = (float)v;
-                    if (jsonFindNumber(raw, "pitch", v)) cam.pitch = (float)v;
-                    if (jsonFindNumber(raw, "roll", v))  cam.roll = (float)v;
-                    if (jsonFindNumber(raw, "x", v))     cam.x = (float)v;
-                    if (jsonFindNumber(raw, "y", v))     cam.y = (float)v;
-                    if (jsonFindNumber(raw, "z", v))     cam.z = (float)v;
-                    renderer.setCamera(cam);
-                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) +
-                             ",\"frame\":" + std::to_string(renderer.frame()) +
-                             "," + cameraJson(cam) + "}";
-
-                } else if (cmd.verb == "state") {
-                    const input::State ist = inputCtl.state();
-                    char perf[512];
-                    std::snprintf(perf, sizeof(perf),
-                                  "\"fps\":%.2f,\"frame\":%lld,\"angle\":%.2f,\"speed\":%.2f,"
-                                  "\"mainLoops\":%lld,\"moveSpeed\":%.2f,"
-                                  "\"input\":{\"fwd\":%d,\"back\":%d,\"left\":%d,\"right\":%d,"
-                                  "\"up\":%d,\"down\":%d,\"fast\":%d,\"captured\":%d}",
-                                  (double)renderer.fps(), renderer.frame(),
-                                  (double)renderer.spinAngle(), (double)renderer.spinSpeed(),
-                                  mainLoopCount, (double)renderer.moveSpeed(),
-                                  ist.forward ? 1 : 0, ist.back ? 1 : 0,
-                                  ist.left ? 1 : 0, ist.right ? 1 : 0,
-                                  ist.up ? 1 : 0, ist.down ? 1 : 0, ist.fast ? 1 : 0,
-                                  inputCtl.captured() ? 1 : 0);
-                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "," +
-                             std::string(perf) + "," + cameraJson(renderer.camera()) + "}";
-
-                } else if (cmd.verb == "capture") {
-                    std::string path;
-                    if (!jsonFindString(raw, "path", path) || path.empty()) {
-                        char def[128];
-                        std::snprintf(def, sizeof(def), "shots/f%06lld.png", renderer.frame());
-                        path = def;
-                    }
-                    // 交给渲染线程执行，主线程稍后从队列取结果
-                    renderer.requestCapture(path, cmd.id);
-                    lastCaptureId = cmd.id;
-                    continue;   // 不立即回包
-
-                } else if (cmd.verb == "spin") {
-                    double v = 0.0;
-                    const bool hasAngle = jsonFindNumber(raw, "angle", v);
-                    const bool hasSpeed = jsonFindNumber(raw, "speed", v);
-                    if (hasAngle) renderer.setSpinAngle((float)v);
-                    if (hasSpeed) renderer.setSpinSpeed((float)v);
-                    char res[256];
-                    std::snprintf(res, sizeof(res),
-                                  "{\"ok\":true,\"id\":%lld,\"angle\":%.2f,\"speed\":%.2f}",
-                                  cmd.id, (double)renderer.spinAngle(),
-                                  (double)renderer.spinSpeed());
-                    result = res;
-
-                } else if (cmd.verb == "input") {
-                    // 虚拟输入：写进与真实键盘相同的输入状态
-                    // 支持 key=W action=press/release/tap，也支持 mouse=dx,dy
-                    std::string key, action;
-                    jsonFindString(raw, "key", key);
-                    if (!jsonFindString(raw, "action", action)) action = "tap";
-
-                    bool ok = true;
-                    std::string detail;
-                    if (!key.empty()) {
-                        if (action == "press") {
-                            ok = inputCtl.setVirtualKey(key, true);
-                        } else if (action == "release") {
-                            ok = inputCtl.setVirtualKey(key, false);
-                        } else {
-                            // tap：按下，由主循环下一帧自动抬起（见 keyTap 处理）
-                            ok = inputCtl.setVirtualKey(key, true);
-                            tapReleasePending = true;
-                        }
-                        detail = "\"key\":\"" + key + "\",\"action\":\"" + action + "\"";
-                    }
-                    // 鼠标增量：mouse=120,-40
-                    double mdx = 0.0, mdy = 0.0;
-                    const bool hasMouse = jsonFindNumber(raw, "mdx", mdx);
-                    const bool hasMouseY = jsonFindNumber(raw, "mdy", mdy);
-                    if (hasMouse || hasMouseY) {
-                        inputCtl.addVirtualMouse((float)mdx, (float)mdy);
-                        detail += (detail.empty() ? "" : ",");
-                        char mb[96];
-                        std::snprintf(mb, sizeof(mb), "\"mdx\":%.1f,\"mdy\":%.1f", mdx, mdy);
-                        detail += mb;
-                    }
-
-                    result = "{\"ok\":" + std::string(ok ? "true" : "false") +
-                             ",\"id\":" + std::to_string(cmd.id) + "," + detail + "}";
-
-                } else if (cmd.verb == "clearinput") {
-                    inputCtl.clearVirtualKeys();
-                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "}";
-
-                } else if (cmd.verb == "movespeed") {
-                    double v = 0.0;
-                    if (jsonFindNumber(raw, "speed", v)) renderer.setMoveSpeed((float)v);
-                    char res[128];
-                    std::snprintf(res, sizeof(res),
-                                  "{\"ok\":true,\"id\":%lld,\"moveSpeed\":%.2f}",
-                                  cmd.id, (double)renderer.moveSpeed());
-                    result = res;
-
-                } else if (cmd.verb == "setblock") {
-                    // 改一个方块，触发脏标记 -> 工作线程重建 -> 渲染线程上传
-                    //
-                    // 注意：方块 id 用键名 "block" 而不是 "id"。
-                    // 命令 JSON 里已有 "id"（命令序号），若方块也用 "id"，
-                    // jsonFindNumber 会匹配到第一个（命令序号），导致设置错误的方块类型。
-                    double wx = 0, wy = 0, wz = 0, bid = 0;
-                    const bool hasX = jsonFindNumber(raw, "x", wx);
-                    const bool hasY = jsonFindNumber(raw, "y", wy);
-                    const bool hasZ = jsonFindNumber(raw, "z", wz);
-                    const bool hasId = jsonFindNumber(raw, "block", bid);
-                    if (!hasX || !hasY || !hasZ) {
-                        result = "{\"ok\":false,\"id\":" + std::to_string(cmd.id) +
-                                 ",\"error\":\"need x,y,z\"}";
-                    } else {
-                        const world::ChunkPos cp =
-                            world::chunkOf((int)wx, (int)wy, (int)wz);
-                        auto chunk = gameWorld.find(cp);
-                        if (!chunk) {
-                            result = "{\"ok\":false,\"id\":" + std::to_string(cmd.id) +
-                                     ",\"error\":\"chunk_not_found\"}";
-                        } else {
-                            int lx, ly, lz;
-                            world::localOf((int)wx, (int)wy, (int)wz, lx, ly, lz);
-                            const uint8_t newId = (uint8_t)(hasId ? (int)bid : 0);
-                            const uint8_t oldId = chunk->get(lx, ly, lz);
-                            chunk->set(lx, ly, lz, newId);
-                            char res[384];
-                            std::snprintf(res, sizeof(res),
-                                          "{\"ok\":true,\"id\":%lld,\"chunk\":[%d,%d,%d],"
-                                          "\"local\":[%d,%d,%d],\"old\":%d,\"new\":%d,"
-                                          "\"version\":%u,\"dirty\":%s}",
-                                          cmd.id, cp.x, cp.y, cp.z, lx, ly, lz,
-                                          (int)oldId, (int)newId,
-                                          chunk->version.load(),
-                                          chunk->dirty.load() ? "true" : "false");
-                            result = res;
-                        }
-                    }
-
-                } else if (cmd.verb == "chunks") {
-                    char res[512];
-                    std::snprintf(res, sizeof(res),
-                                  "{\"ok\":true,\"id\":%lld,\"chunks\":%zu,\"solid\":%d,"
-                                  "\"gpuChunks\":%d,\"uploadPending\":%d,\"totalVertices\":%lld,"
-                                  "\"built\":%lld,\"dropped\":%lld,\"uploaded\":%lld,"
-                                  "\"skipped\":%lld}",
-                                  cmd.id, gameWorld.chunkCount(), gameWorld.solidCount(),
-                                  renderer.chunkGpuCount(), renderer.uploadPending(),
-                                  renderer.totalVertices(),
-                                  gameWorld.builtChunks(), gameWorld.droppedChunks(),
-                                  renderer.uploadedChunks(), renderer.skippedUploads());
-                    result = res;
-
-                } else if (cmd.verb == "quit") {
-                    result = "{\"ok\":true,\"id\":" + std::to_string(cmd.id) + "}";
-                    glfwSetWindowShouldClose(window, GLFW_TRUE);
-
-                } else {
-                    result = "{\"ok\":false,\"id\":" + std::to_string(cmd.id) +
-                             ",\"error\":\"unknown_cmd\",\"verb\":\"" + cmd.verb + "\"}";
-                }
-
-                ctl.complete(cmd.id, result);
+            // 命令可能请求退出或 tap 自动抬起
+            if (handler.takeQuitRequested()) {
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+            if (handler.takeTapReleasePending()) {
+                inputCtl.clearVirtualKeys();
             }
         }
 

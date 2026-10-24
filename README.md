@@ -307,15 +307,36 @@ gctl quit                       # 让游戏自己退出
 ## 目录
 
 ```
-src/main.cpp        主线程：消息泵 + 控制通道
-src/renderer.h      渲染线程封装（Renderer 类）
-src/gctl.h          控制通道服务端
-src/gctl_cli.cpp    Agent 侧控制客户端
-src/third_party/    GLAD / GLFW 头 / GLM / stb_image / stb_image_write
-libs/               glfw3.dll 与导入库
-assets/textures/    贴图素材
-experiments/        可行性探针（不参与主构建）
+src/main.cpp            主线程编排：初始化 + 输入 + 渲染调度（约 550 行）
+src/command_handler.h   控制命令的分发与实现（每个命令一个方法）
+src/renderer.h          渲染线程封装（独占 GL）
+src/world.h             Chunk 容器、地形生成、脏标记调度
+src/chunk.h             Chunk 数据模型与坐标换算
+src/chunkmesh.h         顶点生成（纯函数）
+src/sky.h               天空盒
+src/input.h             键鼠输入（真机 + 虚拟统一）
+src/gctl.h              控制通道服务端（传输层，不含业务语义）
+src/gctl_cli.cpp        Agent 侧控制客户端
+src/logger.h            日志
+src/third_party/        GLAD / GLFW 头 / GLM / stb_image / stb_image_write
+libs/                   glfw3.dll 与导入库
+assets/textures/        贴图素材
+experiments/            可行性探针与数值自检（不参与主构建）
 ```
+
+### 分层原则
+
+`gctl.h` 只管「收包 → 入队 → 等结果 → 回包」这套机制，**不知道** `set`、`capture`
+是什么意思。命令语义全在 `CommandHandler` 里，`main()` 只做编排：
+
+```cpp
+for (const auto& cmd : batch.commands) {
+    std::string result = handler.handle(cmd);
+    if (!result.empty()) ctl.complete(cmd.id, result);   // 空串 = 延迟回包
+}
+```
+
+新增命令只需在 `CommandHandler` 加一个方法 + 一行分发，不必碰 `main()`。
 
 ## 已知限制
 
