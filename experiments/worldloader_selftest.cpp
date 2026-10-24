@@ -1,16 +1,17 @@
 // worldloader_selftest.cpp —— 区块流式加载的数值自检（不依赖 GL）
 //
 // 覆盖：
-//  1. 加载范围是 11×11×11，且以玩家 chunk 为中心
-//  2. 单 chunk 地形生成正确（只有地表那几层有方块）
-//  3. 空 chunk 存在但不含方块
-//  4. 玩家移动后自动加载新区域
-//  5. 迟滞带：刚出加载范围不卸载，超出卸载半径才卸
-//  6. 走远再回来，chunk 数回到稳定值（不泄漏）
-//  7. 卸载的 chunk 标了 removed 标志
+//  1. 圆柱形加载范围（水平圆形 + 竖直方形）与规模
+//  2. RenderConfig 的派生量与约束链
+//  3. 单 chunk 地形生成正确
+//  4. 空 chunk 存在但不含方块
+//  5. 移动加载、迟滞带、分帧加载预算
+//  6. 走远再回来的有界性、重复路径不增长
+//  7. 卸载标记
 #include <cmath>
 #include <cstdio>
 
+#include "renderconfig.h"
 #include "worldloader.h"
 
 static int g_fail = 0;
@@ -29,144 +30,216 @@ static game::TerrainConfig makeCfg() {
     return c;
 }
 
-// 1. 加载范围与规模
+// 1. 圆柱形范围
 static void testLoadRange() {
-    std::printf("[test] 加载范围 11x11x11\n");
+    std::printf("[test] 圆柱形加载范围\n");
 
-    check(game::kLoadRadius == 5, "加载半径应为 5");
-    check(game::kUnloadRadius == 6, "卸载半径应为 6");
-    check(game::WorldLoader::expectedChunkCount() == 1331,
-          "11^3 = 1331");
+    // 圆柱判定：水平圆形 + 竖直方形
+    const world::ChunkPos c{ 0, 0, 0 };
+    const int R = 5;
 
-    const world::ChunkPos center{ 0, 0, 0 };
-    check(game::WorldLoader::inLoadRange({ 0, 0, 0 }, center), "中心在范围内");
-    check(game::WorldLoader::inLoadRange({ 5, 5, 5 }, center), "角落 (5,5,5) 在范围内");
-    check(game::WorldLoader::inLoadRange({ -5, -5, -5 }, center), "(-5,-5,-5) 在范围内");
-    check(!game::WorldLoader::inLoadRange({ 6, 0, 0 }, center), "(6,0,0) 超出");
-    check(!game::WorldLoader::inLoadRange({ 0, -6, 0 }, center), "(0,-6,0) 超出");
+    check(game::WorldLoader::inLoadRange({ 0, 0, 0 }, c, R), "中心在范围内");
+    check(game::WorldLoader::inLoadRange({ 5, 0, 0 }, c, R), "(5,0,0) 在水平半径上");
+    check(game::WorldLoader::inLoadRange({ 0, 5, 0 }, c, R), "(0,5,0) 竖直边界内");
+    check(!game::WorldLoader::inLoadRange({ 6, 0, 0 }, c, R), "(6,0,0) 水平超出");
+
+    // 角落 (5,5,0)：方形会在范围内，圆形不在（5²+5²=50 > 25）
+    check(!game::WorldLoader::inLoadRange({ 5, 0, 5 }, c, R),
+          "(5,0,5) 角落应排除（圆柱 vs 方形 的关键差别）");
+    // 但 (3,0,4)：3²+4²=25 = R²，恰好在边界上
+    check(game::WorldLoader::inLoadRange({ 3, 0, 4 }, c, R),
+          "(3,0,4) 恰在圆边界上，应包含");
+
+    // 规模：水平 81 格/层 × 11 层 = 891
+    const int n = game::WorldLoader::expectedChunkCount(R);
+    std::printf("  R=%d 期望 chunk 数 = %d（水平 81 格/层 × 11 层）\n", R, n);
+    check(n == 891, "R=5 圆柱应为 891");
+
+    // 对比方形：11³ = 1331，圆形应更少
+    check(n < 1331, "圆柱应比方形的 1331 少");
+    std::printf("  相比方形 1331 省 %.0f%%\n", 100.0 * (1331 - n) / 1331.0);
+
+    // 其他半径
+    std::printf("  R=2 -> %d, R=3 -> %d, R=8 -> %d\n",
+                game::WorldLoader::expectedChunkCount(2),
+                game::WorldLoader::expectedChunkCount(3),
+                game::WorldLoader::expectedChunkCount(8));
+    check(game::WorldLoader::expectedChunkCount(2) == 65, "R=2 应为 65");
+    check(game::WorldLoader::expectedChunkCount(3) == 203, "R=3 应为 203");
 }
 
-// 2. 单 chunk 地形生成
+// 2. RenderConfig 派生量与约束
+static void testRenderConfig() {
+    std::printf("[test] RenderConfig 派生量\n");
+
+    render::RenderConfig cfg;   // 默认 R=5
+    std::printf("  R=%d: 加载半径=%.0f 雾=%.0f~%.0f 远平面=%.0f\n",
+                cfg.renderDistance, (double)cfg.loadRadiusBlocks,
+                (double)cfg.fogStart, (double)cfg.fogEnd, (double)cfg.farPlane);
+
+    check(cfg.renderDistance == 5, "默认渲染距离应为 5");
+    check(std::fabs(cfg.loadRadiusBlocks - 80.0f) < 0.01f, "加载半径应为 80 格");
+    check(std::fabs(cfg.fogEnd - 76.0f) < 0.01f, "雾终点应为 76（80-4）");
+    check(std::fabs(cfg.fogStart - 68.0f) < 0.01f, "雾起点应为 68（80-12）");
+    check(std::fabs(cfg.farPlane - 80.0f) < 0.01f, "远平面应为 80");
+    check(cfg.constraintsHold(), "约束链应成立");
+
+    // 改渲染距离
+    check(cfg.setRenderDistance(3), "改成 3 应返回 changed=true");
+    std::printf("  R=3: 加载半径=%.0f 雾=%.0f~%.0f 远平面=%.0f\n",
+                (double)cfg.loadRadiusBlocks, (double)cfg.fogStart,
+                (double)cfg.fogEnd, (double)cfg.farPlane);
+    check(std::fabs(cfg.loadRadiusBlocks - 48.0f) < 0.01f, "R=3 加载半径 48");
+    check(std::fabs(cfg.fogEnd - 44.0f) < 0.01f, "R=3 雾终点 44");
+    check(std::fabs(cfg.fogStart - 36.0f) < 0.01f, "R=3 雾起点 36");
+    check(cfg.constraintsHold(), "R=3 约束链应成立");
+
+    // 钳制：下限 2
+    cfg.setRenderDistance(1);
+    std::printf("  setRenderDistance(1) -> R=%d（应钳到 2）\n", cfg.renderDistance);
+    check(cfg.renderDistance == 2, "低于下限应钳到 2");
+    check(cfg.constraintsHold(), "R=2 约束链应成立");
+    std::printf("  R=2: 雾=%.0f~%.0f（起点必须 > 0）\n",
+                (double)cfg.fogStart, (double)cfg.fogEnd);
+    check(cfg.fogStart > 0.0f, "R=2 雾起点应 > 0（否则除零）");
+
+    // 钳制：上限 32
+    cfg.setRenderDistance(999);
+    std::printf("  setRenderDistance(999) -> R=%d（应钳到 32）\n", cfg.renderDistance);
+    check(cfg.renderDistance == 32, "超过上限应钳到 32");
+    check(cfg.constraintsHold(), "R=32 约束链应成立");
+
+    // 全部合法半径的约束链都成立
+    bool allOk = true;
+    for (int r = render::kMinRenderDistance; r <= render::kMaxRenderDistance; ++r) {
+        render::RenderConfig c;
+        c.setRenderDistance(r);
+        if (!c.constraintsHold()) {
+            std::printf("  [FAIL] R=%d 约束链不成立: fog %.1f~%.1f far %.1f\n",
+                        r, (double)c.fogStart, (double)c.fogEnd, (double)c.farPlane);
+            allOk = false;
+        }
+    }
+    check(allOk, "所有合法半径的约束链都应成立");
+    std::printf("  R=2..32 全部约束链检查完成\n");
+}
+
+// 3. 单 chunk 地形生成
 static void testChunkTerrain() {
     std::printf("[test] 单 chunk 地形生成\n");
     world::World w;
     const game::TerrainConfig cfg = makeCfg();
 
-    // 地表 chunk：cy = -1（方块占 y=-16..-1），地表顶面 y=0 落在这一层顶部
     const world::ChunkPos groundChunk{ 0, -1, 0 };
     auto chunk = w.ensureChunk(groundChunk, cfg.groundY, cfg.depth);
     check(chunk != nullptr, "应创建成功");
 
-    // cy=-1 这一层里，y=-4..-1 是实心，y=-16..-5 是空气
     int solid = chunk->solidCount.load();
     std::printf("  地表 chunk (0,-1,0) solid=%d（期望 16*16*4=1024）\n", solid);
     check(solid == 16 * 16 * 4, "应恰好 4 层实心 = 1024");
-
-    // 最顶层应是草
-    std::printf("  顶层 ly=15 -> %d（期望 1=草）\n", (int)chunk->get(0, 15, 0));
     check(chunk->get(0, 15, 0) == world::kBlockGrass, "最顶层应是草");
-
-    // 往下第二层应是泥土
     check(chunk->get(0, 14, 0) == world::kBlockDirt, "第二层应是泥土");
-
-    // 再往下一格（y=-5）应该是空气
     check(chunk->get(0, 11, 0) == world::kBlockAir, "y=-5 应是空气");
 }
 
-// 3. 空 chunk
+// 4. 空 chunk
 static void testEmptyChunk() {
     std::printf("[test] 空 chunk\n");
     world::World w;
     const game::TerrainConfig cfg = makeCfg();
 
-    // 高空 chunk（cy=3，y=48..63）应该完全没方块
     auto high = w.ensureChunk({ 0, 3, 0 }, cfg.groundY, cfg.depth);
     check(high != nullptr, "空 chunk 也应存在（保留空间）");
     check(high->solidCount.load() == 0, "高空 chunk 应无方块");
-    std::printf("  高空 chunk (0,3,0) solid=%d（期望 0）\n", high->solidCount.load());
-
     check(w.emptyChunkCount() == 1, "空 chunk 计数应为 1");
 }
 
-// 4/5/6. 移动加载、迟滞带、无泄漏
+// 5. 移动加载、迟滞带、分帧预算
 static void testLoadUnload() {
     std::printf("[test] 移动加载与迟滞带\n");
     world::World w;
     const game::TerrainConfig cfg = makeCfg();
     game::WorldLoader loader;
 
+    render::RenderConfig rc;   // R=5
+    loader.setConfig(rc);
+
     int unloadCalls = 0;
+    auto onUnload = [&](const world::ChunkPos&) { ++unloadCalls; };
 
-    // 首次 update 在原点
-    loader.update({ 0, 0, 0 }, w, cfg, [&](const world::ChunkPos&) { ++unloadCalls; });
-    std::printf("  原点加载后 chunks=%zu（期望 %d）\n",
-                w.chunkCount(), game::WorldLoader::expectedChunkCount());
-    check((int)w.chunkCount() == game::WorldLoader::expectedChunkCount(),
-          "首次应加载满 1331 个");
+    // 首次：受每帧预算限制，要循环若干次才加载完
+    const world::ChunkPos origin{ 0, 0, 0 };
+    int frames = 0;
+    for (int i = 0; i < 1000; ++i) {
+        loader.update(origin, w, cfg, onUnload);
+        ++frames;
+        if (loader.stats().pendingLoad == 0) break;
+    }
+    const int expected = game::WorldLoader::expectedChunkCount(rc.renderDistance);
+    std::printf("  首次加载用 %d 帧，chunks=%zu（期望 %d）\n",
+                frames, w.chunkCount(), expected);
+    check((int)w.chunkCount() == expected, "首次应加载满圆柱范围");
+    // 891 个 / 每帧 64 -> 至少 14 帧
+    check(frames >= 14, "应受每帧预算限制（891/64 ≈ 14 帧）");
+    check(frames < 1000, "不应无限循环");
 
-    // 同 chunk 内移动不应触发重新计算
+    // 同 chunk 内不应变化
     const int before = (int)w.chunkCount();
-    loader.update({ 0, 0, 0 }, w, cfg, [&](const world::ChunkPos&) { ++unloadCalls; });
+    loader.update(origin, w, cfg, onUnload);
     check((int)w.chunkCount() == before, "同 chunk 内不应变化");
 
-    // 移动 1 个 chunk：应加载新的一列，但卸载范围还没到
-    loader.update({ 1, 0, 0 }, w, cfg, [&](const world::ChunkPos&) { ++unloadCalls; });
+    // 前进 1 chunk：应加载新的一列，迟滞带内不卸载
+    loader.update({ 1, 0, 0 }, w, cfg, onUnload);
     std::printf("  前进 1 chunk 后 chunks=%zu unloadCalls=%d\n",
                 w.chunkCount(), unloadCalls);
     check(unloadCalls == 0, "前进 1 chunk 不应触发卸载（迟滞带内）");
 
-    // 移动 10 个 chunk（远超卸载半径）：应卸载一部分
-    for (int i = 2; i <= 10; ++i) {
-        loader.update({ i, 0, 0 }, w, cfg, [&](const world::ChunkPos&) { ++unloadCalls; });
-    }
+    // 走远：应卸载
+    for (int i = 2; i <= 10; ++i) loader.update({ i, 0, 0 }, w, cfg, onUnload);
     std::printf("  前进 10 chunk 后 chunks=%zu unloadCalls=%d\n",
                 w.chunkCount(), unloadCalls);
     check(unloadCalls > 0, "走远后应触发卸载");
-
-    // chunk 数应稳定在 1331 附近（不是线性增长）
-    const int stable = (int)w.chunkCount();
-    std::printf("  稳定后 chunks=%d（期望接近 1331）\n", stable);
-    check(stable >= 1331 && stable <= 1331 + 400,
-          "chunk 数应稳定，不随距离线性增长");
 }
 
-// 6b. 走一圈回到原点，chunk 数应回到起始值
+// 6. 无泄漏
 static void testNoLeak() {
     std::printf("[test] 走远再回来（无泄漏）\n");
     world::World w;
     const game::TerrainConfig cfg = makeCfg();
     game::WorldLoader loader;
+    render::RenderConfig rc;
+    loader.setConfig(rc);
 
-    loader.update({ 0, 0, 0 }, w, cfg);
+    // 辅助：跑完整一轮同步（受预算限制可能要多帧）
+    auto sync = [&](const world::ChunkPos& c) {
+        for (int i = 0; i < 200; ++i) {
+            loader.update(c, w, cfg);
+            if (loader.stats().pendingLoad == 0) break;
+        }
+    };
+
+    sync({ 0, 0, 0 });
     const int startCount = (int)w.chunkCount();
 
-    // 走一个 8 字：先往 +X 走 12 格，再回来，再往 +Z
-    for (int i = 1; i <= 12; ++i) loader.update({ i, 0, 0 }, w, cfg);
-    for (int i = 11; i >= 0; --i) loader.update({ i, 0, 0 }, w, cfg);
-    for (int i = 1; i <= 12; ++i) loader.update({ 0, 0, i }, w, cfg);
-    for (int i = 11; i >= 0; --i) loader.update({ 0, 0, i }, w, cfg);
+    for (int i = 1; i <= 12; ++i) sync({ i, 0, 0 });
+    for (int i = 11; i >= 0; --i) sync({ i, 0, 0 });
+    for (int i = 1; i <= 12; ++i) sync({ 0, 0, i });
+    for (int i = 11; i >= 0; --i) sync({ 0, 0, i });
 
     const int endCount = (int)w.chunkCount();
     std::printf("  起始 %d -> 绕行后回到原点 %d\n", startCount, endCount);
-    // 注意：不能要求「完全等于起始值」。迟滞带会保留刚走过的区域，
-    // 所以回到原点后会残留一圈（|d|<=6 的都留着）——这是设计目的，
-    // 来回走动不必反复重建。判据改成「稳定有界」：
-    //   上界 = (2*R_unload+1) * (2*R_load+1)^2 = 13*11*11 = 1573
-    //   下界 = 1331（完整加载范围）
-    const int upper = (2 * game::kUnloadRadius + 1) *
-                      (2 * game::kLoadRadius + 1) *
-                      (2 * game::kLoadRadius + 1);
-    std::printf("  允许范围 [%d, %d]（含迟滞带残留）\n", startCount, upper);
+    // 迟滞带会保留刚走过的区域，允许有界残留
+    const int upper = startCount * 2;   // 粗上界，真正的判据是下面「重复路径不增长」
     check(endCount >= startCount, "回到原点后应至少加载满完整范围");
-    check(endCount <= upper, "残留不应超过迟滞带上界（否则是泄漏）");
+    check(endCount <= upper, "残留不应超过上界（否则是泄漏）");
 
-    // 真正的泄漏判据：再走一遍完全相同的路径，chunk 数不应继续增长
-    for (int i = 1; i <= 12; ++i) loader.update({ i, 0, 0 }, w, cfg);
-    for (int i = 11; i >= 0; --i) loader.update({ i, 0, 0 }, w, cfg);
-    for (int i = 1; i <= 12; ++i) loader.update({ 0, 0, i }, w, cfg);
-    for (int i = 11; i >= 0; --i) loader.update({ 0, 0, i }, w, cfg);
+    // 真正的泄漏判据：再走一遍同样路径，不应继续增长
+    for (int i = 1; i <= 12; ++i) sync({ i, 0, 0 });
+    for (int i = 11; i >= 0; --i) sync({ i, 0, 0 });
+    for (int i = 1; i <= 12; ++i) sync({ 0, 0, i });
+    for (int i = 11; i >= 0; --i) sync({ 0, 0, i });
     const int secondPass = (int)w.chunkCount();
-    std::printf("  再走一遍同样路径 -> %d（应与上次数相同，不增长）\n", secondPass);
+    std::printf("  再走一遍同样路径 -> %d（应与上次数相同）\n", secondPass);
     check(secondPass == endCount, "重复同一路径不应继续增长（无泄漏）");
 }
 
@@ -179,22 +252,20 @@ static void testRemovedFlag() {
     auto c = w.ensureChunk({ 0, -1, 0 }, cfg.groundY, cfg.depth);
     check(!c->removed.load(), "新建时 removed 应为 false");
 
-    const bool ok = w.removeChunk({ 0, -1, 0 });
-    check(ok, "卸载应返回 true");
-    check(c->removed.load(), "卸载后 removed 应为 true（工作线程据此丢弃结果）");
+    check(w.removeChunk({ 0, -1, 0 }), "卸载应返回 true");
+    check(c->removed.load(), "卸载后 removed 应为 true");
     check(!w.contains({ 0, -1, 0 }), "卸载后不应还在 map 里");
-
-    const bool again = w.removeChunk({ 0, -1, 0 });
-    check(!again, "重复卸载应返回 false");
+    check(!w.removeChunk({ 0, -1, 0 }), "重复卸载应返回 false");
 }
 
 int main() {
     std::printf("=== 区块流式加载自检 ===\n\n");
-    testLoadRange();   std::printf("\n");
-    testChunkTerrain();std::printf("\n");
-    testEmptyChunk();  std::printf("\n");
-    testLoadUnload();  std::printf("\n");
-    testNoLeak();      std::printf("\n");
+    testLoadRange();    std::printf("\n");
+    testRenderConfig(); std::printf("\n");
+    testChunkTerrain(); std::printf("\n");
+    testEmptyChunk();   std::printf("\n");
+    testLoadUnload();   std::printf("\n");
+    testNoLeak();       std::printf("\n");
     testRemovedFlag();
 
     std::printf("\n=== 结果：%s（失败 %d 项）===\n",

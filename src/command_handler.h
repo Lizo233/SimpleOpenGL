@@ -21,8 +21,10 @@
 #include "input.h"
 #include "player.h"
 #include "raycast.h"
+#include "renderconfig.h"
 #include "renderer.h"
 #include "world.h"
+#include "worldloader.h"
 
 namespace game {
 
@@ -78,8 +80,10 @@ inline std::string playerJson(const game::Player& p) {
 class CommandHandler {
 public:
     CommandHandler(world::World& w, render::Renderer& r, game::Player& p,
-                   input::Controller& i, GLFWwindow* win)
-        : world_(w), renderer_(r), player_(p), input_(i), window_(win) {}
+                   input::Controller& i, GLFWwindow* win,
+                   render::RenderConfig& cfg, game::WorldLoader& ld)
+        : world_(w), renderer_(r), player_(p), input_(i), window_(win),
+          renderCfg_(cfg), loader_(ld) {}
 
     // 处理一条命令，返回响应 JSON。
     // 返回空字符串表示「不立即回包」——调用方不应调用 complete()。
@@ -101,6 +105,7 @@ public:
         if (cmd.verb == "place")       return cmdPlace(raw, id);
         if (cmd.verb == "fly")         return cmdFly(raw, id);
         if (cmd.verb == "jump")        return cmdJump(id);
+        if (cmd.verb == "renderdist")  return cmdRenderDist(raw, id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
         if (cmd.verb == "quit")        return cmdQuit(id);
 
@@ -402,6 +407,60 @@ private:
         return "{\"ok\":true,\"id\":" + std::to_string(id) + "}";
     }
 
+    // ---------------- renderdist：设置区块渲染距离 ----------------
+    // 不传参数则返回当前值。渲染距离是唯一可调源，雾距/远平面/加载半径由它派生。
+    // 改完需要 loader 重新同步（补加载或卸载），受每帧加载预算限制会分帧完成。
+    std::string cmdRenderDist(const std::string& raw, long long id) {
+        double v = 0.0;
+        const bool has = jsonFindNumber(raw, "dist", v);
+
+        int applied = renderCfg_.renderDistance;
+        bool changed = false;
+        if (has) {
+            const int want = (int)v;
+            changed = renderCfg_.setRenderDistance(want);
+            applied = renderCfg_.renderDistance;
+            if (changed) {
+                // 半径变了：把新配置推给 loader 与 renderer，loader 会重新 diff
+                loader_.setConfig(renderCfg_);
+                renderer_.setRenderConfig(renderCfg_);
+                LOG_INFO << "渲染距离改为 R=" << applied
+                         << "（加载半径 " << renderCfg_.loadRadiusBlocks
+                         << " 格，雾 " << renderCfg_.fogStart << "~"
+                         << renderCfg_.fogEnd << " 格，远平面 "
+                         << renderCfg_.farPlane << "，预计 "
+                         << renderCfg_.totalChunks() << " 个 chunk，"
+                         << renderCfg_.estimatedDataMB() << " MB 方块数据）";
+                if (renderCfg_.exceedsSoftLimit()) {
+                    LOG_WARN << "渲染距离 R=" << applied << " 超过软上限 "
+                             << render::RenderConfig::kSoftLimitRenderDistance
+                             << "，预计占用 " << renderCfg_.estimatedDataMB()
+                             << " MB 方块数据 + " << renderCfg_.estimatedVertexMB()
+                             << " MB 顶点显存，可能造成卡顿";
+                }
+            }
+        }
+
+        char res[512];
+        std::snprintf(res, sizeof(res),
+                      "{\"ok\":true,\"id\":%lld,\"renderDistance\":%d,"
+                      "\"changed\":%s,\"loadRadius\":%.1f,\"fogStart\":%.1f,"
+                      "\"fogEnd\":%.1f,\"farPlane\":%.1f,"
+                      "\"expectedChunks\":%d,\"pendingLoad\":%d,"
+                      "\"dataMB\":%.1f,\"vertexMB\":%.1f,\"overSoftLimit\":%s}",
+                      id, applied, changed ? "true" : "false",
+                      (double)renderCfg_.loadRadiusBlocks,
+                      (double)renderCfg_.fogStart,
+                      (double)renderCfg_.fogEnd,
+                      (double)renderCfg_.farPlane,
+                      game::WorldLoader::expectedChunkCount(applied),
+                      loader_.stats().pendingLoad,
+                      renderCfg_.estimatedDataMB(),
+                      renderCfg_.estimatedVertexMB(),
+                      renderCfg_.exceedsSoftLimit() ? "true" : "false");
+        return res;
+    }
+
     // ---------------- chunks：统计 ----------------
     std::string cmdChunks(long long id) {
         char res[512];
@@ -430,6 +489,8 @@ private:
     game::Player& player_;
     input::Controller& input_;
     GLFWwindow* window_ = nullptr;
+    render::RenderConfig& renderCfg_;
+    game::WorldLoader& loader_;
 
     long long mainLoopCount_ = 0;
     bool quitRequested_ = false;

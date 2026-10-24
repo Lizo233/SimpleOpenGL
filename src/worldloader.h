@@ -6,10 +6,16 @@
 //   不负责：  chunk 数据本身（World 的事）
 //             GL 资源（Renderer 的事）
 //             玩家位置（Player 的事，由调用方传进来）
+//             渲染距离怎么算雾距（RenderConfig 的事）
 //
-// 加载形状（用户指定）：以玩家所在 chunk 为中心的方形
-//   加载：|dx| <= 5 && |dy| <= 5 && |dz| <= 5   → 11×11×11 = 1331 个
-//   卸载：|dx| >  6 || |dy| >  6 || |dz| >  6   → 迟滞带 1 格，避免边界抖动
+// 加载形状（用户指定）：圆柱形
+//   水平：圆形 dx²+dz² <= R²   —— 视距在各方向等距，比方形省约 33%
+//   竖直：方形 |dy| <= R       —— 不缩，保证飞到高处也不会看到地形边缘
+//
+// 迟滞带：卸载半径比加载大 1，避免玩家在 chunk 边界来回走时反复装卸。
+//
+// 每帧加载预算：改渲染距离时会需要一次性新建大量 chunk，
+// 分帧完成避免主线程冻结。正常行走一次只需十几个，一帧内就够。
 #pragma once
 
 #include <cmath>
@@ -19,14 +25,10 @@
 #include <vector>
 
 #include "chunk.h"
+#include "renderconfig.h"
 #include "world.h"
 
 namespace game {
-
-// 加载半径（chunk）。用户指定：前后上下左右各 5 个 → 11×11×11
-inline constexpr int kLoadRadius = 5;
-// 卸载半径：比加载大 1，形成迟滞带
-inline constexpr int kUnloadRadius = kLoadRadius + 1;
 
 // 地表参数（与 main 里的地形配置保持一致，由调用方传入）
 struct TerrainConfig {
@@ -40,25 +42,30 @@ struct LoaderStats {
     long long unloadedTotal = 0;   // 累计卸载
     int currentChunks = 0;         // 当前 chunk 数
     int currentEmpty = 0;          // 其中空 chunk 数
-    int lastToLoad = 0;            // 上次计算的待加载数
-    int lastToUnload = 0;          // 上次计算的待卸载数
+    int lastToLoad = 0;            // 上次实际新建数
+    int lastToUnload = 0;          // 上次实际卸载数
+    int pendingLoad = 0;           // 仍待加载（限流分帧时 > 0）
 };
 
 // ---------------- WorldLoader ----------------
 class WorldLoader {
 public:
-    // 是否在加载范围内（方形）
-    static bool inLoadRange(const world::ChunkPos& p, const world::ChunkPos& center) {
-        return std::abs(p.x - center.x) <= kLoadRadius &&
-               std::abs(p.y - center.y) <= kLoadRadius &&
-               std::abs(p.z - center.z) <= kLoadRadius;
+    // 圆柱形判定：水平圆形 + 竖直方形
+    static bool inLoadRange(const world::ChunkPos& p, const world::ChunkPos& center,
+                            int radius) {
+        const int dx = p.x - center.x;
+        const int dz = p.z - center.z;
+        return dx * dx + dz * dz <= radius * radius &&
+               std::abs(p.y - center.y) <= radius;
     }
 
-    // 是否超出卸载范围（方形，比加载大一圈）
-    static bool outOfUnloadRange(const world::ChunkPos& p, const world::ChunkPos& center) {
-        return std::abs(p.x - center.x) > kUnloadRadius ||
-               std::abs(p.y - center.y) > kUnloadRadius ||
-               std::abs(p.z - center.z) > kUnloadRadius;
+    // 是否超出卸载范围（半径 +1 的圆柱，形成迟滞带）
+    static bool outOfUnloadRange(const world::ChunkPos& p,
+                                 const world::ChunkPos& center, int radius) {
+        const int dx = p.x - center.x;
+        const int dz = p.z - center.z;
+        const int r = radius + 1;
+        return (dx * dx + dz * dz > r * r) || (std::abs(p.y - center.y) > r);
     }
 
     // 玩家位置 -> 所在 chunk
@@ -66,24 +73,56 @@ public:
         return world::chunkOf((int)std::floor(x), (int)std::floor(y), (int)std::floor(z));
     }
 
-    // 每帧调用。玩家跨越 chunk 时才真正做 diff。
+    // 设置渲染配置。若半径变了，标记需要重新 diff（下一帧生效），
+    // 并丢弃扫描游标（旧的扫描列表是按旧半径生成的，不能继续用）。
+    void setConfig(const render::RenderConfig& cfg) {
+        const bool radiusChanged = (cfg.renderDistance != cfg_.renderDistance);
+        cfg_ = cfg;
+        if (radiusChanged) {
+            needResync_ = true;
+            scanList_.clear();
+            scanIndex_ = 0;
+        }
+    }
+
+    const render::RenderConfig& config() const { return cfg_; }
+
+    // 强制下一次 update 重新计算（如初始化或测试用）
+    void invalidate() {
+        needResync_ = true;
+        scanList_.clear();
+        scanIndex_ = 0;
+    }
+
+    // 每帧调用。
     //   onUnload：通知外部（通常是 Renderer）释放该 chunk 的 GPU 资源
     //   onLoad  ：通知外部该 chunk 重新加载了（需清除「已卸载」标记）
     void update(const world::ChunkPos& playerChunk, world::World& world,
                 const TerrainConfig& cfg,
                 const std::function<void(const world::ChunkPos&)>& onUnload = {},
                 const std::function<void(const world::ChunkPos&)>& onLoad = {}) {
-        // 玩家还在同一个 chunk 内，不需要重新计算
-        if (hasCenter_ && playerChunk == center_) return;
+        // 玩家没换 chunk、也不需要重新同步、且没有未完成的加载：直接返回。
+        // 注意 pendingLoad 必须一起判：分帧加载时 center 不变，
+        // 若这里提前返回，扫描游标就永远停在半路，chunk 数会卡住。
+        const bool pending = scanIndex_ < scanList_.size();
+        if (!needResync_ && hasCenter_ && playerChunk == center_ && !pending) return;
+
+        // 注意：centerChanged 必须在更新 center_ 之前算，否则恒为 false
+        const bool centerChanged = !hasCenter_ || playerChunk != center_;
+        const bool resyncing = needResync_;   // 渲染距离变了 / 首次
         center_ = playerChunk;
         hasCenter_ = true;
+        needResync_ = false;
+
+        const int R = cfg_.renderDistance;
 
         // ---- 1. 卸载超出迟滞带的 ----
-        {
+        // 中心变了要卸（玩家走远），重新同步也要卸（渲染距离变小了）。
+        if (centerChanged || resyncing) {
             const std::vector<world::ChunkPos> loaded = world.loadedPositions();
             int n = 0;
             for (const auto& p : loaded) {
-                if (outOfUnloadRange(p, center_)) {
+                if (outOfUnloadRange(p, center_, R)) {
                     if (world.removeChunk(p)) {
                         ++n;
                         if (onUnload) onUnload(p);
@@ -94,30 +133,45 @@ public:
             stats_.unloadedTotal += n;
         }
 
-        // ---- 2. 加载范围内缺失的 ----
-        {
-            int n = 0;
-            for (int dz = -kLoadRadius; dz <= kLoadRadius; ++dz) {
-                for (int dy = -kLoadRadius; dy <= kLoadRadius; ++dy) {
-                    for (int dx = -kLoadRadius; dx <= kLoadRadius; ++dx) {
-                        const world::ChunkPos p{ center_.x + dx, center_.y + dy,
-                                                 center_.z + dz };
-                        bool created = false;
-                        world.ensureChunk(p, cfg.groundY, cfg.depth, &created);
-                        // 无论新建还是「之前被卸载过、现在重新加载」，
-                        // 都要通知外部这个 pos 当前是有效的
-                        if (onLoad) onLoad(p);
-                        if (created) ++n;
+        // ---- 2. 加载范围内缺失的（受每帧预算限制） ----
+        int budget = render::kLoadBudgetPerFrame;
+        int n = 0;
+
+        // 先把扫描列表准备好：为空或已走完时，按当前中心重建一份。
+        // 必须在消费预算「之前」重建，否则第一帧会扫空列表、白等一帧。
+        if (scanIndex_ >= scanList_.size()) {
+            scanList_.clear();
+            scanIndex_ = 0;
+            const int side = 2 * R + 1;
+            scanList_.reserve((size_t)side * side * side);
+            for (int dy = -R; dy <= R; ++dy) {
+                for (int dz = -R; dz <= R; ++dz) {
+                    for (int dx = -R; dx <= R; ++dx) {
+                        if (dx * dx + dz * dz > R * R) continue;   // 水平圆形
+                        scanList_.push_back({ center_.x + dx,
+                                              center_.y + dy,
+                                              center_.z + dz });
                     }
                 }
             }
-            stats_.lastToLoad = n;
-            stats_.loadedTotal += n;
         }
+
+        // 从断点继续消费预算（ensureChunk 幂等，重复访问已存在的 chunk 不会重建）
+        while (budget > 0 && scanIndex_ < scanList_.size()) {
+            const world::ChunkPos p = scanList_[scanIndex_++];
+            bool created = false;
+            world.ensureChunk(p, cfg.groundY, cfg.depth, &created);
+            if (onLoad) onLoad(p);
+            if (created) { ++n; --budget; }
+        }
+
+        stats_.lastToLoad = n;
+        stats_.loadedTotal += n;
 
         // ---- 3. 更新统计 ----
         stats_.currentChunks = (int)world.chunkCount();
         stats_.currentEmpty = world.emptyChunkCount();
+        stats_.pendingLoad = (int)(scanList_.size() - scanIndex_);
     }
 
     const LoaderStats& stats() const { return stats_; }
@@ -125,16 +179,21 @@ public:
     // 当前加载中心（供调试）
     world::ChunkPos center() const { return center_; }
 
-    // 理论 chunk 数（不依赖 World，供自检核对）
-    static int expectedChunkCount() {
-        const int side = kLoadRadius * 2 + 1;
-        return side * side * side;
+    // 理论 chunk 数（圆柱，与 update 的判定一致）
+    static int expectedChunkCount(int radius) {
+        return render::RenderConfig::cylinderChunkCount(radius, 2 * radius + 1);
     }
 
 private:
     world::ChunkPos center_{};
     bool hasCenter_ = false;
+    bool needResync_ = true;      // 首次需要加载
+    render::RenderConfig cfg_{};
     LoaderStats stats_{};
+
+    // 分帧加载用的扫描游标
+    std::vector<world::ChunkPos> scanList_;
+    size_t scanIndex_ = 0;
 };
 
 } // namespace game

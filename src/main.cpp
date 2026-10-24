@@ -288,8 +288,13 @@ int main(int argc, char** argv) {
     terrainCfg.groundY = kGroundY;
     terrainCfg.depth = kGroundDepth;
 
-    // 区块流式加载：11×11×11，迟滞带 1 格
+    // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
+    render::RenderConfig renderCfg;
+
+    // 区块流式加载：圆柱形，半径由 renderCfg 决定，迟滞带 1 格
     game::WorldLoader loader;
+    loader.setConfig(renderCfg);
+    renderer.setRenderConfig(renderCfg);
 
     // 启动网格工作线程：算好的顶点投递给渲染线程上传
     gameWorld.startWorkers(1, [&renderer](world::MeshResult&& r) {
@@ -312,21 +317,30 @@ int main(int argc, char** argv) {
     game::Player player;
     player.spawn(0.0f, terrain::kGroundY, 0.0f);
 
-    // 出生点周围立刻加载一次，避免第一帧画面空白
-    loader.update(game::WorldLoader::chunkAt(player.pos().x, player.pos().y,
-                                             player.pos().z),
-                  gameWorld, terrainCfg);
+    // 出生点周围加载。加载受每帧预算限制，这里循环到加载完成为止
+    // （启动时一次性铺满，避免第一帧画面空白）。
+    {
+        const world::ChunkPos pc =
+            game::WorldLoader::chunkAt(player.pos().x, player.pos().y, player.pos().z);
+        for (int guard = 0; guard < 10000; ++guard) {
+            loader.update(pc, gameWorld, terrainCfg);
+            if (loader.stats().pendingLoad == 0) break;
+        }
+    }
     std::printf("[world] 初始加载 %zu 个 chunk，%d 个实心方块（空 chunk %d 个）\n",
                 gameWorld.chunkCount(), gameWorld.solidCount(),
                 gameWorld.emptyChunkCount());
     LOG_INFO << "世界初始加载: " << gameWorld.chunkCount() << " 个 chunk, "
              << gameWorld.solidCount() << " 个实心方块, 空 chunk "
-             << gameWorld.emptyChunkCount() << " 个（11x11x11，地表下 "
+             << gameWorld.emptyChunkCount() << " 个（圆柱 R="
+             << renderCfg.renderDistance << "，加载半径 "
+             << renderCfg.loadRadiusBlocks << " 格，地表下 "
              << kGroundDepth << " 层）";
 
     // ---------------- 命令处理器 ----------------
     // 把命令分发与实现从 main 里抽出来，main 只负责编排
-    game::CommandHandler handler(gameWorld, renderer, player, inputCtl, window);
+    game::CommandHandler handler(gameWorld, renderer, player, inputCtl, window,
+                                 renderCfg, loader);
 
     // ---------------- --capture：用真实地形做离屏自校验 ----------------
     // 走完整的渲染路径（World + Renderer 线程 + chunk 网格 + 纹理数组），
@@ -453,8 +467,6 @@ int main(int argc, char** argv) {
                               renderer.requestLoad(p);
                           });
 
-            // 把玩家视角同步给渲染器（renderer 只读，不做物理）
-            // 把玩家视角同步给渲染器（renderer 只读，不做物理）
             // 把玩家视角同步给渲染器（renderer 只读，不做物理）。
             // ViewParams 定义在 viewparams.h，两边共用同一份契约，无需字段转换。
             renderer.setView(player.view());

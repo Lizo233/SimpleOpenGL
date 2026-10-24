@@ -21,6 +21,7 @@
 #include "chunkmesh.h"
 #include "debugcube.h"
 #include "logger.h"
+#include "renderconfig.h"
 #include "sky.h"
 #include "textures.h"
 #include "viewparams.h"
@@ -48,15 +49,9 @@ inline constexpr int   kWindowWidth  = 1920;
 inline constexpr int   kWindowHeight = 1080;
 inline constexpr float kFovYDegrees  = 60.0f;   // 垂直视场角
 
-// 距离雾：远处地面淡入天空色，避免地平线处无限延伸的格子感
-inline constexpr float kFogStart = 22.0f;
-inline constexpr float kFogEnd   = 30.0f;
-
-// 透视投影的近 / 远平面。
-// 远平面必须 >= 雾终点，否则雾还没把地面遮完，几何就被裁掉了（会露出硬边）。
-// 也不该远大于雾终点：那部分几何画了但被雾完全遮住，纯浪费。
+// 近平面固定；远平面与雾距都由 RenderConfig 派生（见 renderconfig.h），
+// 这里不再各自定义，避免与加载半径脱节。
 inline constexpr float kNearPlane = 0.1f;
-inline constexpr float kFarPlane  = 100.0f;
 
 // 每帧最多上传多少个 chunk 的网格（限量避免一次性上传造成掉帧）
 inline constexpr int kUploadBudgetPerFrame = 2;
@@ -278,6 +273,16 @@ public:
     ViewParams view() const {
         std::lock_guard<std::mutex> lk(stateMutex_);
         return view_;
+    }
+
+    // 渲染配置（渲染距离 -> 派生雾距与远平面）。渲染线程每帧取快照。
+    void setRenderConfig(const render::RenderConfig& cfg) {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        renderCfg_ = cfg;
+    }
+    render::RenderConfig renderConfig() const {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        return renderCfg_;
     }
 
     // 设自转速度（度/秒）
@@ -517,9 +522,11 @@ private:
     void renderFrame() {
         ViewParams cam;
         float spinAngle;
+        render::RenderConfig cfg;
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
             cam = view_;
+            cfg = renderCfg_;
             const double t = glfwGetTime();
             double ang = (double)spinBaseAngle_ + (double)spinSpeed_ * (t - spinBaseTime_);
             ang = std::fmod(ang, 360.0);
@@ -572,7 +579,7 @@ private:
         }
 
         const glm::mat4 projection =
-            glm::perspective(glm::radians(kFovYDegrees), aspect, kNearPlane, kFarPlane);
+            glm::perspective(glm::radians(kFovYDegrees), aspect, kNearPlane, cfg.farPlane);
 
         glUseProgram(program_);
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
@@ -607,8 +614,8 @@ private:
         // 雾色用地平线色：地面远处淡出后与天空无缝衔接
         const glm::vec3 fogColor = sky::kHorizonColor;
         glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
-        glUniform1f(uFogStart_, kFogStart);
-        glUniform1f(uFogEnd_, kFogEnd);
+        glUniform1f(uFogStart_, cfg.fogStart);
+        glUniform1f(uFogEnd_, cfg.fogEnd);
         glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
 
         // 先处理卸载（释放显存），再处理上传，避免同一帧内先建后删
@@ -618,13 +625,13 @@ private:
         processUploads(kUploadBudgetPerFrame);
 
         // 画所有 chunk（纹理数组着色器；顶点已是世界坐标，用单位矩阵）
-        drawChunks(view, projection, cam.eye, fogColor);
+        drawChunks(view, projection, cam.eye, fogColor, cfg);
 
         // 再画调试立方体（顶点色着色器）
         glUseProgram(program_);
         glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
-        glUniform1f(uFogStart_, kFogStart);
-        glUniform1f(uFogEnd_, kFogEnd);
+        glUniform1f(uFogStart_, cfg.fogStart);
+        glUniform1f(uFogEnd_, cfg.fogEnd);
         glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
         glBindVertexArray(vao_);
@@ -713,6 +720,7 @@ private:
 
     mutable std::mutex stateMutex_;
     ViewParams view_;
+    render::RenderConfig renderCfg_;   // 渲染距离 + 派生雾距/远平面
     float  spinBaseAngle_ = 0.0f;
     double spinBaseTime_ = 0.0;
     float  spinSpeed_ = 45.0f;
@@ -973,7 +981,8 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
 
     // 渲染线程调用：画所有 chunk（使用纹理数组着色器）
     void drawChunks(const glm::mat4& view, const glm::mat4& projection,
-                    const glm::vec3& eye, const glm::vec3& fogColor) {
+                    const glm::vec3& eye, const glm::vec3& fogColor,
+                    const render::RenderConfig& cfg) {
         if (!chunkProgram_ || !atlasTex_) return;
 
         glUseProgram(chunkProgram_);
@@ -982,8 +991,8 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
         glUniformMatrix4fv(chunkUView_, 1, GL_FALSE, glm::value_ptr(view));
         glUniformMatrix4fv(chunkUProj_, 1, GL_FALSE, glm::value_ptr(projection));
         glUniform3fv(chunkUFogColor_, 1, glm::value_ptr(fogColor));
-        glUniform1f(chunkUFogStart_, kFogStart);
-        glUniform1f(chunkUFogEnd_, kFogEnd);
+        glUniform1f(chunkUFogStart_, cfg.fogStart);
+        glUniform1f(chunkUFogEnd_, cfg.fogEnd);
         glUniform3f(chunkUEyePos_, eye.x, eye.y, eye.z);
 
         glActiveTexture(GL_TEXTURE0);

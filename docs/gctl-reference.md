@@ -386,6 +386,47 @@ gctl spin angle=45      # 直接跳到指定角度
 
 只影响画面中央那个六色立方体（调试参照物），与地形无关。
 
+#### `renderdist` — 区块渲染距离
+
+```powershell
+gctl renderdist                # 查当前值与派生量
+gctl renderdist dist=8         # 改成 8（自动重算雾距/远平面，分帧重载区块）
+```
+
+渲染距离是**唯一可调源**，雾距、远平面、加载半径全部由它派生：
+
+```
+加载半径 = R × 16 格
+雾终点   = 加载半径 - 4 格
+雾起点   = 加载半径 - 12 格
+远平面   = 加载半径
+```
+
+范围 `[2, 32]`，超出会被钳制。超过 `R=16` 会在日志里警告资源开销。
+
+响应：
+
+```json
+{"ok":true,"renderDistance":5,"changed":false,"loadRadius":80.0,
+ "fogStart":68.0,"fogEnd":76.0,"farPlane":80.0,
+ "expectedChunks":891,"pendingLoad":0,
+ "dataMB":3.5,"vertexMB":8.5,"overSoftLimit":false}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `changed` | 本次是否真的改了（钳制后相同则 false） |
+| `loadRadius` | 加载半径（格） |
+| `fogStart` / `fogEnd` | 雾起止（格） |
+| `farPlane` | 投影远平面（格） |
+| `expectedChunks` | 该半径下圆柱范围的 chunk 数 |
+| `pendingLoad` | 仍待加载（>0 说明分帧加载未完成） |
+| `dataMB` / `vertexMB` | 资源估算 |
+| `overSoftLimit` | 是否超过软上限 R=16 |
+
+> 改渲染距离需要重载区块，受每帧加载预算（64 chunk/帧）限制会分帧完成。
+> `pendingLoad` 降到 0 表示完成。R=5→8 需补约 2458 个，约 38 帧。
+
 #### `chunks` — Chunk 与网格统计
 
 ```powershell
@@ -519,6 +560,7 @@ gctl capture shots/pose_b.png
 | `getblock` | `x` `y` `z` | 否 |
 | `capture` | 位置参数 `path` | **是** |
 | `spin` | `speed` / `angle` | 否 |
+| `renderdist` | `dist`（可省略=查询） | 否 |
 | `chunks` | — | 否 |
 | `quit` | — | 否 |
 
