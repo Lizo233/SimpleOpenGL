@@ -254,22 +254,15 @@ inline GLuint createProgram(const char* vsSrc, const char* fsSrc) {
     glDeleteShader(fs);
     return prog;
 }
-
-// ---------------- 相机状态 ----------------
-// 坐标语义：x/y/z 是「脚底中心」的位置，不是眼睛位置。
-// 眼睛 = y + physics::kEyeHeight。这样碰撞判定直接可用，不需要来回换算。
-struct CameraState {
+// ---------------- 相机状态（Graphics 视角） ----------------
+// 渲染器只关心「从哪看、朝哪看」，不关心玩家有没有落地、飞没飞。
+// 这些字段由 Player 通过 setView() 送进来，renderer 只读不改。
+// 坐标语义：eye 是眼睛位置（不是脚底）；玩家运动状态归 Player 管。
+struct ViewParams {
+    glm::vec3 eye{ 0.0f, physics::kEyeHeight, 0.0f };
     float yaw = 0.0f;
     float pitch = 0.0f;
     float roll = 0.0f;
-    float x = 0.0f;
-    float y = terrain::kGroundY;      // 脚底：地面顶面（方块占据 y-1..y）
-    float z = 0.0f;
-
-    // 物理状态（由渲染线程维护）
-    float vy = 0.0f;
-    bool onGround = false;
-    bool flyMode = false;             // 自由飞行：忽略重力
 };
 
 // ---------------- 截图请求 / 结果 ----------------
@@ -326,87 +319,16 @@ public:
     }
 
     // ---------------- 主线程侧接口（只改状态，不碰 GL） ----------------
-
-    void setCamera(const CameraState& c) {
+    // 每帧由 Player 送来只读视图：眼睛位置 + 朝向。
+    // renderer 不做任何物理推进，也不知道玩家是否落地/飞行。
+    void setView(const ViewParams& v) {
         std::lock_guard<std::mutex> lk(stateMutex_);
-        cam_ = c;
+        view_ = v;
     }
 
-    CameraState camera() const {
+    ViewParams view() const {
         std::lock_guard<std::mutex> lk(stateMutex_);
-        return cam_;
-    }
-
-    // ---------------- 键鼠驱动：每帧推进相机 ----------------
-    // moveFwd/moveRight 为水平输入轴；moveUp 为竖直输入（飞行模式才用）；
-    // wantJump 为跳跃请求（仅重力模式）；lookDx/lookDy 为鼠标像素增量。
-    void applyInput(float moveFwd, float moveRight, float moveUp,
-                    float lookDx, float lookDy, float dt, bool fast,
-                    bool wantJump, world::World& world) {
-        std::lock_guard<std::mutex> lk(stateMutex_);
-
-        // 鼠标视角：灵敏度 0.12 度/像素
-        constexpr float kSensitivity = 0.12f;
-        cam_.yaw   += lookDx * kSensitivity;
-        cam_.pitch -= lookDy * kSensitivity;
-        // 俯仰夹紧，避免万向死锁与画面翻转
-        if (cam_.pitch >  89.0f) cam_.pitch =  89.0f;
-        if (cam_.pitch < -89.0f) cam_.pitch = -89.0f;
-        // yaw 归一到 [-180,180]
-        while (cam_.yaw >  180.0f) cam_.yaw -= 360.0f;
-        while (cam_.yaw < -180.0f) cam_.yaw += 360.0f;
-
-        // 水平移动：只受 yaw 影响（保持与地面平行），不受 pitch 影响
-        const float yawRad = glm::radians(cam_.yaw);
-        const glm::vec3 fwd(std::sin(yawRad), 0.0f, -std::cos(yawRad));
-        const glm::vec3 right(std::cos(yawRad), 0.0f, std::sin(yawRad));
-
-        float speed = moveSpeed_;
-        if (fast) speed *= 3.0f;
-
-        // 水平期望速度（格/秒）
-        glm::vec3 hv;
-        hv.x = (fwd.x * moveFwd + right.x * moveRight) * speed;
-        hv.z = (fwd.z * moveFwd + right.z * moveRight) * speed;
-        hv.y = 0.0f;
-
-        // 交给物理层推进：碰撞、重力、落地判定都在里面
-        physics::Body body;
-        body.pos = glm::vec3(cam_.x, cam_.y, cam_.z);
-        body.vel = glm::vec3(0.0f, cam_.vy, 0.0f);
-        body.onGround = cam_.onGround;
-
-        // 飞行模式下禁用重力，竖直由 moveUp 直接控制
-        const bool useGravity = !cam_.flyMode;
-        physics::step(world, body, hv, wantJump, dt, useGravity,
-                      cam_.flyMode ? moveUp : 0.0f);
-
-        cam_.x = body.pos.x;
-        cam_.y = body.pos.y;
-        cam_.z = body.pos.z;
-        cam_.vy = body.vel.y;
-        cam_.onGround = body.onGround;
-    }
-
-    // 飞行模式开关（切换时清零竖直速度，避免带着下落速度飞起来）
-    void setFlyMode(bool on) {
-        std::lock_guard<std::mutex> lk(stateMutex_);
-        cam_.flyMode = on;
-        if (on) cam_.vy = 0.0f;
-    }
-    bool flyMode() const {
-        std::lock_guard<std::mutex> lk(stateMutex_);
-        return cam_.flyMode;
-    }
-
-    // 移动速度（单位/秒），可被控制通道调整
-    void setMoveSpeed(float s) {
-        std::lock_guard<std::mutex> lk(stateMutex_);
-        if (s > 0.0f) moveSpeed_ = s;
-    }
-    float moveSpeed() const {
-        std::lock_guard<std::mutex> lk(stateMutex_);
-        return moveSpeed_;
+        return view_;
     }
 
     // 设自转：speed 度/秒；angle 若 >= 0 则同时跳角度
@@ -654,11 +576,11 @@ private:
 
     // 渲染一帧（仅在渲染线程调用）
     void renderFrame() {
-        CameraState cam;
+        ViewParams cam;
         float spinAngle;
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
-            cam = cam_;
+            cam = view_;
             const double t = glfwGetTime();
             double ang = (double)spinBaseAngle_ + (double)spinSpeed_ * (t - spinBaseTime_);
             ang = std::fmod(ang, 360.0);
@@ -708,8 +630,8 @@ private:
             const float cp = std::cos(glm::radians(cam.pitch));
             const float sp = std::sin(glm::radians(cam.pitch));
             const glm::vec3 fwd(sy * cp, sp, -cy * cp);
-            // cam.y 是脚底，眼睛要加上眼高
-            const glm::vec3 eye(cam.x, cam.y + physics::kEyeHeight, cam.z);
+            // ViewParams.eye 就是眼睛位置，不再需要额外加眼高
+            const glm::vec3 eye = cam.eye;
             view = glm::lookAt(eye, eye + fwd, glm::vec3(0.0f, 1.0f, 0.0f));
             if (cam.roll != 0.0f) {
                 view = glm::rotate(view, glm::radians(-cam.roll), glm::vec3(0.0f, 0.0f, 1.0f));
@@ -754,20 +676,20 @@ private:
         glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
         glUniform1f(uFogStart_, kFogStart);
         glUniform1f(uFogEnd_, kFogEnd);
-        glUniform3f(uEyePos_, cam.x, cam.y + physics::kEyeHeight, cam.z);
+        glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
 
         // 上传本帧限额内的 chunk 网格（渲染线程独占 GL）
         processUploads(kUploadBudgetPerFrame);
 
         // 画所有 chunk（纹理数组着色器；顶点已是世界坐标，用单位矩阵）
-        drawChunks(view, projection, glm::vec3(cam.x, cam.y, cam.z), fogColor);
+        drawChunks(view, projection, cam.eye, fogColor);
 
         // 再画调试立方体（顶点色着色器）
         glUseProgram(program_);
         glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
         glUniform1f(uFogStart_, kFogStart);
         glUniform1f(uFogEnd_, kFogEnd);
-        glUniform3f(uEyePos_, cam.x, cam.y + physics::kEyeHeight, cam.z);
+        glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
         glBindVertexArray(vao_);
         glDrawArrays(GL_TRIANGLES, 0, 36);
@@ -855,8 +777,7 @@ private:
     std::atomic<long long> idleFrames_{0};
 
     mutable std::mutex stateMutex_;
-    CameraState cam_;
-    float  moveSpeed_ = 3.0f;   // 单位/秒
+    ViewParams view_;
     float  spinBaseAngle_ = 0.0f;
     double spinBaseTime_ = 0.0;
     float  spinSpeed_ = 45.0f;

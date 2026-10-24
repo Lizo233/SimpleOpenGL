@@ -1,0 +1,343 @@
+// player_selftest.cpp —— Player 类的数值自检（不依赖 GL、不依赖输入采集）
+//
+// 只在纯逻辑层面验证 Player：视角夹紧、移动方向、重力、拾取、挖/放。
+// 通过后再接进渲染与命令层，这样接线出问题时能立刻区分是类错还是接线错。
+#include <cmath>
+#include <cstdio>
+
+#include "player.h"
+
+static int g_fail = 0;
+
+static void check(bool cond, const char* what) {
+    if (!cond) {
+        std::printf("  [FAIL] %s\n", what);
+        ++g_fail;
+    }
+}
+
+static bool near(float a, float b, float eps = 0.02f) {
+    return std::fabs(a - b) < eps;
+}
+
+// 造一块 8x8 的地面，顶面在 y=0（方块占 y=-1..0）
+static void makeGround(world::World& w, int size = 8) {
+    const int h = size / 2;
+    for (int x = -h; x < h; ++x) {
+        for (int z = -h; z < h; ++z) {
+            w.setBlockAt(x, -1, z, world::kBlockGrass);
+        }
+    }
+}
+
+// 以固定步长推进若干秒
+static void run(game::Player& p, world::World& w,
+                const game::PlayerInput& in, float seconds, float dt = 1.0f / 120.0f) {
+    const int steps = (int)(seconds / dt + 0.5f);
+    for (int i = 0; i < steps; ++i) {
+        game::PlayerInput copy = in;
+        copy.jump = (i == 0) && in.jump;   // 跳跃只在第一帧请求
+        p.update(copy, dt, w);
+    }
+}
+
+// 1. 初始状态与视口快照
+static void testSpawnAndView() {
+    std::printf("[test] 出生与视口快照\n");
+    world::World w;
+    makeGround(w);
+
+    game::Player p;
+    p.spawn(0.0f, 0.0f, 0.0f);
+
+    std::printf("  pos=(%.2f,%.2f,%.2f) eye=(%.2f,%.2f,%.2f)\n",
+                p.pos().x, p.pos().y, p.pos().z,
+                p.eyePos().x, p.eyePos().y, p.eyePos().z);
+
+    check(near(p.pos().y, 0.0f), "脚底应在 y=0");
+    check(near(p.eyePos().y, 1.62f), "眼点应为脚底 + 1.62");
+
+    const game::ViewParams v = p.view();
+    check(near(v.eye.y, 1.62f), "view.eye 应是眼点而非脚底");
+    check(near(v.yaw, 0.0f) && near(v.pitch, 0.0f), "初始朝向应为 yaw=0 pitch=0");
+}
+
+// 2. 视角：灵敏度、夹紧、yaw 归一
+static void testLook() {
+    std::printf("[test] 视角更新\n");
+    world::World w;
+    makeGround(w);
+
+    game::Player p;
+    p.spawn(0.0f, 0.0f, 0.0f);
+
+    // 鼠标右移 100px -> yaw +12 度（灵敏度 0.12）
+    {
+        game::PlayerInput in;
+        in.lookDx = 100.0f;
+        p.update(in, 0.0f, w);
+        std::printf("  右移 100px -> yaw=%.2f\n", p.yaw());
+        check(near(p.yaw(), 12.0f), "yaw 应为 12");
+    }
+
+    // 鼠标下移 50px -> pitch -6 度
+    {
+        game::PlayerInput in;
+        in.lookDy = 50.0f;
+        p.update(in, 0.0f, w);
+        std::printf("  下移 50px -> pitch=%.2f\n", p.pitch());
+        check(near(p.pitch(), -6.0f), "pitch 应为 -6");
+    }
+
+    // 大幅上移应被夹紧在 +89
+    {
+        game::PlayerInput in;
+        in.lookDy = -100000.0f;
+        p.update(in, 0.0f, w);
+        std::printf("  巨大上移 -> pitch=%.2f（上限 89）\n", p.pitch());
+        check(near(p.pitch(), 89.0f), "pitch 应夹紧到 89");
+    }
+
+    // yaw 超 180 应归一
+    {
+        game::PlayerInput in;
+        in.lookDx = 100000.0f;
+        p.update(in, 0.0f, w);
+        std::printf("  巨大右移 -> yaw=%.2f\n", p.yaw());
+        check(p.yaw() >= -180.0f && p.yaw() <= 180.0f, "yaw 应归一到 [-180,180]");
+    }
+}
+
+// 3. 移动方向随 yaw 变化
+static void testMoveDirection() {
+    std::printf("[test] 移动方向\n");
+
+    // yaw=0 时 W 应朝 -Z
+    {
+        world::World w; makeGround(w);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput in; in.forward = 1.0f;
+        run(p, w, in, 1.0f);
+        std::printf("  yaw=0 前进 -> pos=(%.3f,%.3f,%.3f)\n",
+                    p.pos().x, p.pos().y, p.pos().z);
+        check(p.pos().z < -2.5f, "应朝 -Z 移动约 3 格");
+        check(near(p.pos().x, 0.0f), "x 不应偏移");
+    }
+
+    // yaw=90 时 W 应朝 +X
+    {
+        world::World w; makeGround(w);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        // 先转 90 度（750px * 0.12 = 90）
+        game::PlayerInput look; look.lookDx = 750.0f;
+        p.update(look, 0.0f, w);
+
+        game::PlayerInput in; in.forward = 1.0f;
+        run(p, w, in, 1.0f);
+        std::printf("  yaw=%.0f 前进 -> pos=(%.3f,%.3f,%.3f)\n",
+                    p.yaw(), p.pos().x, p.pos().y, p.pos().z);
+        check(p.pos().x > 2.5f, "应朝 +X 移动约 3 格");
+    }
+
+    // 俯仰不影响水平移动：pitch=-60 时前进仍只走水平
+    {
+        world::World w; makeGround(w);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput look; look.lookDy = 500.0f;   // pitch -60
+        p.update(look, 0.0f, w);
+
+        game::PlayerInput in; in.forward = 1.0f;
+        run(p, w, in, 1.0f);
+        std::printf("  pitch=%.0f 前进 -> y=%.3f z=%.3f\n", p.pitch(), p.pos().y, p.pos().z);
+        check(p.pos().z < -2.5f, "水平位移应正常");
+        check(near(p.pos().y, 0.0f), "俯仰不应影响高度");
+    }
+}
+
+// 4. 重力与落地
+static void testGravity() {
+    std::printf("[test] 重力与落地\n");
+    world::World w; makeGround(w);
+
+    game::Player p;
+    p.spawn(0.0f, 10.0f, 0.0f);
+    game::PlayerInput in;
+    run(p, w, in, 3.0f);
+
+    std::printf("  从 y=10 落地 -> y=%.4f onGround=%d vy=%.3f\n",
+                p.pos().y, p.onGround() ? 1 : 0, p.vy());
+    check(near(p.pos().y, 0.0f, 0.05f), "应停在地面顶面 y=0");
+    check(p.onGround(), "落地后 onGround 应为 true");
+    check(near(p.vy(), 0.0f, 0.05f), "落地后 vy 应为 0");
+}
+
+// 5. 飞行模式
+static void testFly() {
+    std::printf("[test] 飞行模式\n");
+    world::World w; makeGround(w);
+
+    game::Player p;
+    p.spawn(0.0f, 5.0f, 0.0f);
+    p.setFlyMode(true);
+
+    game::PlayerInput idle;
+    run(p, w, idle, 1.0f);
+    std::printf("  飞行悬停 1 秒 -> y=%.3f\n", p.pos().y);
+    check(near(p.pos().y, 5.0f, 0.05f), "飞行时无重力，应悬停");
+
+    game::PlayerInput up; up.up = 1.0f;
+    run(p, w, up, 1.0f);
+    std::printf("  飞行上升 1 秒 -> y=%.3f\n", p.pos().y);
+    check(p.pos().y > 5.5f, "飞行按上升应升高");
+
+    // 关掉飞行后应开始下落
+    p.setFlyMode(false);
+    run(p, w, idle, 0.5f);
+    std::printf("  关闭飞行 0.5 秒 -> y=%.3f\n", p.pos().y);
+    check(p.pos().y < 12.0f, "关闭飞行后应下落");
+}
+
+// 6. 拾取：射线从眼睛出发
+static void testPick() {
+    std::printf("[test] 拾取\n");
+    world::World w; makeGround(w);
+
+    game::Player p;
+    p.spawn(0.0f, 0.0f, 0.0f);
+
+    // 低头 60 度，应打到地面
+    {
+        game::PlayerInput look; look.lookDy = 500.0f;   // pitch -60
+        p.update(look, 0.0f, w);
+        const world::RayHit h = p.pick(w);
+        std::printf("  低头 %.0f 度 pick -> hit=%d block=(%d,%d,%d) dist=%.3f\n",
+                    p.pitch(), h.hit, h.bx, h.by, h.bz, h.distance);
+        check(h.hit, "应命中地面");
+        check(h.by == -1, "应命中 y=-1 的地面方块");
+        // 眼睛 y=1.62，pitch=-60 -> 斜距 1.62/sin(60)=1.870
+        check(near(h.distance, 1.870f, 0.02f), "斜距应约 1.870（从眼睛算）");
+    }
+
+    // 平视看不到地面
+    {
+        world::World w2; makeGround(w2);
+        game::Player p2; p2.spawn(0.0f, 0.0f, 0.0f);
+        const world::RayHit h = p2.pick(w2);
+        std::printf("  平视 pick -> hit=%d\n", h.hit);
+        check(!h.hit, "平视应打不到东西");
+    }
+}
+
+// 7. 挖方块
+static void testDig() {
+    std::printf("[test] 挖方块\n");
+    world::World w; makeGround(w);
+
+    game::Player p;
+    p.spawn(0.0f, 0.0f, 0.0f);
+    game::PlayerInput look; look.lookDy = 500.0f;
+    p.update(look, 0.0f, w);
+
+    const world::RayHit before = p.pick(w);
+    check(before.hit, "挖掘前应有目标");
+
+    const game::ActOutcome out = p.dig(w);
+    std::printf("  dig -> result=%s block=(%d,%d,%d) old=%d new=%d\n",
+                game::actResultName(out.result), out.bx, out.by, out.bz,
+                (int)out.oldBlock, (int)out.newBlock);
+    check(out.result == game::ActResult::Ok, "挖掘应成功");
+    check(out.oldBlock == world::kBlockGrass, "原方块应是草");
+    check(out.newBlock == world::kBlockAir, "新值应是空气");
+
+    // 该格应真的变空
+    const int got = (int)world::getBlockAt(w, out.bx, out.by, out.bz);
+    std::printf("  挖后该格 = %d\n", got);
+    check(got == world::kBlockAir, "该格应变为空气");
+
+    // 挖完后射线应穿透到同一层的更远处
+    const world::RayHit after = p.pick(w);
+    std::printf("  挖后 pick -> hit=%d block=(%d,%d,%d)\n",
+                after.hit, after.bx, after.by, after.bz);
+    // 注意：穿透后命中的是同一层(y=-1)更远的方块，所以要比 z 而不是 y。
+    // 早先写成 after.by < out.by 会误判——同层时 by 相等。
+    check(!after.hit || after.bz < out.bz, "射线应穿透到更远处（比较 z）");
+}
+
+// 8. 放方块：含防自困
+static void testPlace() {
+    std::printf("[test] 放方块\n");
+    world::World w; makeGround(w);
+
+    game::Player p;
+    p.spawn(0.0f, 0.0f, 0.0f);
+
+    // 低头约 20 度打远处地面，放置应在命中面外侧（y=0）
+    // 注意地面必须造得够大：pitch=19.92° 时落点水平距离 = 1.62/tan(19.92°) ≈ 4.47，
+    // 8×8 的地面（z 到 -4）会差一格够不到，导致 no_target 假失败。
+    {
+        world::World w3; makeGround(w3, 32);
+        game::Player p3; p3.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput look; look.lookDy = 166.0f;   // 约 -20 度
+        p3.update(look, 0.0f, w3);
+        const game::ActOutcome out = p3.place(w3, world::kBlockGrass);
+        std::printf("  平缓低头 place -> result=%s target=(%d,%d,%d) created=%d\n",
+                    game::actResultName(out.result), out.bx, out.by, out.bz,
+                    out.createdChunk ? 1 : 0);
+        check(out.result == game::ActResult::Ok, "远处放置应成功");
+        check(out.by == 0, "应放在 y=0（地面之上）");
+    }
+
+    // 垂直向下放置：目标格会与身体重叠，应拒绝
+    {
+        world::World w2; makeGround(w2);
+        game::Player p2; p2.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput look; look.lookDy = 10000.0f;  // 夹紧到 -89，几乎垂直向下
+        p2.update(look, 0.0f, w2);
+
+        const world::RayHit hit = p2.pick(w2);
+        std::printf("  垂直向下 pick -> hit=%d dist=%.3f\n", hit.hit, hit.distance);
+        const game::ActOutcome out = p2.place(w2, world::kBlockGrass);
+        std::printf("  垂直向下 place -> result=%s target=(%d,%d,%d)\n",
+                    game::actResultName(out.result), out.bx, out.by, out.bz);
+        // 目标格在脚底，与身体重叠 -> 应被拒绝
+        check(out.result == game::ActResult::WouldTrapPlayer,
+              "垂直向下放置应因会自困而被拒绝");
+    }
+}
+
+// 9. 依赖边界：Player 的视口快照不含物理细节
+static void testViewContract() {
+    std::printf("[test] 视口快照契约\n");
+    world::World w; makeGround(w);
+
+    game::Player p;
+    p.spawn(3.0f, 2.0f, -4.0f);
+    p.setFlyMode(true);
+    game::PlayerInput look; look.lookDx = 250.0f; look.lookDy = 100.0f;
+    p.update(look, 0.0f, w);
+
+    const game::ViewParams v = p.view();
+    std::printf("  view: eye=(%.2f,%.2f,%.2f) yaw=%.1f pitch=%.1f roll=%.1f\n",
+                v.eye.x, v.eye.y, v.eye.z, v.yaw, v.pitch, v.roll);
+    check(near(v.eye.x, 3.0f) && near(v.eye.z, -4.0f), "eye 应跟随玩家位置");
+    check(near(v.yaw, p.yaw()) && near(v.pitch, p.pitch()), "朝向应与玩家一致");
+    // ViewParams 里不应有 vy/onGround 之类物理字段（编译期约束，此处仅记录）
+    std::printf("  （ViewParams 只含 eye/yaw/pitch/roll，无物理字段）\n");
+}
+
+int main() {
+    std::printf("=== Player 自检 ===\n\n");
+    testSpawnAndView(); std::printf("\n");
+    testLook();         std::printf("\n");
+    testMoveDirection();std::printf("\n");
+    testGravity();      std::printf("\n");
+    testFly();          std::printf("\n");
+    testPick();         std::printf("\n");
+    testDig();          std::printf("\n");
+    testPlace();        std::printf("\n");
+    testViewContract();
+
+    std::printf("\n=== 结果：%s（失败 %d 项）===\n",
+                g_fail == 0 ? "PASS" : "FAIL", g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

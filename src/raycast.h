@@ -26,7 +26,7 @@ struct RayHit {
 };
 
 // 按世界坐标读方块；chunk 不存在视为空气
-inline uint8_t getBlockAt(World& w, int wx, int wy, int wz) {
+inline uint8_t getBlockAt(const World& w, int wx, int wy, int wz) {
     auto chunk = w.find(chunkOf(wx, wy, wz));
     if (!chunk) return kBlockAir;
     int lx, ly, lz;
@@ -45,7 +45,7 @@ inline glm::vec3 forwardFromAngles(float yawDeg, float pitchDeg) {
 
 // 沿射线找第一个实心方块。
 // 起点所在的那一格会被跳过（避免站在方块里时拾取到自己脚下）。
-inline RayHit raycastVoxel(World& world, const glm::vec3& origin,
+inline RayHit raycastVoxel(const World& world, const glm::vec3& origin,
                            const glm::vec3& dir, float maxDist) {
     RayHit result;
 

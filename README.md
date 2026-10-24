@@ -61,6 +61,51 @@ simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
 | 站在方块**上** | 空气里 | 跳过脚下，打前方 |
 | 卡在方块**内** | 实心格内部 | 命中自身，可挖开 |
 
+## 代码结构
+
+```
+src/chunk.h             Chunk 数据模型与坐标换算（纯数据）
+src/chunkmesh.h         顶点生成（纯函数）
+src/world.h             Chunk 容器、地形生成、脏标记调度
+src/physics.h           AABB 碰撞与重力（纯函数，不认识 Player）
+src/raycast.h           体素射线拾取 DDA（不认识 Player）
+src/player.h            玩家：状态 + 移动 + 拾取 + 挖/放
+src/renderer.h          渲染线程（只管 Graphics）
+src/sky.h               天空盒
+src/input.h             键鼠输入采集
+src/command_handler.h   控制命令的分发与协议转换
+src/gctl.h / gctl_cli.cpp  控制通道服务端 / Agent 客户端
+src/main.cpp            主线程编排
+```
+
+### 依赖方向是单向的
+
+```
+chunk / chunkmesh        不知道有 World
+      ↑
+world                    不知道有 Player
+      ↑
+physics / raycast        不知道有 Player，只接受 Body / 起点+方向
+      ↑
+player                   知道 world/physics/raycast
+      ↑
+renderer                 只收 ViewParams（眼点+朝向），不知道有 Player
+      ↑
+main / command_handler   只做编排与协议转换
+```
+
+**判据是「谁请求，逻辑就放在谁那里」**：
+
+- 挖/放是玩家发起的 → 逻辑在 `Player::dig()` / `Player::place()`
+- 射线起点/方向/拾取距离是玩家属性 → 在 `Player::pick()`
+- 物理推进是玩家运动 → 在 `Player::update()`
+- `renderer` 拿到的只有 `ViewParams{eye, yaw, pitch, roll}`，**不含 vy/onGround/fly**
+  这类运动状态，也不做任何物理
+- `command_handler` 只把参数解析成调用、把结果转成 JSON，不自己算物理量
+
+`Player` 刻意不复用 `input::State`，而是自定义 `PlayerInput`，
+这样 `player.h` 不依赖输入采集层，依赖保持单向。
+
 ## 重力与碰撞
 
 角色是 0.6 × 1.8 × 0.6 的 AABB（MC 玩家尺寸），有重力、跳跃和方块碰撞。
@@ -478,27 +523,7 @@ gctl quit                       # 让游戏自己退出
 [verify] PNG 往返校验 = PASS
 ```
 
-## 目录
-
-```
-src/main.cpp            主线程编排：初始化 + 输入 + 渲染调度（约 550 行）
-src/command_handler.h   控制命令的分发与实现（每个命令一个方法）
-src/renderer.h          渲染线程封装（独占 GL）
-src/world.h             Chunk 容器、地形生成、脏标记调度
-src/chunk.h             Chunk 数据模型与坐标换算
-src/chunkmesh.h         顶点生成（纯函数）
-src/sky.h               天空盒
-src/input.h             键鼠输入（真机 + 虚拟统一）
-src/gctl.h              控制通道服务端（传输层，不含业务语义）
-src/gctl_cli.cpp        Agent 侧控制客户端
-src/logger.h            日志
-src/third_party/        GLAD / GLFW 头 / GLM / stb_image / stb_image_write
-libs/                   glfw3.dll 与导入库
-assets/textures/        贴图素材
-experiments/            可行性探针与数值自检（不参与主构建）
-```
-
-### 分层原则
+### 控制通道的分层
 
 `gctl.h` 只管「收包 → 入队 → 等结果 → 回包」这套机制，**不知道** `set`、`capture`
 是什么意思。命令语义全在 `CommandHandler` 里，`main()` 只做编排：
@@ -510,6 +535,8 @@ for (const auto& cmd : batch.commands) {
 }
 ```
 
+新增命令只需在 `CommandHandler` 加一个方法 + 一行分发，不必碰 `main()`。
+若该命令属于玩家行为（挖/放/移动），逻辑应放 `Player`，Handler 只做协议转换。
 新增命令只需在 `CommandHandler` 加一个方法 + 一行分发，不必碰 `main()`。
 
 ## 已知限制

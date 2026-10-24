@@ -100,6 +100,14 @@ public:
         return (it == chunks_.end()) ? nullptr : it->second;
     }
 
+    // const 版本：只读查询不该要求非 const 引用。
+    // chunkMutex_ 声明为 mutable，const 方法里也能加锁。
+    std::shared_ptr<const Chunk> find(const ChunkPos& p) const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(p);
+        return (it == chunks_.end()) ? nullptr : it->second;
+    }
+
     size_t chunkCount() {
         std::lock_guard<std::mutex> lk(chunkMutex_);
         return chunks_.size();
@@ -205,7 +213,8 @@ private:
         }
     }
 
-    std::mutex chunkMutex_;
+    // mutable：const 版本的 find() 也要加锁，只读查询不该要求非 const 引用
+    mutable std::mutex chunkMutex_;
     std::unordered_map<ChunkPos, std::shared_ptr<Chunk>, ChunkPosHash> chunks_;
 
     std::vector<std::thread> workers_;

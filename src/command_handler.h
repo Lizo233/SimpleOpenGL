@@ -19,14 +19,14 @@
 
 #include "gctl.h"
 #include "input.h"
+#include "player.h"
 #include "raycast.h"
 #include "renderer.h"
 #include "world.h"
 
 namespace game {
 
-// 拾取距离上限（格）。Minecraft 是 5 格（创造模式）到 4.5 格（生存），这里取 5。
-inline constexpr float kReachDistance = 5.0f;
+// kReachDistance 已在 player.h 里定义（它属于玩家的拾取范围），此处不再重复。
 
 // ---------------- JSON 取值工具 ----------------
 // 极简实现：只处理本项目用到的顶层标量，不引第三方 JSON 库。
@@ -57,33 +57,29 @@ inline bool jsonFindString(const std::string& s, const char* key, std::string& o
 }
 
 // 相机状态拼成 JSON 片段
-// 从相机状态取射线起点：必须是「眼睛」位置，不是脚底。
-// cam.y 是脚底，射线要用 eyeY；否则准星与实际命中会差一个眼高（1.62 格）。
-inline glm::vec3 eyePosOf(const render::CameraState& cam) {
-    return glm::vec3(cam.x, cam.y + physics::kEyeHeight, cam.z);
-}
-
-// 相机状态拼成 JSON 片段
-// y 是脚底位置；同时给出 eyeY 便于读数（眼睛 = y + 眼高）
-inline std::string cameraJson(const render::CameraState& cam) {
+// 玩家状态拼成 JSON 片段。
+// x/y/z 是脚底位置，同时给出 eyeY 便于读数。
+// 注意：这里只做协议转换，所有状态都从 Player 读，不自己算物理量。
+inline std::string playerJson(const game::Player& p) {
+    const glm::vec3 pos = p.pos();
     char buf[640];
     std::snprintf(buf, sizeof(buf),
                   "\"cam\":{\"yaw\":%.4f,\"pitch\":%.4f,\"roll\":%.4f,"
                   "\"x\":%.4f,\"y\":%.4f,\"z\":%.4f,\"eyeY\":%.4f,"
                   "\"vy\":%.3f,\"onGround\":%s,\"fly\":%s}",
-                  cam.yaw, cam.pitch, cam.roll, cam.x, cam.y, cam.z,
-                  cam.y + physics::kEyeHeight,
-                  cam.vy, cam.onGround ? "true" : "false",
-                  cam.flyMode ? "true" : "false");
+                  p.yaw(), p.pitch(), p.roll(), pos.x, pos.y, pos.z,
+                  p.eyePos().y,
+                  p.vy(), p.onGround() ? "true" : "false",
+                  p.flyMode() ? "true" : "false");
     return buf;
 }
 
 // ---------------- 命令处理器 ----------------
 class CommandHandler {
 public:
-    CommandHandler(world::World& w, render::Renderer& r, input::Controller& i,
-                   GLFWwindow* win)
-        : world_(w), renderer_(r), input_(i), window_(win) {}
+    CommandHandler(world::World& w, render::Renderer& r, game::Player& p,
+                   input::Controller& i, GLFWwindow* win)
+        : world_(w), renderer_(r), player_(p), input_(i), window_(win) {}
 
     // 处理一条命令，返回响应 JSON。
     // 返回空字符串表示「不立即回包」——调用方不应调用 complete()。
@@ -125,24 +121,23 @@ public:
 
 private:
     // ---------------- set：设相机位姿 ----------------
-    // 注意 y 的语义是「脚底」，不是眼睛高度。眼睛 = y + physics::kEyeHeight。
+    // ---------------- set：设位姿 ----------------
+    // x/y/z 的语义是「脚底」，不是眼睛高度。
     std::string cmdSet(const std::string& raw, long long id) {
-        render::CameraState cam = renderer_.camera();
         double v = 0.0;
-        if (jsonFindNumber(raw, "yaw", v))   cam.yaw = (float)v;
-        if (jsonFindNumber(raw, "pitch", v)) cam.pitch = (float)v;
-        if (jsonFindNumber(raw, "roll", v))  cam.roll = (float)v;
-        if (jsonFindNumber(raw, "x", v))     cam.x = (float)v;
-        if (jsonFindNumber(raw, "y", v))     cam.y = (float)v;
-        if (jsonFindNumber(raw, "z", v))     cam.z = (float)v;
-        // 传送到新位置后清掉竖直速度，避免带着下落速度继续掉
-        cam.vy = 0.0f;
-        cam.onGround = false;
-        renderer_.setCamera(cam);
+        const bool hx = jsonFindNumber(raw, "x", v); const float nx = (float)v;
+        const bool hy = jsonFindNumber(raw, "y", v); const float ny = (float)v;
+        const bool hz = jsonFindNumber(raw, "z", v); const float nz = (float)v;
+        player_.setPose(hx, nx, hy, ny, hz, nz);
+
+        const bool hyaw = jsonFindNumber(raw, "yaw", v); const float nyaw = (float)v;
+        const bool hp = jsonFindNumber(raw, "pitch", v); const float np = (float)v;
+        const bool hr = jsonFindNumber(raw, "roll", v); const float nr = (float)v;
+        player_.setLook(hyaw, nyaw, hp, np, hr, nr);
 
         return "{\"ok\":true,\"id\":" + std::to_string(id) +
                ",\"frame\":" + std::to_string(renderer_.frame()) +
-               "," + cameraJson(cam) + "}";
+               "," + playerJson(player_) + "}";
     }
 
     // ---------------- state：查询运行状态 ----------------
@@ -156,14 +151,14 @@ private:
                       "\"up\":%d,\"down\":%d,\"fast\":%d,\"captured\":%d}",
                       (double)renderer_.fps(), renderer_.frame(),
                       (double)renderer_.spinAngle(), (double)renderer_.spinSpeed(),
-                      mainLoopCount_, (double)renderer_.moveSpeed(),
+                      mainLoopCount_, (double)player_.moveSpeed(),
                       ist.forward ? 1 : 0, ist.back ? 1 : 0,
                       ist.left ? 1 : 0, ist.right ? 1 : 0,
                       ist.up ? 1 : 0, ist.down ? 1 : 0, ist.fast ? 1 : 0,
                       input_.captured() ? 1 : 0);
 
         return "{\"ok\":true,\"id\":" + std::to_string(id) + "," +
-               std::string(perf) + "," + cameraJson(renderer_.camera()) + "}";
+               std::string(perf) + "," + playerJson(player_) + "}";
     }
 
     // ---------------- capture：请求截图（延迟回包） ----------------
@@ -239,11 +234,11 @@ private:
     // ---------------- movespeed ----------------
     std::string cmdMoveSpeed(const std::string& raw, long long id) {
         double v = 0.0;
-        if (jsonFindNumber(raw, "speed", v)) renderer_.setMoveSpeed((float)v);
+        if (jsonFindNumber(raw, "speed", v)) player_.setMoveSpeed((float)v);
         char res[128];
         std::snprintf(res, sizeof(res),
                       "{\"ok\":true,\"id\":%lld,\"moveSpeed\":%.2f}",
-                      id, (double)renderer_.moveSpeed());
+                      id, (double)player_.moveSpeed());
         return res;
     }
 
@@ -315,15 +310,11 @@ private:
     }
 
     // ---------------- pick：准星指向的方块 ----------------
-    // 从相机位置沿视线方向做射线拾取，返回命中的方块与命中面法线。
+    // 逻辑全在 Player::pick()，这里只做协议转换。
     std::string cmdPick(long long id) {
-        const render::CameraState cam = renderer_.camera();
-        const glm::vec3 eye = eyePosOf(cam);
-        // 与渲染器用的是同一个公式，保证拾取方向 == 画面中心方向
-        const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
-
-        const world::RayHit hit =
-            world::raycastVoxel(world_, eye, dir, kReachDistance);
+        const world::RayHit hit = player_.pick(world_);
+        const glm::vec3 eye = player_.eyePos();
+        const glm::vec3 dir = player_.forward();
 
         char res[512];
         if (!hit.hit) {
@@ -331,7 +322,7 @@ private:
                           "{\"ok\":true,\"id\":%lld,\"hit\":false,"
                           "\"eye\":[%.3f,%.3f,%.3f],\"dir\":[%.4f,%.4f,%.4f],\"reach\":%.1f}",
                           id, eye.x, eye.y, eye.z, dir.x, dir.y, dir.z,
-                          (double)kReachDistance);
+                          (double)game::kReachDistance);
             return res;
         }
 
@@ -345,103 +336,48 @@ private:
     }
 
     // ---------------- dig：挖掉准星指向的方块 ----------------
+    // 逻辑在 Player::dig()，这里只做协议转换。
     std::string cmdDig(long long id) {
-        const render::CameraState cam = renderer_.camera();
-        const glm::vec3 eye = eyePosOf(cam);
-        const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
+        return digJson(player_.dig(world_), id);
+    }
 
-        const world::RayHit hit =
-            world::raycastVoxel(world_, eye, dir, kReachDistance);
+    // ---------------- place：在命中面外侧放方块 ----------------
+    std::string cmdPlace(const std::string& raw, long long id) {
+        double want = (double)world::kBlockGrass;
+        jsonFindNumber(raw, "block", want);
+        return placeJson(player_.place(world_, (uint8_t)(int)want), id);
+    }
 
-        if (!hit.hit) {
+    // 把挖掘结果转成协议
+    static std::string digJson(const game::ActOutcome& o, long long id) {
+        if (o.result != game::ActResult::Ok) {
             return "{\"ok\":false,\"id\":" + std::to_string(id) +
-                   ",\"error\":\"no_target\"}";
+                   ",\"error\":\"" + game::actResultName(o.result) + "\"}";
         }
-
-        auto chunk = world_.find(world::chunkOf(hit.bx, hit.by, hit.bz));
-        if (!chunk) {
-            return "{\"ok\":false,\"id\":" + std::to_string(id) +
-                   ",\"error\":\"chunk_not_found\"}";
-        }
-
-        int lx, ly, lz;
-        world::localOf(hit.bx, hit.by, hit.bz, lx, ly, lz);
-        const uint8_t oldId = chunk->get(lx, ly, lz);
-        chunk->set(lx, ly, lz, world::kBlockAir);
-
-        char res[512];
+        char res[448];
         std::snprintf(res, sizeof(res),
                       "{\"ok\":true,\"id\":%lld,\"block\":[%d,%d,%d],"
-                      "\"old\":%d,\"new\":0,\"dist\":%.3f,\"version\":%u}",
-                      id, hit.bx, hit.by, hit.bz, (int)oldId,
-                      (double)hit.distance, chunk->version.load());
+                      "\"old\":%d,\"new\":%d,\"dist\":%.3f}",
+                      id, o.bx, o.by, o.bz, (int)o.oldBlock, (int)o.newBlock,
+                      (double)o.distance);
         return res;
     }
 
-    // ---------------- place：在准星命中面的外侧放方块 ----------------
-    // 默认放草方块；可用 block= 指定类型。
-    // 若目标位置已被实体方块占据，则拒绝（避免覆盖已有方块）。
-    std::string cmdPlace(const std::string& raw, long long id) {
-        double wantBlock = (double)world::kBlockGrass;
-        jsonFindNumber(raw, "block", wantBlock);
-        const uint8_t newId = (uint8_t)(int)wantBlock;
-
-        const render::CameraState cam = renderer_.camera();
-        const glm::vec3 eye = eyePosOf(cam);
-        const glm::vec3 dir = world::forwardFromAngles(cam.yaw, cam.pitch);
-
-        const world::RayHit hit =
-            world::raycastVoxel(world_, eye, dir, kReachDistance);
-
-        if (!hit.hit) {
-            return "{\"ok\":false,\"id\":" + std::to_string(id) +
-                   ",\"error\":\"no_target\"}";
-        }
-
-        // 放置位置 = 命中方块 + 命中面法线
-        const int px = hit.bx + hit.nx;
-        const int py = hit.by + hit.ny;
-        const int pz = hit.bz + hit.nz;
-
-        // 先检查该位置是否已被占据
-        if (world::getBlockAt(world_, px, py, pz) != world::kBlockAir) {
+    // 把放置结果转成协议
+    static std::string placeJson(const game::ActOutcome& o, long long id) {
+        if (o.result != game::ActResult::Ok) {
             char res[256];
             std::snprintf(res, sizeof(res),
-                          "{\"ok\":false,\"id\":%lld,\"error\":\"occupied\","
-                          "\"target\":[%d,%d,%d]}",
-                          id, px, py, pz);
+                          "{\"ok\":false,\"id\":%lld,\"error\":\"%s\",\"target\":[%d,%d,%d]}",
+                          id, game::actResultName(o.result), o.bx, o.by, o.bz);
             return res;
         }
-
-        // 不能把方块放到自己身上：会把自己卡进方块里，之后所有移动都被判定重叠、
-        // 全部回退，人就锁死了出不来。这里直接拒绝并说明原因。
-        if (physics::blockOverlapsBody((float)px, (float)py, (float)pz,
-                                       glm::vec3(cam.x, cam.y, cam.z))) {
-            char res[256];
-            std::snprintf(res, sizeof(res),
-                          "{\"ok\":false,\"id\":%lld,\"error\":\"would_trap_player\","
-                          "\"target\":[%d,%d,%d]}",
-                          id, px, py, pz);
-            return res;
-        }
-
-        // 用 setBlockAt 而不是「先 find 再拒绝」：
-        // 地面只生成了 cy=-1 那一层 chunk，往地面上方放方块需要 cy=0 的 chunk，
-        // 它一开始不存在。若这里拒绝，玩家永远没法在地面上搭东西。
-        // setBlockAt 会自动创建缺失的 chunk。
-        const world::ChunkPos cp = world::chunkOf(px, py, pz);
-        const bool created = (world_.find(cp) == nullptr);
-        world_.setBlockAt(px, py, pz, newId);
-
-        auto chunk = world_.find(cp);
-        const uint32_t ver = chunk ? chunk->version.load() : 0;
-
         char res[384];
         std::snprintf(res, sizeof(res),
                       "{\"ok\":true,\"id\":%lld,\"block\":[%d,%d,%d],"
-                      "\"placed\":%d,\"newChunk\":%s,\"version\":%u}",
-                      id, px, py, pz, (int)newId,
-                      created ? "true" : "false", ver);
+                      "\"placed\":%d,\"newChunk\":%s}",
+                      id, o.bx, o.by, o.bz, (int)o.newBlock,
+                      o.createdChunk ? "true" : "false");
         return res;
     }
 
@@ -453,9 +389,9 @@ private:
         if (jsonFindNumber(raw, "on", v)) {
             on = (v != 0.0);
         } else {
-            on = !renderer_.flyMode();
+            on = !player_.flyMode();
         }
-        renderer_.setFlyMode(on);
+        player_.setFlyMode(on);
         return "{\"ok\":true,\"id\":" + std::to_string(id) +
                ",\"fly\":" + (on ? "true" : "false") + "}";
     }
@@ -491,6 +427,7 @@ private:
 private:
     world::World& world_;
     render::Renderer& renderer_;
+    game::Player& player_;
     input::Controller& input_;
     GLFWwindow* window_ = nullptr;
 

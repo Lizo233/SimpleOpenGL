@@ -1,0 +1,283 @@
+// player.h —— 玩家角色：状态、移动、拾取、挖掘/放置
+//
+// 职责边界（按「谁请求，逻辑就放在谁那里」划分）：
+//   本类负责：玩家的位置/朝向/运动状态、移动速度、飞行开关、
+//             视线射线拾取、挖方块、放方块
+//   不负责：  OpenGL 任何调用（Graphics 的事）
+//             chunk 数据存储（Chunk/World 的事）
+//             JSON 协议拼装（CommandHandler 的事）
+//
+// 依赖方向是单向的：player 依赖 world/physics/raycast，
+// 而 world/physics/raycast 完全不认识 Player。
+#pragma once
+
+#include <glm/glm.hpp>
+
+#include <cstdint>
+#include <cmath>
+
+#include "physics.h"
+#include "raycast.h"
+#include "world.h"
+
+namespace game {
+
+// 拾取距离上限（格）。MC 创造模式 5 格，生存 4.5 格，这里取 5。
+inline constexpr float kReachDistance = 5.0f;
+
+// 视角灵敏度（度/像素）
+inline constexpr float kLookSensitivity = 0.12f;
+
+// 俯仰限制，避免万向死锁
+inline constexpr float kPitchLimit = 89.0f;
+
+// 玩家输入。刻意独立定义、不复用 input::State，
+// 这样本头不依赖输入采集层（input.h），依赖保持单向。
+struct PlayerInput {
+    float forward = 0.0f;    // -1..1
+    float right = 0.0f;      // -1..1
+    float up = 0.0f;         // -1..1，仅飞行模式使用
+    float lookDx = 0.0f;     // 鼠标像素增量
+    float lookDy = 0.0f;
+    bool  jump = false;      // 跳跃请求（按下沿，调用方负责只置一帧）
+    bool  fast = false;      // 加速
+};
+
+// 挖/放的结果码
+enum class ActResult {
+    Ok = 0,
+    NoTarget,          // 射线没打到东西
+    Occupied,          // 放置目标格已被占
+    WouldTrapPlayer,   // 放置会把自己卡住
+    NoSuchChunk,       // 目标 chunk 不存在（挖时）
+};
+
+inline const char* actResultName(ActResult r) {
+    switch (r) {
+        case ActResult::Ok:              return "ok";
+        case ActResult::NoTarget:        return "no_target";
+        case ActResult::Occupied:        return "occupied";
+        case ActResult::WouldTrapPlayer: return "would_trap_player";
+        case ActResult::NoSuchChunk:     return "chunk_not_found";
+    }
+    return "unknown";
+}
+
+// 一次挖掘/放置的完整结果，供上层转成协议
+struct ActOutcome {
+    ActResult result = ActResult::NoTarget;
+    int bx = 0, by = 0, bz = 0;        // 目标方块坐标
+    uint8_t oldBlock = 0;
+    uint8_t newBlock = 0;
+    float distance = 0.0f;
+    bool createdChunk = false;         // 是否因这次操作新建了 chunk
+};
+
+// 渲染层需要的只读视图参数。
+// Graphics 只认这个结构，不认识 Player，也不认识 physics。
+struct ViewParams {
+    glm::vec3 eye{ 0.0f, 0.0f, 0.0f };
+    float yaw = 0.0f;
+    float pitch = 0.0f;
+    float roll = 0.0f;
+};
+
+// ---------------- Player ----------------
+class Player {
+public:
+    Player() = default;
+
+    // 初始位置：脚底落在地面顶面
+    void spawn(float x, float y, float z) {
+        pos_ = glm::vec3(x, y, z);
+        vel_ = glm::vec3(0.0f);
+        onGround_ = false;
+    }
+
+    // ---------------- 每帧推进 ----------------
+    // 视角更新与物理推进都在这里；渲染器不再参与任何物理。
+    void update(const PlayerInput& in, float dt, world::World& world) {
+        updateLook(in.lookDx, in.lookDy);
+
+        if (dt <= 0.0f) return;
+        // dt 夹紧由调用方负责（main 里已有），这里再兜一层防止异常大位移
+        const float step = (dt > 0.1f) ? 0.1f : dt;
+
+        // 水平期望速度：只受 yaw 影响，与俯仰无关（贴地行走手感）
+        const float yawRad = glm::radians(yaw_);
+        const glm::vec3 fwd(std::sin(yawRad), 0.0f, -std::cos(yawRad));
+        const glm::vec3 right(std::cos(yawRad), 0.0f, std::sin(yawRad));
+
+        float speed = moveSpeed_;
+        if (in.fast) speed *= 3.0f;
+
+        glm::vec3 hv;
+        hv.x = (fwd.x * in.forward + right.x * in.right) * speed;
+        hv.z = (fwd.z * in.forward + right.z * in.right) * speed;
+        hv.y = 0.0f;
+
+        physics::Body body;
+        body.pos = pos_;
+        body.vel = vel_;
+        body.onGround = onGround_;
+
+        physics::step(world, body, hv, in.jump, step,
+                      /*gravityEnabled=*/!flyMode_,
+                      flyMode_ ? in.up : 0.0f);
+
+        pos_ = body.pos;
+        vel_ = body.vel;
+        onGround_ = body.onGround;
+    }
+
+    // ---------------- 动作 ----------------
+    void toggleFly() { setFlyMode(!flyMode_); }
+
+    void setFlyMode(bool on) {
+        flyMode_ = on;
+        // 切换时无论开关都清竖直速度。
+        // 只清「开启」的话，从飞行关到重力时会带着飞行给的竖直速度
+        // （飞行中 vel.y 恒为 ±8），表现为先继续上升一段再下落。
+        vel_.y = 0.0f;
+    }
+
+    void teleport(float x, float y, float z) {
+        pos_ = glm::vec3(x, y, z);
+        vel_ = glm::vec3(0.0f);
+        onGround_ = false;
+    }
+
+    // 分项设置位姿（控制通道用）。传送到新位置时清竖直速度，
+    // 否则会带着旧的下落速度继续掉。
+    void setPose(bool hasX, float x, bool hasY, float y, bool hasZ, float z) {
+        if (hasX) pos_.x = x;
+        if (hasY) pos_.y = y;
+        if (hasZ) pos_.z = z;
+        if (hasX || hasY || hasZ) {
+            vel_ = glm::vec3(0.0f);
+            onGround_ = false;
+        }
+    }
+
+    void setLook(bool hasYaw, float yaw, bool hasPitch, float pitch,
+                 bool hasRoll, float roll) {
+        if (hasYaw)   yaw_ = yaw;
+        if (hasPitch) {
+            pitch_ = pitch;
+            if (pitch_ > kPitchLimit)  pitch_ = kPitchLimit;
+            if (pitch_ < -kPitchLimit) pitch_ = -kPitchLimit;
+        }
+        if (hasRoll)  roll_ = roll;
+        while (yaw_ > 180.0f)  yaw_ -= 360.0f;
+        while (yaw_ < -180.0f) yaw_ += 360.0f;
+    }
+
+    // ---------------- 查询（只读） ----------------
+    glm::vec3 pos() const { return pos_; }                                  // 脚底
+    glm::vec3 eyePos() const { return pos_ + glm::vec3(0.0f, physics::kEyeHeight, 0.0f); }
+    glm::vec3 forward() const { return world::forwardFromAngles(yaw_, pitch_); }
+
+    float yaw() const { return yaw_; }
+    float pitch() const { return pitch_; }
+    float roll() const { return roll_; }
+    float vy() const { return vel_.y; }
+    bool onGround() const { return onGround_; }
+    bool flyMode() const { return flyMode_; }
+    float moveSpeed() const { return moveSpeed_; }
+    void setMoveSpeed(float s) { if (s > 0.0f) moveSpeed_ = s; }
+
+    // 给 Graphics 的只读快照
+    ViewParams view() const {
+        ViewParams v;
+        v.eye = eyePos();
+        v.yaw = yaw_;
+        v.pitch = pitch_;
+        v.roll = roll_;
+        return v;
+    }
+
+    // ---------------- 交互：拾取 / 挖 / 放 ----------------
+    // 射线从眼睛出发，沿视线方向，最多 kReachDistance
+    world::RayHit pick(const world::World& world) const {
+        return world::raycastVoxel(world, eyePos(), forward(), kReachDistance);
+    }
+
+    // 挖掉准星指向的方块
+    ActOutcome dig(world::World& world) {
+        ActOutcome out;
+        const world::RayHit hit = pick(world);
+        if (!hit.hit) { out.result = ActResult::NoTarget; return out; }
+
+        out.bx = hit.bx; out.by = hit.by; out.bz = hit.bz;
+        out.distance = hit.distance;
+
+        auto chunk = world.find(world::chunkOf(hit.bx, hit.by, hit.bz));
+        if (!chunk) { out.result = ActResult::NoSuchChunk; return out; }
+
+        int lx, ly, lz;
+        world::localOf(hit.bx, hit.by, hit.bz, lx, ly, lz);
+        out.oldBlock = chunk->get(lx, ly, lz);
+        out.newBlock = world::kBlockAir;
+
+        world.setBlockAt(hit.bx, hit.by, hit.bz, world::kBlockAir);
+        out.result = ActResult::Ok;
+        return out;
+    }
+
+    // 在命中面的外侧放一个方块
+    ActOutcome place(world::World& world, uint8_t blockId) {
+        ActOutcome out;
+        const world::RayHit hit = pick(world);
+        if (!hit.hit) { out.result = ActResult::NoTarget; return out; }
+
+        // 放置位置 = 命中方块 + 面法线
+        const int px = hit.bx + hit.nx;
+        const int py = hit.by + hit.ny;
+        const int pz = hit.bz + hit.nz;
+
+        out.bx = px; out.by = py; out.bz = pz;
+        out.distance = hit.distance;
+        out.newBlock = blockId;
+
+        if (world::getBlockAt(world, px, py, pz) != world::kBlockAir) {
+            out.result = ActResult::Occupied;
+            return out;
+        }
+
+        // 不能把方块放到自己身上：否则会把自己卡进方块里。
+        if (physics::blockOverlapsBody((float)px, (float)py, (float)pz, pos_)) {
+            out.result = ActResult::WouldTrapPlayer;
+            return out;
+        }
+
+        out.oldBlock = world::kBlockAir;
+        out.createdChunk = (world.find(world::chunkOf(px, py, pz)) == nullptr);
+        world.setBlockAt(px, py, pz, blockId);
+        out.result = ActResult::Ok;
+        return out;
+    }
+
+private:
+    // 视角更新：鼠标增量 -> yaw/pitch，含夹紧与归一
+    void updateLook(float lookDx, float lookDy) {
+        yaw_ += lookDx * kLookSensitivity;
+        pitch_ -= lookDy * kLookSensitivity;
+
+        if (pitch_ > kPitchLimit)  pitch_ = kPitchLimit;
+        if (pitch_ < -kPitchLimit) pitch_ = -kPitchLimit;
+
+        while (yaw_ > 180.0f)  yaw_ -= 360.0f;
+        while (yaw_ < -180.0f) yaw_ += 360.0f;
+    }
+
+    glm::vec3 pos_{ 0.0f, 0.0f, 0.0f };   // 脚底中心
+    glm::vec3 vel_{ 0.0f, 0.0f, 0.0f };
+    float yaw_ = 0.0f;
+    float pitch_ = 0.0f;
+    float roll_ = 0.0f;
+    bool onGround_ = false;
+    bool flyMode_ = false;
+    float moveSpeed_ = 3.0f;              // 格/秒
+};
+
+} // namespace game

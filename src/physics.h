@@ -38,7 +38,7 @@ inline constexpr float kMaxStepDist  = 0.45f;  // 单次子步最大位移（小
 // ---------------- 碰撞查询 ----------------
 // AABB 是否与任意实心方块重叠。
 // 只遍历盒子覆盖到的整数格，0.6×1.8×0.6 最多跨 2×3×2 格，开销很小。
-inline bool collides(world::World& w, const glm::vec3& anchor) {
+inline bool collides(const world::World& w, const glm::vec3& anchor) {
     const float minX = anchor.x - kHalfWidth + kEpsilon;
     const float maxX = anchor.x + kHalfWidth - kEpsilon;
     const float minY = anchor.y + kEpsilon;
@@ -63,7 +63,7 @@ inline bool collides(world::World& w, const glm::vec3& anchor) {
 }
 
 // 给定「脚底中心」，返回角色 AABB 是否与实心方块重叠
-inline bool bodyOverlapsBlock(world::World& w, float x, float y, float z) {
+inline bool bodyOverlapsBlock(const world::World& w, float x, float y, float z) {
     return collides(w, glm::vec3(x, y, z));
 }
 
@@ -92,7 +92,7 @@ struct Body {
 };
 
 // 分轴移动一步：返回该轴是否被阻挡
-inline bool moveAxis(world::World& w, Body& body, int axis, float delta) {
+inline bool moveAxis(const world::World& w, Body& body, int axis, float delta) {
     if (delta == 0.0f) return false;
 
     const float old = body.pos[axis];
@@ -121,7 +121,7 @@ inline bool moveAxis(world::World& w, Body& body, int axis, float delta) {
 //   wantJump：本帧是否请求跳跃
 //   gravityEnabled：false 时等价于自由飞行（不受重力，Space/Shift 直接控制升降）
 //   flyVertical：飞行模式下的竖直输入（-1/0/1）
-inline void step(world::World& w, Body& body, const glm::vec3& horizontalVel,
+inline void step(const world::World& w, Body& body, const glm::vec3& horizontalVel,
                  bool wantJump, float dt, bool gravityEnabled,
                  float flyVertical) {
     if (dt <= 0.0f) return;

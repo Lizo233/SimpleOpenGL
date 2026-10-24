@@ -444,9 +444,13 @@ int main(int argc, char** argv) {
     input::Controller inputCtl;
     inputCtl.attach(window);
 
+    // ---------------- 玩家 ----------------
+    game::Player player;
+    player.spawn(0.0f, terrain::kGroundY, 0.0f);
+
     // ---------------- 命令处理器 ----------------
     // 把命令分发与实现从 main 里抽出来，main 只负责编排
-    game::CommandHandler handler(gameWorld, renderer, inputCtl, window);
+    game::CommandHandler handler(gameWorld, renderer, player, inputCtl, window);
 
     // ---------------- 主循环：只泵消息 + 分发命令 ----------------
     const double startTime = glfwGetTime();
@@ -469,6 +473,7 @@ int main(int argc, char** argv) {
         }
 
         // ---------------- 键鼠输入 -> 相机 ----------------
+        // ---------------- 键鼠输入 -> 玩家 ----------------
         {
             const double dt = now - lastInputTime;
             lastInputTime = now;
@@ -478,27 +483,39 @@ int main(int argc, char** argv) {
             inputCtl.pump();
             const input::State st = inputCtl.state();
 
-            const float moveFwd   = (st.forward ? 1.0f : 0.0f) - (st.back  ? 1.0f : 0.0f);
-            const float moveRight = (st.right   ? 1.0f : 0.0f) - (st.left  ? 1.0f : 0.0f);
-            const float moveUp    = (st.up      ? 1.0f : 0.0f) - (st.down  ? 1.0f : 0.0f);
-
-            // F 键切换飞行模式（按下沿触发，不是按住）
+            // F 键切换飞行模式（按下沿触发）
             if (inputCtl.takeFlyToggle()) {
-                renderer.setFlyMode(!renderer.flyMode());
-                LOG_INFO << "飞行模式: " << (renderer.flyMode() ? "开" : "关");
+                player.toggleFly();
+                LOG_INFO << "飞行模式: " << (player.flyMode() ? "开" : "关");
             }
 
-            // 跳跃：重力模式下 Space 是跳跃，取按下沿避免按住连跳
-            const bool wantJump = inputCtl.takeJumpRequest();
+            // 组装玩家输入：物理与视角全部在 Player 里推进
+            game::PlayerInput pin;
+            pin.forward = (st.forward ? 1.0f : 0.0f) - (st.back  ? 1.0f : 0.0f);
+            pin.right   = (st.right   ? 1.0f : 0.0f) - (st.left  ? 1.0f : 0.0f);
+            pin.up      = (st.up      ? 1.0f : 0.0f) - (st.down  ? 1.0f : 0.0f);
+            pin.lookDx  = st.mouseDx;
+            pin.lookDy  = st.mouseDy;
+            pin.jump    = inputCtl.takeJumpRequest();
+            pin.fast    = st.fast;
 
-            if (moveFwd != 0.0f || moveRight != 0.0f || moveUp != 0.0f ||
-                st.mouseDx != 0.0f || st.mouseDy != 0.0f ||
-                wantJump || !renderer.camera().onGround) {
-                renderer.applyInput(moveFwd, moveRight, moveUp,
-                                    st.mouseDx, st.mouseDy, fdt, st.fast,
-                                    wantJump, gameWorld);
-            }
+            // 每帧都推进：即使无输入也要走重力与落地判定
+            player.update(pin, fdt, gameWorld);
             inputCtl.consumeMouse();
+
+            // 把玩家视角同步给渲染器（renderer 只读，不做物理）
+            // 把玩家视角同步给渲染器（renderer 只读，不做物理）
+            // 两个 ViewParams 同名但属不同命名空间：game 的是角色视图，render 的是画图入参。
+            // 显式逐字段转换，避免 renderer 反过来依赖 player.h。
+            {
+                const game::ViewParams pv = player.view();
+                render::ViewParams rv;
+                rv.eye = pv.eye;
+                rv.yaw = pv.yaw;
+                rv.pitch = pv.pitch;
+                rv.roll = pv.roll;
+                renderer.setView(rv);
+            }
 
             // 鼠标点击 -> 挖 / 放（真机左键右键，和 Agent 的 dig/place 走同一条链路）
             for (int n = inputCtl.takeDigClicks(); n > 0; --n) {
