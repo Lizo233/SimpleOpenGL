@@ -140,6 +140,10 @@ private:
         if (action == GLFW_PRESS) {
             if (key == GLFW_KEY_TAB) {
                 self->toggleCapture();
+            } else if (key == GLFW_KEY_F) {
+                self->flyToggle_ = true;      // 主循环取走并切换飞行模式
+            } else if (key == GLFW_KEY_SPACE) {
+                self->jumpRequest_ = true;    // 按下沿触发一次跳跃
             } else if (key == GLFW_KEY_ESCAPE) {
                 if (self->captured_) {
                     self->setCapture(false);    // 先释放鼠标
@@ -226,6 +230,22 @@ public:
     void queueDigClick()   { ++digClicks_; }
     void queuePlaceClick() { ++placeClicks_; }
 
+    // 飞行模式切换（F 键或 Agent 命令触发，取走即清零）
+    bool takeFlyToggle() {
+        const bool v = flyToggle_;
+        flyToggle_ = false;
+        return v;
+    }
+    void requestFlyToggle() { flyToggle_ = true; }
+
+    // 跳跃请求（Space 按下沿，取走即清零）
+    bool takeJumpRequest() {
+        const bool v = jumpRequest_;
+        jumpRequest_ = false;
+        return v;
+    }
+    void requestJump() { jumpRequest_ = true; }
+
 private:
     GLFWwindow* window_ = nullptr;
 
@@ -235,6 +255,8 @@ private:
 
     int digClicks_ = 0;
     int placeClicks_ = 0;
+    bool flyToggle_ = false;
+    bool jumpRequest_ = false;
 
     float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
     float virtualDx_ = 0.0f, virtualDy_ = 0.0f;

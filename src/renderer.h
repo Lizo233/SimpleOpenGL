@@ -19,6 +19,7 @@
 
 #include "chunk.h"
 #include "chunkmesh.h"
+#include "physics.h"
 #include "sky.h"
 #include "terrain.h"
 #include "textures.h"
@@ -255,14 +256,20 @@ inline GLuint createProgram(const char* vsSrc, const char* fsSrc) {
 }
 
 // ---------------- 相机状态 ----------------
+// 坐标语义：x/y/z 是「脚底中心」的位置，不是眼睛位置。
+// 眼睛 = y + physics::kEyeHeight。这样碰撞判定直接可用，不需要来回换算。
 struct CameraState {
     float yaw = 0.0f;
     float pitch = 0.0f;
     float roll = 0.0f;
-    // 站在地面原点、眼高 1.6，视线朝 -Z（正对远处的立方体）
     float x = 0.0f;
-    float y = terrain::kGroundY + terrain::kEyeHeight;
+    float y = terrain::kGroundY;      // 脚底：地面顶面（方块占据 y-1..y）
     float z = 0.0f;
+
+    // 物理状态（由渲染线程维护）
+    float vy = 0.0f;
+    bool onGround = false;
+    bool flyMode = false;             // 自由飞行：忽略重力
 };
 
 // ---------------- 截图请求 / 结果 ----------------
@@ -331,10 +338,11 @@ public:
     }
 
     // ---------------- 键鼠驱动：每帧推进相机 ----------------
-    // moveFwd/moveRight/moveUp 为 -1..1 的输入轴；
-    // lookDx/lookDy 为本帧鼠标像素增量；dt 为帧时长（秒）。
+    // moveFwd/moveRight 为水平输入轴；moveUp 为竖直输入（飞行模式才用）；
+    // wantJump 为跳跃请求（仅重力模式）；lookDx/lookDy 为鼠标像素增量。
     void applyInput(float moveFwd, float moveRight, float moveUp,
-                    float lookDx, float lookDy, float dt, bool fast) {
+                    float lookDx, float lookDy, float dt, bool fast,
+                    bool wantJump, world::World& world) {
         std::lock_guard<std::mutex> lk(stateMutex_);
 
         // 鼠标视角：灵敏度 0.12 度/像素
@@ -356,9 +364,39 @@ public:
         float speed = moveSpeed_;
         if (fast) speed *= 3.0f;
 
-        cam_.x += (fwd.x * moveFwd + right.x * moveRight) * speed * dt;
-        cam_.z += (fwd.z * moveFwd + right.z * moveRight) * speed * dt;
-        cam_.y += moveUp * speed * dt;
+        // 水平期望速度（格/秒）
+        glm::vec3 hv;
+        hv.x = (fwd.x * moveFwd + right.x * moveRight) * speed;
+        hv.z = (fwd.z * moveFwd + right.z * moveRight) * speed;
+        hv.y = 0.0f;
+
+        // 交给物理层推进：碰撞、重力、落地判定都在里面
+        physics::Body body;
+        body.pos = glm::vec3(cam_.x, cam_.y, cam_.z);
+        body.vel = glm::vec3(0.0f, cam_.vy, 0.0f);
+        body.onGround = cam_.onGround;
+
+        // 飞行模式下禁用重力，竖直由 moveUp 直接控制
+        const bool useGravity = !cam_.flyMode;
+        physics::step(world, body, hv, wantJump, dt, useGravity,
+                      cam_.flyMode ? moveUp : 0.0f);
+
+        cam_.x = body.pos.x;
+        cam_.y = body.pos.y;
+        cam_.z = body.pos.z;
+        cam_.vy = body.vel.y;
+        cam_.onGround = body.onGround;
+    }
+
+    // 飞行模式开关（切换时清零竖直速度，避免带着下落速度飞起来）
+    void setFlyMode(bool on) {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        cam_.flyMode = on;
+        if (on) cam_.vy = 0.0f;
+    }
+    bool flyMode() const {
+        std::lock_guard<std::mutex> lk(stateMutex_);
+        return cam_.flyMode;
     }
 
     // 移动速度（单位/秒），可被控制通道调整
@@ -670,7 +708,8 @@ private:
             const float cp = std::cos(glm::radians(cam.pitch));
             const float sp = std::sin(glm::radians(cam.pitch));
             const glm::vec3 fwd(sy * cp, sp, -cy * cp);
-            const glm::vec3 eye(cam.x, cam.y, cam.z);
+            // cam.y 是脚底，眼睛要加上眼高
+            const glm::vec3 eye(cam.x, cam.y + physics::kEyeHeight, cam.z);
             view = glm::lookAt(eye, eye + fwd, glm::vec3(0.0f, 1.0f, 0.0f));
             if (cam.roll != 0.0f) {
                 view = glm::rotate(view, glm::radians(-cam.roll), glm::vec3(0.0f, 0.0f, 1.0f));
@@ -715,7 +754,7 @@ private:
         glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
         glUniform1f(uFogStart_, kFogStart);
         glUniform1f(uFogEnd_, kFogEnd);
-        glUniform3f(uEyePos_, cam.x, cam.y, cam.z);
+        glUniform3f(uEyePos_, cam.x, cam.y + physics::kEyeHeight, cam.z);
 
         // 上传本帧限额内的 chunk 网格（渲染线程独占 GL）
         processUploads(kUploadBudgetPerFrame);
@@ -728,7 +767,7 @@ private:
         glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
         glUniform1f(uFogStart_, kFogStart);
         glUniform1f(uFogEnd_, kFogEnd);
-        glUniform3f(uEyePos_, cam.x, cam.y, cam.z);
+        glUniform3f(uEyePos_, cam.x, cam.y + physics::kEyeHeight, cam.z);
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
         glBindVertexArray(vao_);
         glDrawArrays(GL_TRIANGLES, 0, 36);

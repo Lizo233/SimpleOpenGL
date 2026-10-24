@@ -57,11 +57,17 @@ inline bool jsonFindString(const std::string& s, const char* key, std::string& o
 }
 
 // 相机状态拼成 JSON 片段
+// y 是脚底位置；同时给出 eyeY 便于读数（眼睛 = y + 眼高）
 inline std::string cameraJson(const render::CameraState& cam) {
-    char buf[512];
+    char buf[640];
     std::snprintf(buf, sizeof(buf),
-                  "\"cam\":{\"yaw\":%.4f,\"pitch\":%.4f,\"roll\":%.4f,\"x\":%.4f,\"y\":%.4f,\"z\":%.4f}",
-                  cam.yaw, cam.pitch, cam.roll, cam.x, cam.y, cam.z);
+                  "\"cam\":{\"yaw\":%.4f,\"pitch\":%.4f,\"roll\":%.4f,"
+                  "\"x\":%.4f,\"y\":%.4f,\"z\":%.4f,\"eyeY\":%.4f,"
+                  "\"vy\":%.3f,\"onGround\":%s,\"fly\":%s}",
+                  cam.yaw, cam.pitch, cam.roll, cam.x, cam.y, cam.z,
+                  cam.y + physics::kEyeHeight,
+                  cam.vy, cam.onGround ? "true" : "false",
+                  cam.flyMode ? "true" : "false");
     return buf;
 }
 
@@ -90,6 +96,8 @@ public:
         if (cmd.verb == "pick")        return cmdPick(id);
         if (cmd.verb == "dig")         return cmdDig(id);
         if (cmd.verb == "place")       return cmdPlace(raw, id);
+        if (cmd.verb == "fly")         return cmdFly(raw, id);
+        if (cmd.verb == "jump")        return cmdJump(id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
         if (cmd.verb == "quit")        return cmdQuit(id);
 
@@ -110,6 +118,7 @@ public:
 
 private:
     // ---------------- set：设相机位姿 ----------------
+    // 注意 y 的语义是「脚底」，不是眼睛高度。眼睛 = y + physics::kEyeHeight。
     std::string cmdSet(const std::string& raw, long long id) {
         render::CameraState cam = renderer_.camera();
         double v = 0.0;
@@ -119,6 +128,9 @@ private:
         if (jsonFindNumber(raw, "x", v))     cam.x = (float)v;
         if (jsonFindNumber(raw, "y", v))     cam.y = (float)v;
         if (jsonFindNumber(raw, "z", v))     cam.z = (float)v;
+        // 传送到新位置后清掉竖直速度，避免带着下落速度继续掉
+        cam.vy = 0.0f;
+        cam.onGround = false;
         renderer_.setCamera(cam);
 
         return "{\"ok\":true,\"id\":" + std::to_string(id) +
@@ -243,28 +255,31 @@ private:
                    ",\"error\":\"need x,y,z\"}";
         }
 
+        // 与 place 同理：目标 chunk 可能不存在（比如往空中搭），
+        // setBlockAt 会自动创建。不这样做的话 setblock 只能在已加载区域用。
         const world::ChunkPos cp = world::chunkOf((int)wx, (int)wy, (int)wz);
-        auto chunk = world_.find(cp);
-        if (!chunk) {
-            return "{\"ok\":false,\"id\":" + std::to_string(id) +
-                   ",\"error\":\"chunk_not_found\"}";
-        }
+        const bool created = (world_.find(cp) == nullptr);
 
         int lx, ly, lz;
         world::localOf((int)wx, (int)wy, (int)wz, lx, ly, lz);
         const uint8_t newId = (uint8_t)(hasId ? (int)bid : 0);
-        const uint8_t oldId = chunk->get(lx, ly, lz);
-        chunk->set(lx, ly, lz, newId);
+        // 先读旧值：必须在写入前读，否则读到的就是新值
+        const uint8_t oldId = world::getBlockAt(world_, (int)wx, (int)wy, (int)wz);
 
-        char res[384];
+        world_.setBlockAt((int)wx, (int)wy, (int)wz, newId);
+        auto chunk = world_.find(cp);
+        const uint32_t ver = chunk ? chunk->version.load() : 0;
+        const bool dirty = chunk ? chunk->dirty.load() : false;
+
+        char res[448];
         std::snprintf(res, sizeof(res),
                       "{\"ok\":true,\"id\":%lld,\"chunk\":[%d,%d,%d],"
                       "\"local\":[%d,%d,%d],\"old\":%d,\"new\":%d,"
-                      "\"version\":%u,\"dirty\":%s}",
+                      "\"newChunk\":%s,\"version\":%u,\"dirty\":%s}",
                       id, cp.x, cp.y, cp.z, lx, ly, lz,
                       (int)oldId, (int)newId,
-                      chunk->version.load(),
-                      chunk->dirty.load() ? "true" : "false");
+                      created ? "true" : "false", ver,
+                      dirty ? "true" : "false");
         return res;
     }
 
@@ -409,6 +424,27 @@ private:
                       id, px, py, pz, (int)newId,
                       created ? "true" : "false", ver);
         return res;
+    }
+
+    // ---------------- fly：切换自由飞行 ----------------
+    // on=1 开，on=0 关，不传则切换
+    std::string cmdFly(const std::string& raw, long long id) {
+        double v = 0.0;
+        bool on;
+        if (jsonFindNumber(raw, "on", v)) {
+            on = (v != 0.0);
+        } else {
+            on = !renderer_.flyMode();
+        }
+        renderer_.setFlyMode(on);
+        return "{\"ok\":true,\"id\":" + std::to_string(id) +
+               ",\"fly\":" + (on ? "true" : "false") + "}";
+    }
+
+    // ---------------- jump：请求一次跳跃 ----------------
+    std::string cmdJump(long long id) {
+        input_.requestJump();
+        return "{\"ok\":true,\"id\":" + std::to_string(id) + "}";
     }
 
     // ---------------- chunks：统计 ----------------

@@ -482,10 +482,21 @@ int main(int argc, char** argv) {
             const float moveRight = (st.right   ? 1.0f : 0.0f) - (st.left  ? 1.0f : 0.0f);
             const float moveUp    = (st.up      ? 1.0f : 0.0f) - (st.down  ? 1.0f : 0.0f);
 
+            // F 键切换飞行模式（按下沿触发，不是按住）
+            if (inputCtl.takeFlyToggle()) {
+                renderer.setFlyMode(!renderer.flyMode());
+                LOG_INFO << "飞行模式: " << (renderer.flyMode() ? "开" : "关");
+            }
+
+            // 跳跃：重力模式下 Space 是跳跃，取按下沿避免按住连跳
+            const bool wantJump = inputCtl.takeJumpRequest();
+
             if (moveFwd != 0.0f || moveRight != 0.0f || moveUp != 0.0f ||
-                st.mouseDx != 0.0f || st.mouseDy != 0.0f) {
+                st.mouseDx != 0.0f || st.mouseDy != 0.0f ||
+                wantJump || !renderer.camera().onGround) {
                 renderer.applyInput(moveFwd, moveRight, moveUp,
-                                    st.mouseDx, st.mouseDy, fdt, st.fast);
+                                    st.mouseDx, st.mouseDy, fdt, st.fast,
+                                    wantJump, gameWorld);
             }
             inputCtl.consumeMouse();
 

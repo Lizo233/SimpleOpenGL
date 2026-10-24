@@ -1,0 +1,159 @@
+// physics.h —— 体素 AABB 碰撞与重力（纯函数，不依赖 GL，可单独自检）
+//
+// 坐标约定：
+//   - 世界按整数格划分，一个方块占据 [x, x+1] × [y, y+1] × [z, z+1]
+//   - 角色用一个 AABB 表示，anchor 是「脚底中心」：
+//       水平半径 halfWidth，竖直方向从 anchor.y 到 anchor.y + height
+//   - 相机眼睛高度 = anchor.y + eyeHeight
+//
+// 碰撞策略：逐轴分离检测（swept 的简化版）
+//   分别沿 X / Y / Z 试探移动，每个轴单独判断是否与实心方块重叠，
+//   重叠则该轴回退并将该轴速度清零。
+//   一次性算完全部位移再统一判断会让斜向撞墙「粘住」，逐轴分离不会。
+#pragma once
+
+#include <glm/glm.hpp>
+
+#include <algorithm>
+#include <cmath>
+
+#include "chunk.h"
+#include "raycast.h"
+#include "world.h"
+
+namespace physics {
+
+// ---------------- 角色尺寸（参考 Minecraft 玩家） ----------------
+inline constexpr float kHalfWidth  = 0.3f;    // 碰撞盒半宽（0.6 / 2）
+inline constexpr float kHeight     = 1.8f;    // 碰撞盒高
+inline constexpr float kEyeHeight  = 1.62f;   // 眼睛相对脚底的高度
+inline constexpr float kEpsilon    = 1.0e-4f; // 贴边容差，避免浮点误差误判为重叠
+
+// ---------------- 运动参数 ----------------
+inline constexpr float kGravity      = 32.0f;  // 格/秒²（MC 约 32）
+inline constexpr float kJumpSpeed    = 9.0f;   // 跳跃初速，约 1.25 格高
+inline constexpr float kTerminalVy   = 50.0f;  // 终端速度，防高速穿透
+inline constexpr float kMaxStepDist  = 0.45f;  // 单次子步最大位移（小于 1 格，防穿透）
+
+// ---------------- 碰撞查询 ----------------
+// AABB 是否与任意实心方块重叠。
+// 只遍历盒子覆盖到的整数格，0.6×1.8×0.6 最多跨 2×3×2 格，开销很小。
+inline bool collides(world::World& w, const glm::vec3& anchor) {
+    const float minX = anchor.x - kHalfWidth + kEpsilon;
+    const float maxX = anchor.x + kHalfWidth - kEpsilon;
+    const float minY = anchor.y + kEpsilon;
+    const float maxY = anchor.y + kHeight - kEpsilon;
+    const float minZ = anchor.z - kHalfWidth + kEpsilon;
+    const float maxZ = anchor.z + kHalfWidth - kEpsilon;
+
+    const int x0 = (int)std::floor(minX), x1 = (int)std::floor(maxX);
+    const int y0 = (int)std::floor(minY), y1 = (int)std::floor(maxY);
+    const int z0 = (int)std::floor(minZ), z1 = (int)std::floor(maxZ);
+
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) {
+            for (int z = z0; z <= z1; ++z) {
+                if (world::getBlockAt(w, x, y, z) != world::kBlockAir) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// 运动状态
+struct Body {
+    glm::vec3 pos{ 0.0f, 0.0f, 0.0f };   // 脚底中心
+    glm::vec3 vel{ 0.0f, 0.0f, 0.0f };
+    bool onGround = false;
+};
+
+// 分轴移动一步：返回该轴是否被阻挡
+// 先算目标位置，若重叠则回退（不做滑动求解，逐轴分离本身已能处理贴墙滑行）
+inline bool moveAxis(world::World& w, Body& body, int axis, float delta) {
+    if (delta == 0.0f) return false;
+
+    const float old = body.pos[axis];
+    body.pos[axis] = old + delta;
+
+    if (collides(w, body.pos)) {
+        body.pos[axis] = old;      // 回退
+        return true;
+    }
+    return false;
+}
+
+// 按给定水平速度与竖直状态推进一帧。
+//   horizontalVel：水平期望速度（格/秒），已在调用方按 yaw 算好方向
+//   wantJump：本帧是否请求跳跃
+//   gravityEnabled：false 时等价于自由飞行（不受重力，Space/Shift 直接控制升降）
+//   flyVertical：飞行模式下的竖直输入（-1/0/1）
+inline void step(world::World& w, Body& body, const glm::vec3& horizontalVel,
+                 bool wantJump, float dt, bool gravityEnabled,
+                 float flyVertical) {
+    if (dt <= 0.0f) return;
+
+    // ---- 竖直速度 ----
+    if (gravityEnabled) {
+        if (wantJump && body.onGround) {
+            body.vel.y = kJumpSpeed;
+            body.onGround = false;
+        }
+        body.vel.y -= kGravity * dt;
+        if (body.vel.y < -kTerminalVy) body.vel.y = -kTerminalVy;
+    } else {
+        // 飞行模式：竖直速度直接由输入决定，无重力
+        body.vel.y = flyVertical * 8.0f;
+    }
+
+    // ---- 水平速度直接采用输入（无惯性，手感干脆） ----
+    body.vel.x = horizontalVel.x;
+    body.vel.z = horizontalVel.z;
+
+    // ---- 按子步推进，每次位移不超过 kMaxStepDist，防止穿透 ----
+    const glm::vec3 totalDelta = body.vel * dt;
+    float maxComp = 0.0f;
+    for (int a = 0; a < 3; ++a) {
+        maxComp = std::max(maxComp, std::fabs(totalDelta[a]));
+    }
+    int steps = 1;
+    if (maxComp > kMaxStepDist) {
+        steps = (int)std::ceil(maxComp / kMaxStepDist);
+        if (steps > 16) steps = 16;   // 保险上限
+    }
+    const glm::vec3 stepDelta = totalDelta / (float)steps;
+
+    for (int s = 0; s < steps; ++s) {
+        // X
+        if (moveAxis(w, body, 0, stepDelta.x)) body.vel.x = 0.0f;
+        // Z
+        if (moveAxis(w, body, 2, stepDelta.z)) body.vel.z = 0.0f;
+        // Y（最后处理：落地判定依赖它）
+        const bool blockedY = moveAxis(w, body, 1, stepDelta.y);
+        if (blockedY) {
+            if (stepDelta.y < 0.0f) {
+                body.onGround = true;      // 向下被挡 = 落地
+            }
+            body.vel.y = 0.0f;
+        } else if (stepDelta.y != 0.0f) {
+            body.onGround = false;         // 有竖直位移且未被挡 = 离地
+        }
+    }
+
+    // 竖直速度为零且没有向下试探时，也要探测脚下是否有支撑，
+    // 否则站在地面上会因为「本帧无竖直位移」而永远 onGround=false。
+    if (gravityEnabled && !body.onGround && body.vel.y <= 0.0f) {
+        glm::vec3 probe = body.pos;
+        probe.y -= 0.02f;
+        if (collides(w, probe)) {
+            body.onGround = true;
+            // 关键：贴地时把竖直速度清零。
+            // 否则 vy 会一直累积成很大的负值（实测落地后还读到 -25），
+            // 虽然位置被挡住看不出问题，但读数错、且一旦离地会瞬间弹射。
+            body.vel.y = 0.0f;
+        }
+    }
+}
+
+} // namespace physics
