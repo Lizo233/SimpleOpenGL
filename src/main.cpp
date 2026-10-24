@@ -44,6 +44,7 @@
 #include "player.h"
 #include "renderer.h"
 #include "sky.h"
+#include "terrain.h"
 #include "world.h"
 #include "worldloader.h"
 
@@ -342,10 +343,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 200; ++i) {
             glfwPollEvents();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            const game::ViewParams pv = player.view();
-            render::ViewParams rv;
-            rv.eye = pv.eye; rv.yaw = pv.yaw; rv.pitch = pv.pitch; rv.roll = pv.roll;
-            renderer.setView(rv);
+            renderer.setView(player.view());   // 同一个类型，无需转换
             if (renderer.uploadPending() == 0 && renderer.chunkGpuCount() > 100) {
                 if (i > 30) break;
             }
@@ -457,17 +455,9 @@ int main(int argc, char** argv) {
 
             // 把玩家视角同步给渲染器（renderer 只读，不做物理）
             // 把玩家视角同步给渲染器（renderer 只读，不做物理）
-            // 两个 ViewParams 同名但属不同命名空间：game 的是角色视图，render 的是画图入参。
-            // 显式逐字段转换，避免 renderer 反过来依赖 player.h。
-            {
-                const game::ViewParams pv = player.view();
-                render::ViewParams rv;
-                rv.eye = pv.eye;
-                rv.yaw = pv.yaw;
-                rv.pitch = pv.pitch;
-                rv.roll = pv.roll;
-                renderer.setView(rv);
-            }
+            // 把玩家视角同步给渲染器（renderer 只读，不做物理）。
+            // ViewParams 定义在 viewparams.h，两边共用同一份契约，无需字段转换。
+            renderer.setView(player.view());
 
             // 鼠标点击 -> 挖 / 放（真机左键右键，和 Agent 的 dig/place 走同一条链路）
             for (int n = inputCtl.takeDigClicks(); n > 0; --n) {

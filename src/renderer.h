@@ -22,8 +22,8 @@
 #include "debugcube.h"
 #include "logger.h"
 #include "sky.h"
-#include "terrain.h"
 #include "textures.h"
+#include "viewparams.h"
 #include "world.h"
 
 #include <atomic>
@@ -202,14 +202,8 @@ inline GLuint createProgram(const char* vsSrc, const char* fsSrc) {
 }
 // ---------------- 相机状态（Graphics 视角） ----------------
 // 渲染器只关心「从哪看、朝哪看」，不关心玩家有没有落地、飞没飞。
-// 这些字段由 Player 通过 setView() 送进来，renderer 只读不改。
-// 坐标语义：eye 是眼睛位置（不是脚底）；玩家运动状态归 Player 管。
-struct ViewParams {
-    glm::vec3 eye{ 0.0f, 0.0f, 0.0f };   // 由 Player 提供，默认值不引用任何物理常量
-    float yaw = 0.0f;
-    float pitch = 0.0f;
-    float roll = 0.0f;
-};
+// 契约定义在 viewparams.h（Player 与 Renderer 的共同底层），此处不重复定义。
+using ViewParams = view::Params;
 
 // ---------------- 截图请求 / 结果 ----------------
 struct CaptureRequest {
@@ -628,7 +622,7 @@ private:
         glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
         glBindVertexArray(vao_);
-        glDrawArrays(GL_TRIANGLES, 0, 36);
+        glDrawArrays(GL_TRIANGLES, 0, debugcube::kVertexCount);   // 不写死 36
         glBindVertexArray(0);
 
         // 截图必须在 SwapBuffers 之前回读，否则读到已交换的后备缓冲

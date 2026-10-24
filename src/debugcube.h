@@ -13,8 +13,8 @@
 
 namespace debugcube {
 
-// 顶点格式：pos(3) + color(3)，共 6 float
-inline constexpr int kFloatsPerVertex = 6;
+// 顶点数：6 面 × 2 三角 × 3 顶点 = 36。
+// 供 glDrawArrays 使用，避免在渲染器里写死数字。
 inline constexpr int kVertexCount = 36;
 
 // 立方体默认摆放位置（相对世界原点）。

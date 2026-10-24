@@ -18,6 +18,7 @@
 
 #include "physics.h"
 #include "raycast.h"
+#include "viewparams.h"
 #include "world.h"
 
 namespace game {
@@ -76,13 +77,8 @@ struct ActOutcome {
 };
 
 // 渲染层需要的只读视图参数。
-// Graphics 只认这个结构，不认识 Player，也不认识 physics。
-struct ViewParams {
-    glm::vec3 eye{ 0.0f, 0.0f, 0.0f };
-    float yaw = 0.0f;
-    float pitch = 0.0f;
-    float roll = 0.0f;
-};
+// 契约定义在 viewparams.h（Player 与 Renderer 的共同底层），此处不再重复定义。
+using ViewParams = view::Params;
 
 // ---------------- Player ----------------
 class Player {

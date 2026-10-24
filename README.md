@@ -169,6 +169,7 @@ src/worldloader.h       区块流式加载调度（按玩家位置算 desired se
 src/physics.h           AABB 碰撞与重力（纯函数，不认识 Player）
 src/raycast.h           体素射线拾取 DDA（不认识 Player）
 src/player.h            玩家：状态 + 移动 + 拾取 + 挖/放
+src/viewparams.h        跨层契约：眼点 + 朝向（Player 产出，Renderer 消费）
 src/debugcube.h         调试立方体：六色参照物的几何与摆放位置
 src/renderer.h          渲染线程（只管 Graphics）
 src/sky.h               天空盒
@@ -181,20 +182,28 @@ src/main.cpp            主线程编排
 ### 依赖方向是单向的
 
 ```
-chunk / chunkmesh        不知道有 World
+viewparams.h             跨层数据契约（只依赖 glm）
+      ↑        ↑
+  physics / raycast      不知道有 Player，只接受 Body / 起点+方向
       ↑
-world                    不知道有 Player、不知道谁在请求加载
+  player                 知道 world/physics/raycast/viewparams
       ↑
-physics / raycast        不知道有 Player，只接受 Body / 起点+方向
+  worldloader            知道 world/renderer，按玩家位置调度加载卸载
       ↑
-player                   知道 world/physics/raycast
-      ↑
-worldloader              知道 world/renderer，按玩家位置调度加载卸载
-      ↑
-renderer                 只收 ViewParams（眼点+朝向），不知道有 Player
+  renderer               只收 view::Params（眼点+朝向），不知道有 Player
       ↑
 main / command_handler   只做编排与协议转换
 ```
+
+`ViewParams` 定义在 `src/viewparams.h`，而不是放在 `player.h` 或 `renderer.h`：
+
+- 这份数据由 Player 产生（它有位置与朝向），被 Renderer 消费（它算 view 矩阵）
+- 若定义在 `player.h`，`renderer.h` 就要依赖它；反之亦然
+- 提到最底层独立定义后，**两边互不依赖**，都只依赖 `viewparams.h`
+- `main.cpp` 里不再需要逐字段转换，直接 `renderer.setView(player.view())`
+
+> 之前是两份字段完全相同的 struct 各自定义，main 里手工拷贝字段。
+> 加一个字段就要改两处结构体 + 两行转换，漏一处会静默丢数据（编译不报错）。
 
 **判据是「谁请求，逻辑就放在谁那里」**：
 
