@@ -19,7 +19,6 @@
 
 #include "chunk.h"
 #include "chunkmesh.h"
-#include "physics.h"
 #include "sky.h"
 #include "terrain.h"
 #include "textures.h"
@@ -33,6 +32,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 // 注意：本头不直接依赖 STB。PNG 编码由外部通过 setPngWriter() 注入回调完成，
@@ -259,7 +259,7 @@ inline GLuint createProgram(const char* vsSrc, const char* fsSrc) {
 // 这些字段由 Player 通过 setView() 送进来，renderer 只读不改。
 // 坐标语义：eye 是眼睛位置（不是脚底）；玩家运动状态归 Player 管。
 struct ViewParams {
-    glm::vec3 eye{ 0.0f, physics::kEyeHeight, 0.0f };
+    glm::vec3 eye{ 0.0f, 0.0f, 0.0f };   // 由 Player 提供，默认值不引用任何物理常量
     float yaw = 0.0f;
     float pitch = 0.0f;
     float roll = 0.0f;
@@ -678,6 +678,9 @@ private:
         glUniform1f(uFogEnd_, kFogEnd);
         glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
 
+        // 先处理卸载（释放显存），再处理上传，避免同一帧内先建后删
+        processUnloads();
+
         // 上传本帧限额内的 chunk 网格（渲染线程独占 GL）
         processUploads(kUploadBudgetPerFrame);
 
@@ -905,8 +908,76 @@ public:
     long long uploadedChunks() const { return uploaded_.load(); }
     long long skippedUploads() const { return skipped_.load(); }
 
+public:
+    // 主线程调用：请求卸载某 chunk 的 GPU 资源。
+    // 不直接在此删除（可能不在渲染线程），而是入队由渲染线程处理。
+    // 同时登记到 deadPositions_，让已经在队列里的过期 MeshResult 被丢弃，
+    // 避免「卸载后又收到旧网格」导致显存泄漏。
+    void requestUnload(const world::ChunkPos& pos) {
+        std::lock_guard<std::mutex> lk(unloadMutex_);
+        unloadQueue_.push_back(pos);
+        unloadPending_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // 主线程调用：某 chunk 被重新加载了。
+    // 必须在这里立刻清掉「已卸载」标记，不能等到上传时才清——
+    // 因为 processUploads 是先查 isDead 再 revive，若标记还在，
+    // 该 chunk 重新加载后的第一次（也是唯一一次）上传会被直接丢弃，
+    // 之后 dirty 已清、不再产生上传，网格永远建不起来，地面就消失了。
+    void requestLoad(const world::ChunkPos& pos) {
+        std::lock_guard<std::mutex> lk(deadMutex_);
+        deadPositions_.erase(pos);
+    }
+
+    int unloadPending() const { return unloadPending_.load(); }
+    long long unloadedChunkCount() const { return unloadedChunks_.load(); }
+
 private:
-    // 渲染线程调用：从队列取出若干块并上传（每帧限量，避免卡顿）
+    // 渲染线程调用：处理卸载队列
+    void processUnloads() {
+        std::deque<world::ChunkPos> todo;
+        {
+            std::lock_guard<std::mutex> lk(unloadMutex_);
+            if (unloadQueue_.empty()) return;
+            todo.swap(unloadQueue_);
+            unloadPending_.store(0, std::memory_order_relaxed);
+        }
+
+        for (const auto& pos : todo) {
+            auto it = chunkGpu_.find(pos);
+            if (it != chunkGpu_.end()) {
+                if (it->second.vao) glDeleteVertexArrays(1, &it->second.vao);
+                if (it->second.vbo) glDeleteBuffers(1, &it->second.vbo);
+                chunkGpu_.erase(it);
+                unloadedChunks_.fetch_add(1, std::memory_order_relaxed);
+            }
+            // 登记已卸载：后续若还有该 pos 的过期待上传网格，直接丢弃
+            {
+                std::lock_guard<std::mutex> lk(deadMutex_);
+                deadPositions_.insert(pos);
+            }
+        }
+
+        // 刷新统计
+        long long total = 0;
+        for (auto& kv : chunkGpu_) total += kv.second.vertexCount;
+        totalVertices_.store(total);
+        chunkGpuCount_.store((int)chunkGpu_.size());
+    }
+
+    // 渲染线程上传前检查：该 chunk 是否已被卸载
+    bool isDead(const world::ChunkPos& pos) {
+        std::lock_guard<std::mutex> lk(deadMutex_);
+        return deadPositions_.count(pos) > 0;
+    }
+
+    // chunk 被重新加载时清除「已卸载」标记
+    void revive(const world::ChunkPos& pos) {
+        std::lock_guard<std::mutex> lk(deadMutex_);
+        deadPositions_.erase(pos);
+    }
+
+private:    // 渲染线程调用：从队列取出若干块并上传（每帧限量，避免卡顿）
     void processUploads(int budget) {
         for (int i = 0; i < budget; ++i) {
             world::MeshResult job;
@@ -916,6 +987,13 @@ private:
                 job = std::move(uploadQueue_.front());
                 uploadQueue_.pop_front();
                 uploadPending_.fetch_sub(1, std::memory_order_relaxed);
+            }
+
+            // 该 chunk 已被卸载：丢弃这次上传，避免为不存在的 chunk 建 GPU 资源。
+            // 注意：重新加载时由 requestLoad() 清标记，不能在这里补清。
+            if (isDead(job.pos)) {
+                skipped_.fetch_add(1, std::memory_order_relaxed);
+                continue;
             }
 
             auto& gpu = chunkGpu_[job.pos];
@@ -1005,6 +1083,15 @@ private:
 
     std::mutex uploadMutex_;
     std::deque<world::MeshResult> uploadQueue_;
+
+    // 卸载队列与「已卸载」登记（防显存泄漏）
+    std::mutex unloadMutex_;
+    std::deque<world::ChunkPos> unloadQueue_;
+    std::atomic<int> unloadPending_{0};
+    std::atomic<long long> unloadedChunks_{0};
+
+    std::mutex deadMutex_;
+    std::unordered_set<world::ChunkPos, world::ChunkPosHash> deadPositions_;
     std::atomic<int> uploadPending_{0};
     std::atomic<int> chunkGpuCount_{0};
     std::atomic<long long> totalVertices_{0};

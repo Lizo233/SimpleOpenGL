@@ -41,9 +41,11 @@
 #include "gctl.h"
 #include "input.h"
 #include "logger.h"
+#include "player.h"
 #include "renderer.h"
 #include "sky.h"
 #include "world.h"
+#include "worldloader.h"
 
 // renderer.h 的静态成员定义（本处唯一）
 render::PngWriter render::Renderer::s_pngWriter = nullptr;
@@ -419,13 +421,15 @@ int main(int argc, char** argv) {
     world::World gameWorld;
     // 地表下方 4 层实心：只有 1 层时挖穿会直接看到天空
     constexpr int kGroundDepth = 4;
-    const int chunkCount = gameWorld.generateFlatGround(
-        terrain::kGroundSize, terrain::kGroundSize,
-        (int)terrain::kGroundY, kGroundDepth);
-    std::printf("[world] 生成 %d 个 chunk，%d 个实心方块（地表下 %d 层）\n",
-                chunkCount, gameWorld.solidCount(), kGroundDepth);
-    LOG_INFO << "世界生成完成: " << chunkCount << " 个 chunk, "
-             << gameWorld.solidCount() << " 个实心方块, 地表下 " << kGroundDepth << " 层";
+    constexpr int kGroundY = (int)terrain::kGroundY;
+
+    // 地形配置：平坦地面，地表顶面在 kGroundY，向下 kGroundDepth 层实心
+    game::TerrainConfig terrainCfg;
+    terrainCfg.groundY = kGroundY;
+    terrainCfg.depth = kGroundDepth;
+
+    // 区块流式加载：11×11×11，迟滞带 1 格
+    game::WorldLoader loader;
 
     // 启动网格工作线程：算好的顶点投递给渲染线程上传
     gameWorld.startWorkers(1, [&renderer](world::MeshResult&& r) {
@@ -447,6 +451,18 @@ int main(int argc, char** argv) {
     // ---------------- 玩家 ----------------
     game::Player player;
     player.spawn(0.0f, terrain::kGroundY, 0.0f);
+
+    // 出生点周围立刻加载一次，避免第一帧画面空白
+    loader.update(game::WorldLoader::chunkAt(player.pos().x, player.pos().y,
+                                             player.pos().z),
+                  gameWorld, terrainCfg);
+    std::printf("[world] 初始加载 %zu 个 chunk，%d 个实心方块（空 chunk %d 个）\n",
+                gameWorld.chunkCount(), gameWorld.solidCount(),
+                gameWorld.emptyChunkCount());
+    LOG_INFO << "世界初始加载: " << gameWorld.chunkCount() << " 个 chunk, "
+             << gameWorld.solidCount() << " 个实心方块, 空 chunk "
+             << gameWorld.emptyChunkCount() << " 个（11x11x11，地表下 "
+             << kGroundDepth << " 层）";
 
     // ---------------- 命令处理器 ----------------
     // 把命令分发与实现从 main 里抽出来，main 只负责编排
@@ -502,6 +518,19 @@ int main(int argc, char** argv) {
             // 每帧都推进：即使无输入也要走重力与落地判定
             player.update(pin, fdt, gameWorld);
             inputCtl.consumeMouse();
+
+            // 区块流式加载：玩家跨 chunk 时才真正计算 diff。
+            // 卸载时通知渲染线程释放 GPU 资源；加载时清除「已卸载」标记，
+            // 否则重新加载的 chunk 其唯一一次上传会被丢弃，地面会消失。
+            loader.update(game::WorldLoader::chunkAt(player.pos().x, player.pos().y,
+                                                     player.pos().z),
+                          gameWorld, terrainCfg,
+                          [&renderer](const world::ChunkPos& p) {
+                              renderer.requestUnload(p);
+                          },
+                          [&renderer](const world::ChunkPos& p) {
+                              renderer.requestLoad(p);
+                          });
 
             // 把玩家视角同步给渲染器（renderer 只读，不做物理）
             // 把玩家视角同步给渲染器（renderer 只读，不做物理）

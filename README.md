@@ -61,12 +61,111 @@ simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
 | 站在方块**上** | 空气里 | 跳过脚下，打前方 |
 | 卡在方块**内** | 实心格内部 | 命中自身，可挖开 |
 
+## 无限地形与区块流式加载
+
+地形不再是一次性生成的固定方块，而是跟着玩家无限延伸：
+玩家走到哪，周围区块就加载到哪，走远的部分自动卸载。
+
+### 加载形状
+
+以玩家所在 chunk 为中心的方形：
+
+```
+加载：|dx| <= 5 && |dy| <= 5 && |dz| <= 5     → 11×11×11 = 1331 个 chunk
+卸载：|dx| >  6 || |dy| >  6 || |dz| >  6     → 13×13×13 之外才卸
+```
+
+两个半径差 1，形成迟滞带。玩家在 chunk 边界来回走时不会反复装卸，
+刚走过的区域保留着，回头不用重建。
+
+### 实测数据 `[实测]`
+
+| 项 | 数值 | 说明 |
+|---|---|---|
+| 启动加载 | **1331** chunk | 11³ = 1331，精确 |
+| 实心方块 | **123,904** | = 121 个有内容的 chunk × 1024 |
+| 空 chunk | **1210** | 1331 - 121，全在竖直方向上下 5 层 |
+| 顶点总数 | **557,568** | = 121 × 4608 |
+
+只有 `cy=-1` 那一层有地形（地表下 4 层），其余 1210 个 chunk 是纯空气——
+按用户要求保留 blocks 空间，但跳过绘制。
+
+### 三个关键设计
+
+**1. 空 chunk 保留空间但跳过绘制**
+
+`Chunk::blocks[]` 固定分配（4 KB/个），1210 个空 chunk 占约 4.8 MB。
+但工作线程发现 `solidCount == 0` 就直接清脏标记、投一个空网格，
+渲染侧跳过绘制。代价是内存，省下的是 1210 个无意义的 draw call。
+
+**2. 卸载必须防「僵尸上传」**
+
+```
+卸载 chunk → 工作线程可能还在算它的网格
+          → 算完后把 MeshResult 投给渲染器
+          → 渲染器为一个已卸载的 chunk 建 VAO/VBO
+          → 显存泄漏
+```
+
+三层防护：`Chunk::removed` 标志（工作线程算完检查）、
+`Renderer::requestUnload()` 登记 `deadPositions_`、
+`processUploads()` 上传前查 `isDead()`。
+
+**3. 重新加载必须立刻清除死亡标记**
+
+第一版在 `processUploads()` 里「先查 `isDead` 再 `revive`」，结果
+**重新加载的 chunk 其唯一一次上传被丢弃**，之后 `dirty` 已清、不再产生上传，
+网格永远建不起来 —— 实测表现为走远再回原点后**地面完全消失**
+（`gpuChunks=0`、`totalVertices=0`、`skipped=1452`）。
+
+修法：加 `Renderer::requestLoad()`，loader 加载时立刻清标记。
+
+### 无泄漏验证 `[实测]`
+
+跑一个 8 字路径，累计飞行 900+ 格（跨 56 个 chunk）：
+
+| 时机 | chunks |
+|---|---|
+| 起始 | 1452 |
+| x=321 | 1452 |
+| (321,-321) | 1452 |
+| (0,-321) | 1452 |
+| **回到原点** | **1452** |
+
+数量全程恒定。若有泄漏，飞 900 格会涨到几万。回到原点后 `gpuChunks`
+从 1339 追平到 1451，画面草地无缝延伸到地平线。
+
+> 1452 而不是 1331，是多出 121 个迟滞带残留（12×11×11 = 1452）。
+> 这是设计目的，不是泄漏——再走一遍同样路径数量不再增长。
+
+### 分层
+
+```
+Player 移动
+    ↓ 每帧询问（玩家跨 chunk 时才真正计算）
+WorldLoader  ← 新增调度层：算 desired set、diff、调 World/Renderer
+    ├─ World::ensureChunk()      → 创建 + 生成地形（幂等）
+    ├─ World::removeChunk()      → 标 removed + 移出 map
+    ├─ Renderer::requestUnload() → 释放 GPU 资源（渲染线程执行）
+    └─ Renderer::requestLoad()   → 清除死亡标记
+```
+
+`WorldLoader` 独立成文件而不是塞进 `World`：加载策略是「玩家请求」，
+`World` 只该管数据的增删查，符合分层原则。
+
+### 自检
+
+`experiments/worldloader_selftest.cpp` 覆盖：加载范围边界、单 chunk 地形
+（顶层草/下方泥土/实心数 1024/空 chunk 0 方块）、移动加载、迟滞带不误卸、
+走远再回来的有界性、重复路径不增长、卸载标记。
+
 ## 代码结构
 
 ```
 src/chunk.h             Chunk 数据模型与坐标换算（纯数据）
 src/chunkmesh.h         顶点生成（纯函数）
-src/world.h             Chunk 容器、地形生成、脏标记调度
+src/world.h             Chunk 容器、单 chunk 地形生成、脏标记调度
+src/worldloader.h       区块流式加载调度（按玩家位置算 desired set + diff）
 src/physics.h           AABB 碰撞与重力（纯函数，不认识 Player）
 src/raycast.h           体素射线拾取 DDA（不认识 Player）
 src/player.h            玩家：状态 + 移动 + 拾取 + 挖/放
@@ -83,11 +182,13 @@ src/main.cpp            主线程编排
 ```
 chunk / chunkmesh        不知道有 World
       ↑
-world                    不知道有 Player
+world                    不知道有 Player、不知道谁在请求加载
       ↑
 physics / raycast        不知道有 Player，只接受 Body / 起点+方向
       ↑
 player                   知道 world/physics/raycast
+      ↑
+worldloader              知道 world/renderer，按玩家位置调度加载卸载
       ↑
 renderer                 只收 ViewParams（眼点+朝向），不知道有 Player
       ↑

@@ -28,7 +28,9 @@ inline constexpr float kReachDistance = 5.0f;
 // 视角灵敏度（度/像素）
 inline constexpr float kLookSensitivity = 0.12f;
 
-// 俯仰限制，避免万向死锁
+// 俯仰限制，避免万向死锁。
+// 注意必须是 89.0：重构时曾误写成 89.99，属于行为变更不是笔误——
+// renderer 原实现夹紧到 89.0，改回才符合「重构行为保持」。
 inline constexpr float kPitchLimit = 89.0f;
 
 // 玩家输入。刻意独立定义、不复用 input::State，

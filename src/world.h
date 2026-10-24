@@ -58,27 +58,97 @@ public:
     World(const World&) = delete;
     World& operator=(const World&) = delete;
 
-    // 生成一块平坦地面：以 groundY 为地表顶面，向下 depth 层实心。
-    // 返回创建的 chunk 数量。
-    int generateFlatGround(int sizeX, int sizeZ, int groundY, int depth) {
-        std::lock_guard<std::mutex> lk(chunkMutex_);
+    // ---------------- 单 chunk 地形生成 ----------------
+    // 无限平坦地形：地表顶面固定在 groundY，向下 depth 层实心。
+    // 只填充这个 chunk 自己范围内的方块，不涉及邻居（符合「Chunk 只管 Chunk」）。
+    //
+    // 竖直方向约定：地表方块占 y = groundY-1 那一层（即 chunk cy 由坐标决定）。
+    // 对 11×11×11 加载来说，只有 cy 落在 [groundY-depth, groundY-1] 范围内的
+    // chunk 才有内容，其余是纯空气（保留 blocks 空间但不绘制）。
+    void generateChunkTerrain(Chunk& chunk, int groundY, int depth) {
+        const int baseX = chunk.pos.x * kChunkSize;
+        const int baseY = chunk.pos.y * kChunkSize;
+        const int baseZ = chunk.pos.z * kChunkSize;
 
-        const int halfX = sizeX / 2;
-        const int halfZ = sizeZ / 2;
-
-        for (int wx = -halfX; wx < sizeX - halfX; ++wx) {
-            for (int wz = -halfZ; wz < sizeZ - halfZ; ++wz) {
-                for (int wy = groundY - depth; wy < groundY; ++wy) {
-                    const ChunkPos cp = chunkOf(wx, wy, wz);
-                    Chunk* c = getOrCreateLocked(cp);
-                    int lx, ly, lz;
-                    localOf(wx, wy, wz, lx, ly, lz);
+        for (int lx = 0; lx < kChunkSize; ++lx) {
+            for (int lz = 0; lz < kChunkSize; ++lz) {
+                for (int ly = 0; ly < kChunkSize; ++ly) {
+                    const int wy = baseY + ly;
+                    if (wy < groundY - depth || wy >= groundY) {
+                        continue;   // 这一列不在实心范围内，留空气
+                    }
                     // 最顶层是草，其余是泥土
-                    c->set(lx, ly, lz, (wy == groundY - 1) ? kBlockGrass : kBlockDirt);
+                    chunk.set(lx, ly, lz,
+                              (wy == groundY - 1) ? kBlockGrass : kBlockDirt);
                 }
             }
         }
-        return (int)chunks_.size();
+    }
+
+    // 确保某 chunk 存在；不存在则创建并生成地形（幂等）。
+    // 返回该 chunk，以及「是否本次新建」。
+    std::shared_ptr<Chunk> ensureChunk(const ChunkPos& p, int groundY, int depth,
+                                       bool* created = nullptr) {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(p);
+        if (it != chunks_.end()) {
+            if (created) *created = false;
+            return it->second;
+        }
+
+        auto c = std::make_shared<Chunk>();
+        c->pos = p;
+        generateChunkTerrain(*c, groundY, depth);
+        auto sp = c;
+        chunks_.emplace(p, sp);
+        if (created) *created = true;
+        ++generated_;
+        return sp;
+    }
+
+    // 卸载某 chunk。先标 removed，再从 map 移除。
+    // 工作线程持有 shared_ptr，所以对象不会立即析构；它算完网格后
+    // 检查 removed 标志并丢弃结果，避免为已卸载 chunk 上传 GPU 资源。
+    bool removeChunk(const ChunkPos& p) {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(p);
+        if (it == chunks_.end()) return false;
+        it->second->removed.store(true, std::memory_order_relaxed);
+        chunks_.erase(it);
+        ++unloaded_;
+        return true;
+    }
+
+    bool contains(const ChunkPos& p) const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        return chunks_.find(p) != chunks_.end();
+    }
+
+    // 当前所有已加载 chunk 的坐标（供 loader diff 用）
+    std::vector<ChunkPos> loadedPositions() const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        std::vector<ChunkPos> out;
+        out.reserve(chunks_.size());
+        for (auto& kv : chunks_) out.push_back(kv.first);
+        return out;
+    }
+
+    // 已加载但一个方块都没有的 chunk 数（空 chunk 统计）
+    int emptyChunkCount() const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        int n = 0;
+        for (auto& kv : chunks_) {
+            if (kv.second->solidCount.load(std::memory_order_relaxed) == 0) ++n;
+        }
+        return n;
+    }
+
+    // 统计所有 chunk 的非空气方块总数
+    int solidCount() {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        int n = 0;
+        for (auto& kv : chunks_) n += kv.second->solidCount.load(std::memory_order_relaxed);
+        return n;
     }
 
     // 按世界坐标写一个方块；目标 chunk 不存在时自动创建。
@@ -111,14 +181,6 @@ public:
     size_t chunkCount() {
         std::lock_guard<std::mutex> lk(chunkMutex_);
         return chunks_.size();
-    }
-
-    // 统计所有 chunk 的非空气方块总数
-    int solidCount() {
-        std::lock_guard<std::mutex> lk(chunkMutex_);
-        int n = 0;
-        for (auto& kv : chunks_) n += countSolid(*kv.second);
-        return n;
     }
 
     // 收集当前所有脏 chunk（给工作线程用）
@@ -154,6 +216,8 @@ public:
     // 统计
     long long builtChunks() const { return built_.load(); }
     long long droppedChunks() const { return dropped_.load(); }
+    long long generatedChunks() const { return generated_.load(); }
+    long long unloadedChunks() const { return unloaded_.load(); }
 
 private:
     // 调用方必须已持有 chunkMutex_
@@ -181,6 +245,27 @@ private:
             for (auto& chunk : dirty) {
                 if (stop_.load()) return;
 
+                // 已被卸载：不必再算（卸载时已标 removed）
+                if (chunk->removed.load(std::memory_order_relaxed)) {
+                    chunk->dirty.store(false, std::memory_order_relaxed);
+                    dropped_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+
+                // 空 chunk（一个方块都没有）：不产生网格。
+                // 用户要求「空 chunk 保留空间但跳过绘制」，所以这里直接清脏标记返回，
+                // 渲染侧不会为它建 VAO/VBO。
+                if (chunk->solidCount.load(std::memory_order_relaxed) == 0) {
+                    chunk->dirty.store(false, std::memory_order_relaxed);
+                    MeshResult empty;
+                    empty.pos = chunk->pos;
+                    empty.version = chunk->version.load(std::memory_order_relaxed);
+                    empty.vertices.clear();
+                    built_.fetch_add(1, std::memory_order_relaxed);
+                    if (onDone_) onDone_(std::move(empty));
+                    continue;
+                }
+
                 // 加锁拷贝数据快照，随后在锁外计算
                 Chunk snapshot;
                 snapshot.pos = chunk->pos;
@@ -207,6 +292,12 @@ private:
                     continue;
                 }
 
+                // 计算期间被卸载了：丢弃结果，避免为已卸载 chunk 上传 GPU 资源
+                if (chunk->removed.load(std::memory_order_relaxed)) {
+                    dropped_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+
                 built_.fetch_add(1);
                 if (onDone_) onDone_(std::move(res));
             }
@@ -224,6 +315,8 @@ private:
 
     std::atomic<long long> built_{0};
     std::atomic<long long> dropped_{0};
+    std::atomic<long long> generated_{0};   // 累计因加载而创建的 chunk
+    std::atomic<long long> unloaded_{0};    // 累计卸载的 chunk
 };
 
 } // namespace world

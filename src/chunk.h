@@ -68,6 +68,7 @@ struct Chunk {
     ChunkPos pos;
 
     // 方块数据。默认全空气，由 World 填充。
+    // 按用户要求：空 chunk 也保留这块空间（不延迟分配），只是跳过绘制。
     uint8_t blocks[kChunkVolume] = {};
 
     // 需要重建网格。主线程置 true，工作线程重建完成后置 false。
@@ -76,6 +77,14 @@ struct Chunk {
     // 内容版本号：每次 setBlock 递增。
     // 工作线程算完网格后比对版本，若已变化则丢弃结果，避免旧数据覆盖新数据。
     std::atomic<uint32_t> version{0};
+
+    // 已被卸载。工作线程算完网格后检查此标志，若为 true 则丢弃结果，
+    // 避免为已卸载的 chunk 提交 GPU 上传（会导致显存泄漏）。
+    std::atomic<bool> removed{false};
+
+    // 非空气方块数。0 表示空 chunk，渲染时跳过绘制。
+    // 由 set() 增量维护，避免每次重建都遍历 4096 格。
+    std::atomic<int> solidCount{0};
 
     Chunk() = default;
     Chunk(const Chunk&) = delete;
@@ -96,8 +105,16 @@ struct Chunk {
             return;
         }
         const int i = blockIndex(lx, ly, lz);
-        if (blocks[i] == id) return;   // 值没变，不必标脏
+        const uint8_t old = blocks[i];
+        if (old == id) return;   // 值没变，不必标脏
+
         blocks[i] = id;
+        // 增量维护实心方块计数：从空气变实心 +1，反之 -1
+        if (old == kBlockAir && id != kBlockAir) {
+            solidCount.fetch_add(1, std::memory_order_relaxed);
+        } else if (old != kBlockAir && id == kBlockAir) {
+            solidCount.fetch_sub(1, std::memory_order_relaxed);
+        }
         version.fetch_add(1, std::memory_order_relaxed);
         dirty.store(true, std::memory_order_relaxed);
     }
