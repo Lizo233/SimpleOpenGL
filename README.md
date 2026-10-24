@@ -74,7 +74,14 @@ simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
 
 挖是去掉 `block`，放是往 `block + normal` 写。法线在 DDA 里由跨越方向取反得到。
 
-**5. 真机与 Agent 走同一条链路**
+**5. 放置会自动创建缺失的 chunk**
+
+地面只生成了 `cy=-1` 那一层 chunk。往地面上方（`y=0`）放方块需要 `cy=0` 的 chunk，
+它一开始不存在——若"目标 chunk 不存在就拒绝"，玩家永远没法在地面上搭东西。
+`place` 用 `World::setBlockAt()`（内部 `getOrCreateLocked`）自动创建，
+响应里用 `newChunk` 字段标明是否新建。
+
+**6. 真机与 Agent 走同一条链路**
 
 鼠标点击经 `input::Controller` 累积计数，主循环取出后调用同一个
 `handler.doDig()/doPlace()`；Agent 用 `gctl dig` / `gctl place` 调同样方法。
@@ -97,6 +104,10 @@ gctl place                    # 在命中面外侧放方块（可加 block=2 指
 | 挖后重 pick | 射线穿过空洞命中更远的 `(0,-1,-2)`，法线 `+Z` |
 | place | 放在 `(0,-1,-2)+(0,0,1)` = `(0,-1,-1)`，填回原处 |
 | 挖 3×3 坑 | 坑壁草边 + 泥土、坑底泥土纹理，`built` 正常递增 |
+| 往地面上方搭方块 | `newChunk:true`，`chunks 16→17`，`solid +1`，能连续叠 3 层 |
+
+> 注意 `gpuChunks` 会比 `chunks` 滞后一帧（每帧限量上传 2 个），
+> 等一帧即追平，不是 bug。
 
 `experiments/raycast_selftest.cpp` 覆盖：轴向命中与法线、斜射不漏格、
 超出 reach、跳过起点、视线方向与渲染器一致。

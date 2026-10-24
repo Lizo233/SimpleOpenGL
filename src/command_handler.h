@@ -391,27 +391,23 @@ private:
             return res;
         }
 
+        // 用 setBlockAt 而不是「先 find 再拒绝」：
+        // 地面只生成了 cy=-1 那一层 chunk，往地面上方放方块需要 cy=0 的 chunk，
+        // 它一开始不存在。若这里拒绝，玩家永远没法在地面上搭东西。
+        // setBlockAt 会自动创建缺失的 chunk。
         const world::ChunkPos cp = world::chunkOf(px, py, pz);
-        auto chunk = world_.find(cp);
-        if (!chunk) {
-            // 目标 chunk 还不存在：目前只允许在已加载的 chunk 内放置
-            char res[256];
-            std::snprintf(res, sizeof(res),
-                          "{\"ok\":false,\"id\":%lld,\"error\":\"chunk_not_loaded\","
-                          "\"target\":[%d,%d,%d],\"chunk\":[%d,%d,%d]}",
-                          id, px, py, pz, cp.x, cp.y, cp.z);
-            return res;
-        }
+        const bool created = (world_.find(cp) == nullptr);
+        world_.setBlockAt(px, py, pz, newId);
 
-        int lx, ly, lz;
-        world::localOf(px, py, pz, lx, ly, lz);
-        chunk->set(lx, ly, lz, newId);
+        auto chunk = world_.find(cp);
+        const uint32_t ver = chunk ? chunk->version.load() : 0;
 
         char res[384];
         std::snprintf(res, sizeof(res),
                       "{\"ok\":true,\"id\":%lld,\"block\":[%d,%d,%d],"
-                      "\"placed\":%d,\"version\":%u}",
-                      id, px, py, pz, (int)newId, chunk->version.load());
+                      "\"placed\":%d,\"newChunk\":%s,\"version\":%u}",
+                      id, px, py, pz, (int)newId,
+                      created ? "true" : "false", ver);
         return res;
     }
 
