@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
+#include <locale>
 #include <map>
 #include <string>
 #include <thread>
@@ -38,6 +39,7 @@
 
 #include "gctl.h"
 #include "input.h"
+#include "logger.h"
 #include "renderer.h"
 #include "sky.h"
 #include "world.h"
@@ -253,6 +255,15 @@ static bool loadBlockAtlas(std::vector<render::TextureData>& out) {
 
 // ---------------- 主程序 ----------------
 int main(int argc, char** argv) {
+    // 设置控制台编码集为 UTF-8
+    std::locale::global(std::locale("en_US.UTF-8"));
+
+    // 启动日志系统：先确保 log 目录存在，再打开带时间戳的日志文件
+    create_log_directory();
+    logger::Logger::instance().set_level(logger::Level::Debug);
+    logger::Logger::instance().open_file((std::string)"log/" + get_current_time_str() + ".log");
+    LOG_INFO << "日志系统已启动";
+
     bool controlEnabled = false;
     bool captureMode = false;
     double autoExitSeconds = 0.0;
@@ -402,6 +413,8 @@ int main(int argc, char** argv) {
         glfwDestroyWindow(window);
         glfwTerminate();
         std::printf("[exit] 截图模式 %s\n", pass ? "PASS" : "FAIL");
+        LOG_INFO << "截图模式结束: " << (pass ? "PASS" : "FAIL");
+        logger::Logger::instance().close_file();
         return pass ? 0 : 5;
     }
 
@@ -440,6 +453,8 @@ int main(int argc, char** argv) {
         (int)terrain::kGroundY, kGroundDepth);
     std::printf("[world] 生成 %d 个 chunk，%d 个实心方块（地表下 %d 层）\n",
                 chunkCount, gameWorld.solidCount(), kGroundDepth);
+    LOG_INFO << "世界生成完成: " << chunkCount << " 个 chunk, "
+             << gameWorld.solidCount() << " 个实心方块, 地表下 " << kGroundDepth << " 层";
 
     // 启动网格工作线程：算好的顶点投递给渲染线程上传
     gameWorld.startWorkers(1, [&renderer](world::MeshResult&& r) {
@@ -718,5 +733,9 @@ int main(int argc, char** argv) {
     glfwTerminate();
 
     std::printf("[exit] 正常退出\n");
+    LOG_INFO << "正常退出";
+    // 显式关闭日志文件：Logger 是函数内静态单例，析构顺序不确定，
+    // 不显式 close_file() 时缓冲区里的内容可能不会落盘（实测日志文件 0 字节）。
+    logger::Logger::instance().close_file();
     return 0;
 }
