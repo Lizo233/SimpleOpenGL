@@ -1,0 +1,543 @@
+# gctl 控制通道参考手册
+
+Agent 在**运行时**操控游戏的完整接口。所有命令都经过实测（`[实测]` 标注），
+版本对应仓库提交 `58eaad8`。
+
+---
+
+## 一、快速开始
+
+```powershell
+# 1. 启动游戏并开启控制通道
+.\simplegl.exe --control --seconds 300
+
+# 2. 查询状态（gctl.exe 自动从 control/port.txt 读端口）
+.\gctl.exe state
+
+# 3. 改位姿 + 截图
+.\gctl.exe set yaw=45 pitch=-20
+.\gctl.exe capture shots/a.png
+```
+
+单次调用约 **13.6 ms**（含进程启动），纯 socket 往返 **0.4–0.8 ms**，
+足够支撑「看一眼、动一下」的实时迭代。
+
+---
+
+## 二、连接与发现
+
+### 端口自动发现
+
+游戏启动时绑定 `127.0.0.1:0`（系统分配端口），把真实端口写进：
+
+```
+control/port.txt      ← 一行纯数字
+```
+
+`gctl.exe` 按以下顺序查找端口：
+
+1. `--port <数字>`
+2. `--port-file <路径>`
+3. `./control/port.txt`
+4. `../control/port.txt`
+
+### 安全边界
+
+- **只绑回环 `127.0.0.1`**，局域网其他机器访问不到
+- 控制通道**默认关闭**，必须显式加 `--control` 才监听
+- 不提供任何远程访问方式；如需远程，请自行走 SSH 端口转发
+
+> 开放执行服务等于交出执行权，所以默认关闭且只绑回环。
+
+---
+
+## 三、命令行语法
+
+### 无引号语法（推荐）
+
+各 shell 对 JSON 双引号转义规则不同，反复踩坑。因此客户端提供**不需要引号**的语法：
+
+```powershell
+gctl set yaw=45 pitch=-20 z=4      # 空格分隔
+gctl set yaw=45,pitch=-20,z=4      # 逗号分隔（等价）
+```
+
+客户端自己翻译成 JSON 发出。**日常用这个，完全不用处理引号。**
+
+### 参数类型自动判断
+
+`k=v` 中的 `v` 若是纯数字则按数字发送，否则按字符串加引号：
+
+```powershell
+gctl setblock x=3 y=0 z=-3 block=1     # x/y/z/block 都按数字
+gctl capture shots/a.png               # 路径是位置参数，不用 key=
+```
+
+### 其它选项
+
+| 选项 | 作用 |
+|---|---|
+| `--port <n>` | 直接指定端口 |
+| `--port-file <path>` | 从指定文件读端口 |
+| `--verbose` | 把实际发送的 JSON 和 RTT 打到 stderr |
+| `--json '<json>'` | 原样发送，自己负责引号（调试用） |
+
+`--verbose` 实测输出：
+
+```
+[gctl] send: {"id":1,"cmd":"set","yaw":5}
+[gctl] rtt=1.866 ms port=58417
+```
+
+### 退出码
+
+| 码 | 含义 |
+|---|---|
+| `0` | 成功（响应里没有 `"ok":false`） |
+| `2` | 参数/端口文件错误（`port_not_found` / `no_command` / socket 失败） |
+| `3` | 连接失败（游戏没运行或端口不对） |
+| `4` | 响应为空 |
+| `5` | 命令执行失败（响应含 `"ok":false`） |
+
+`[实测]` 成功=0、`ok:false`=5、连接失败=3。
+
+---
+
+## 四、协议格式
+
+### JSON Lines，一问一答
+
+每行一条 JSON 命令，服务端回一行 JSON。连接即用即断（客户端每次启动新建连接）。
+
+**请求**（`id` 可省略，客户端会自动补 1）：
+
+```json
+{"id":1,"cmd":"set","yaw":45,"pitch":-20}
+```
+
+**响应**：必含 `ok` 和 `id`。
+
+```json
+{"ok":true,"id":1,"frame":2706,"cam":{...}}
+```
+
+### 延迟回包约定
+
+`capture` 需要等渲染线程画完才能回包，因此服务端**不立即响应**，
+而是等截图完成后再发响应。客户端的行为是阻塞等待（超时 3 秒）。
+
+对使用者透明，但要知道：`capture` 的延迟比其它命令高（约一帧）。
+
+### 一次连接可发多条
+
+服务端按 `\n` 分帧，同一连接可连续发多行、收多行响应。
+但 `gctl.exe` 目前是「一进程一命令」，需要批量请用脚本循环。
+
+---
+
+## 五、命令清单
+
+### 5.1 状态与位姿
+
+#### `state` — 查询运行状态
+
+```powershell
+gctl state
+```
+
+响应字段：
+
+| 字段 | 说明 |
+|---|---|
+| `fps` | 渲染帧率 |
+| `frame` | 已渲染帧数 |
+| `angle` / `speed` | 调试立方体的自转角度与速度（度/秒） |
+| `mainLoops` | 主循环迭代次数 |
+| `moveSpeed` | 玩家移动速度（格/秒） |
+| `input` | 当前输入状态（fwd/back/left/right/up/down/fast/captured） |
+| `cam` | 见下方说明 |
+
+`cam` 子对象：
+
+| 字段 | 说明 |
+|---|---|
+| `yaw` / `pitch` / `roll` | 朝向（度） |
+| `x` / `y` / `z` | **脚底中心**位置（不是眼睛） |
+| `eyeY` | 眼睛高度 = `y + 1.62` |
+| `vy` | 竖直速度（格/秒） |
+| `onGround` | 是否踩在地面上 |
+| `fly` | 是否自由飞行 |
+
+实测：
+
+```json
+{"ok":true,"id":1,"fps":239.99,"frame":2596,"angle":138.73,"speed":45.00,
+ "mainLoops":5549,"moveSpeed":3.00,
+ "input":{"fwd":0,"back":0,"left":0,"right":0,"up":0,"down":0,"fast":0,"captured":0},
+ "cam":{"yaw":0.0,"pitch":0.0,"roll":0.0,"x":0.0,"y":-0.0001,"z":0.0,
+        "eyeY":1.6199,"vy":0.000,"onGround":true,"fly":false}}
+```
+
+#### `set` — 设位姿
+
+```powershell
+gctl set yaw=45 pitch=-20 roll=0 x=0 y=0 z=0
+```
+
+| 参数 | 说明 |
+|---|---|
+| `yaw` / `pitch` / `roll` | 朝向（度）。`pitch` 会夹紧到 ±89 |
+| `x` / `y` / `z` | **脚底中心**位置 |
+
+**`y` 的语义是脚底，不是眼睛高度。** 想让眼睛位于高度 2，传 `y=0.38`（2 - 1.62）。
+
+传送时会清零竖直速度并重置 `onGround`，避免带着下落速度继续掉。
+
+实测：
+
+```powershell
+gctl set y=2        →  cam.y=2.0000, eyeY=3.6200
+```
+
+#### `movespeed` — 设移动速度
+
+```powershell
+gctl movespeed speed=4.3
+```
+
+单位是格/秒。Minecraft 走路约 4.3 格/秒，本项目默认 3.0。加速键（Ctrl）会再乘 3。
+
+---
+
+### 5.2 移动与视角
+
+#### `input` — 虚拟按键 / 鼠标
+
+```powershell
+gctl input key=W action=press      # 按下
+gctl input key=W action=release    # 抬起
+gctl input key=SPACE action=tap    # 短按（一帧后自动抬起）
+gctl input mdx=50 mdy=0            # 鼠标增量
+```
+
+**可用键名**：`W` `A` `S` `D` `SPACE` `SHIFT` `CTRL`（也接受 `FORWARD` `BACK`
+`LEFT` `RIGHT` `UP` `DOWN` `FAST` 别名）。
+
+> 虚拟按键写进**与真实键盘相同的输入状态**，所以 Agent 测到的移动逻辑和真机完全一致。
+
+#### `mouse` — 鼠标增量的简写
+
+```powershell
+gctl mouse 50,0        # 等价于 input mdx=50 mdy=0
+```
+
+灵敏度 0.12 度/像素，即 `mouse 100,0` → yaw +12°。
+
+#### `clearinput` — 清空所有虚拟按键
+
+```powershell
+gctl clearinput
+```
+
+防止某个键卡在按下状态。
+
+#### `jump` — 请求一次跳跃
+
+```powershell
+gctl jump
+```
+
+只在重力模式有效。跳跃初速 9 格/秒，最高点约 1.23~1.29 格（理论 1.266）。
+
+#### `fly` — 切换/设置飞行模式
+
+```powershell
+gctl fly on         # 开启（无重力，Space/Shift 升降）
+gctl fly off        # 关闭（恢复重力）
+gctl fly            # 不传参数则切换
+```
+
+切换时**无论开关都会清零竖直速度**，避免带着飞行/下落速度继续运动。
+
+---
+
+### 5.3 方块交互
+
+#### `pick` — 查询准星指向
+
+```powershell
+gctl pick
+```
+
+射线从**眼睛**出发，沿视线方向，最远 **5 格**。
+
+命中时：
+
+```json
+{"ok":true,"id":1,"hit":true,"block":[0,-1,-1],"normal":[0,1,0],"type":1,"dist":1.871}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `hit` | 是否命中 |
+| `block` | 命中方块的世界坐标 |
+| `normal` | 命中面的外法线（用于放置定位） |
+| `type` | 方块 ID（0=空气 1=草 2=泥土） |
+| `dist` | 从眼睛到命中点的距离 |
+
+未命中时返回 `hit:false` 并附带 `eye`、`dir`、`reach` 便于排查：
+
+```json
+{"ok":true,"id":1,"hit":false,"eye":[0.0,1.62,0.0],"dir":[0.0,0.0,-1.0],"reach":5.0}
+```
+
+**距离可以手算核对**（判据自证）：
+
+- 站立（眼高 1.62）低头 60° 打地面 → `1.62 / sin(60°) = 1.870`，实测 **1.871**
+- 飞行悬停 `y=2` 垂直下看 → `2 + 1.62 = 3.62`，实测 **3.621**
+
+#### `dig` — 挖掉准星指向的方块
+
+```powershell
+gctl dig
+```
+
+```json
+{"ok":true,"id":1,"block":[0,-1,-1],"old":1,"new":0,"dist":1.871}
+```
+
+失败时：
+
+```json
+{"ok":false,"id":1,"error":"no_target"}
+```
+
+#### `place` — 在命中面外侧放方块
+
+```powershell
+gctl place                 # 默认放草方块
+gctl place block=2         # 指定方块 ID
+```
+
+放置位置 = 命中方块坐标 + 面法线。
+
+成功：
+
+```json
+{"ok":true,"id":1,"block":[0,0,-2],"placed":1,"newChunk":true}
+```
+
+`newChunk:true` 表示为此新建了一个 chunk（往地面上方搭东西时常见）。
+
+失败可能：
+
+| error | 原因 |
+|---|---|
+| `no_target` | 射线没打到东西 |
+| `occupied` | 目标格已被占 |
+| `would_trap_player` | 目标格与角色 AABB 重叠，放下去会把自己卡住 |
+
+> `would_trap_player` 是刻意加的防护。早期没有这个检查，把方块放到脚下会把自己埋进方块，
+> 而且当时「起始已重叠导致任何移动都被回退」，人就彻底锁死了。
+
+#### `setblock` / `getblock` — 直接读写方块
+
+```powershell
+gctl setblock x=3 y=0 z=-3 block=1
+gctl getblock x=3 y=0 z=-3
+```
+
+`setblock` 会自动创建缺失的 chunk（`newChunk` 字段标明）：
+
+```json
+{"ok":true,"id":1,"chunk":[0,0,-1],"local":[3,0,13],"old":0,"new":1,
+ "newChunk":true,"version":1,"dirty":true}
+```
+
+`getblock` 读任意坐标，chunk 不存在视为空气。未加载区块返回 `chunk_not_found`。
+
+> **方块 ID 的键名是 `block` 而不是 `id`。** 命令 JSON 里已有 `id`（命令序号），
+> 同名会被解析成序号，导致设错方块类型。这个坑实际踩过。
+
+---
+
+### 5.4 渲染与调试
+
+#### `capture` — 截图
+
+```powershell
+gctl capture                 # 自动命名 shots/f001234.png
+gctl capture shots/a.png     # 指定路径
+```
+
+```json
+{"ok":true,"id":1,"path":"shots/a.png","w":1920,"h":1080,"frame":2603}
+```
+
+截图由**渲染线程**在 `glfwSwapBuffers` 之前回读像素，用 `stb_image_write` 编码为 PNG。
+放在 swap 之后会读到已交换的后备缓冲，只剩纯背景色。
+
+#### `spin` — 调试立方体自转
+
+```powershell
+gctl spin speed=90      # 度/秒，负值反向，0 暂停
+gctl spin angle=45      # 直接跳到指定角度
+```
+
+只影响画面中央那个六色立方体（调试参照物），与地形无关。
+
+#### `chunks` — Chunk 与网格统计
+
+```powershell
+gctl chunks
+```
+
+```json
+{"ok":true,"id":1,"chunks":17,"solid":16385,"gpuChunks":16,"uploadPending":0,
+ "totalVertices":73728,"built":17,"dropped":0,"uploaded":17,"skipped":0}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `chunks` | 世界中的 chunk 总数 |
+| `solid` | 非空气方块总数 |
+| `gpuChunks` | 已建立 GPU 资源的 chunk 数 |
+| `uploadPending` | 等待上传的网格数 |
+| `totalVertices` | 全部 chunk 的顶点总数 |
+| `built` | 工作线程累计重建次数 |
+| `dropped` | 因版本过期被丢弃的重建次数 |
+| `uploaded` | 累计上传次数 |
+| `skipped` | 上传时因版本过期跳过的次数 |
+
+> **`gpuChunks`/`uploaded` 会比 `chunks`/`built` 滞后一帧**，因为每帧限量上传 2 个 chunk。
+> 等一帧即追平，不是 bug。判断方块改动是否生效，应看 `solid` / `built` / `chunks`。
+
+#### `quit` — 让游戏自己退出
+
+```powershell
+gctl quit
+```
+
+走正常清理路径（停工作线程 → 停渲染线程 → 销毁窗口），无残留进程。
+
+---
+
+## 六、典型用法
+
+### 看一眼，动一下
+
+```powershell
+gctl state                          # 我在哪、朝哪
+gctl set yaw=0 pitch=-30            # 低头
+gctl pick                           # 准星指向哪
+gctl dig                            # 挖掉它
+gctl getblock x=0 y=-1 z=-1         # 回读确认变空气
+```
+
+### 搭一个柱状结构
+
+```powershell
+gctl fly on
+gctl set y=3 pitch=-89              # 悬停，垂直向下
+for ($i = 0; $i -lt 5; $i++) {
+    gctl pick
+    gctl place
+}
+gctl fly off
+```
+
+### 验证移动速度
+
+```powershell
+gctl set x=0 y=0 z=0 yaw=0 pitch=0
+gctl input key=W action=press
+Start-Sleep -Milliseconds 1000
+gctl input key=W action=release
+gctl state        # 看 cam.z 位移是否接近 moveSpeed × 1 秒
+```
+
+### 截图对比位姿
+
+```powershell
+gctl set yaw=15 pitch=-10 z=4
+gctl capture shots/pose_a.png
+gctl set yaw=-35 pitch=25 z=5
+gctl capture shots/pose_b.png
+# 两张图 SHA256 应不同，否则说明位姿没生效
+```
+
+---
+
+## 七、注意事项与已知限制
+
+### 必须注意
+
+1. **`set` 的 `y` 是脚底，不是眼睛。** 眼睛 = `y + 1.62`。这是带碰撞后的必然约定。
+2. **射线从眼睛出发。** `pick`/`dig`/`place` 都用 `eyePos()`。若从脚底出，准星与实际命中会差 1.62 格。
+3. **方块 ID 键名是 `block`**，不是 `id`。
+4. **`setblock` 的坐标是整数格**，不是浮点。
+5. 命令通过端口文件自动发现端口，**游戏没启动时会报 `connect_failed`**（退出码 3）。
+
+### 已知限制
+
+| 限制 | 说明 |
+|---|---|
+| 一次进程一条命令 | `gctl.exe` 每次启动只发一条，批量请用脚本循环 |
+| 等待超时 3 秒 | 服务端延迟回包（`capture`）若超时会返回 `timeout` |
+| `capture` 路径不能含空格 | 位置参数解析是最朴素的切分 |
+| 无认证 | 依赖「只绑回环 + 默认关闭」这个边界，不适合对外暴露 |
+| 不支持 https | 纯 TCP + 明文 JSON |
+
+### 排错
+
+| 现象 | 排查 |
+|---|---|
+| `port_not_found` | 游戏没加 `--control`，或 `control/port.txt` 不存在 |
+| `connect_failed` | 端口文件过期（上次运行的残留），或游戏已退出 |
+| `unknown_cmd` | 命令名拼错，用 `--verbose` 看实际发送的内容 |
+| `timeout` | 该命令是延迟回包（`capture`），或渲染线程卡住 |
+| 方块没变化 | 看 `chunks` 的 `solid`/`built`，不要看 `gpuChunks`（滞后一帧） |
+
+---
+
+## 八、协议速查表
+
+| 命令 | 关键参数 | 是否延迟回包 |
+|---|---|---|
+| `state` | — | 否 |
+| `set` | `yaw` `pitch` `roll` `x` `y` `z` | 否 |
+| `movespeed` | `speed` | 否 |
+| `input` | `key` `action` / `mdx` `mdy` | 否 |
+| `mouse` | 位置参数 `dx,dy` | 否 |
+| `clearinput` | — | 否 |
+| `jump` | — | 否 |
+| `fly` | `on`（可省略=切换） | 否 |
+| `pick` | — | 否 |
+| `dig` | — | 否 |
+| `place` | `block` | 否 |
+| `setblock` | `x` `y` `z` `block` | 否 |
+| `getblock` | `x` `y` `z` | 否 |
+| `capture` | 位置参数 `path` | **是** |
+| `spin` | `speed` / `angle` | 否 |
+| `chunks` | — | 否 |
+| `quit` | — | 否 |
+
+---
+
+## 附：实现分层
+
+```
+gctl.exe ──TCP 127.0.0.1──► gctl.h（收包/入队/回包，不懂命令语义）
+                                  │
+                                  ▼
+                          CommandHandler（命令语义 + JSON 协议转换）
+                                  │
+                                  ▼
+                             Player（移动/拾取/挖放）
+                         World / Physics / Raycast
+```
+
+- 传输层在 `src/gctl.h`，只管「收包 → 入队 → 等结果 → 回包」，不知道 `set`/`dig` 是什么
+- 命令语义在 `src/command_handler.h`，只做参数解析与结果转 JSON
+- **玩家行为逻辑在 `src/player.h`**：射线起点、拾取距离、挖放规则、防自困校验都在这里
+- 渲染器只接收 `ViewParams{eye, yaw, pitch, roll}`，不做任何物理
