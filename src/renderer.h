@@ -52,6 +52,12 @@ inline constexpr float kFovYDegrees  = 60.0f;   // 垂直视场角
 inline constexpr float kFogStart = 22.0f;
 inline constexpr float kFogEnd   = 30.0f;
 
+// 透视投影的近 / 远平面。
+// 远平面必须 >= 雾终点，否则雾还没把地面遮完，几何就被裁掉了（会露出硬边）。
+// 也不该远大于雾终点：那部分几何画了但被雾完全遮住，纯浪费。
+inline constexpr float kNearPlane = 0.1f;
+inline constexpr float kFarPlane  = 100.0f;
+
 // 每帧最多上传多少个 chunk 的网格（限量避免一次性上传造成掉帧）
 inline constexpr int kUploadBudgetPerFrame = 2;
 
@@ -566,7 +572,7 @@ private:
         }
 
         const glm::mat4 projection =
-            glm::perspective(glm::radians(kFovYDegrees), aspect, 0.1f, 100.0f);
+            glm::perspective(glm::radians(kFovYDegrees), aspect, kNearPlane, kFarPlane);
 
         glUseProgram(program_);
         glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
