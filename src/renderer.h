@@ -19,6 +19,8 @@
 
 #include "chunk.h"
 #include "chunkmesh.h"
+#include "debugcube.h"
+#include "logger.h"
 #include "sky.h"
 #include "terrain.h"
 #include "textures.h"
@@ -155,62 +157,6 @@ void main()
 }
 )GLSL";
 
-// ---------------- 方块几何 ----------------
-// 36 个顶点，每顶点 6 个 float：位置 xyz + 颜色 rgb。
-//
-// 顶点范围是 [0,1]³ 而不是以原点为中心的 [-0.5,0.5]³：
-// 方块占据「一格」的世界坐标区间，与地形网格（terrain 的整数格）对齐。
-// 这样放置方块时直接 translate 到整数坐标即可，不需要额外的 +0.5 偏移。
-inline const float kCubeVertices[] = {
-    // 前面 (+Z)  红
-    0.0f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f,
-    1.0f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f,
-    1.0f, 1.0f, 1.0f,  1.0f, 0.0f, 0.0f,
-    1.0f, 1.0f, 1.0f,  1.0f, 0.0f, 0.0f,
-    0.0f, 1.0f, 1.0f,  1.0f, 0.0f, 0.0f,
-    0.0f, 0.0f, 1.0f,  1.0f, 0.0f, 0.0f,
-
-    // 后面 (-Z)  绿
-    0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
-    0.0f, 1.0f, 0.0f,  0.0f, 1.0f, 0.0f,
-    1.0f, 1.0f, 0.0f,  0.0f, 1.0f, 0.0f,
-    1.0f, 1.0f, 0.0f,  0.0f, 1.0f, 0.0f,
-    1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
-    0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,
-
-    // 左面 (-X)  蓝
-    0.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,
-    0.0f, 0.0f, 1.0f,  0.0f, 0.0f, 1.0f,
-    0.0f, 1.0f, 1.0f,  0.0f, 0.0f, 1.0f,
-    0.0f, 1.0f, 1.0f,  0.0f, 0.0f, 1.0f,
-    0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f,
-    0.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,
-
-    // 右面 (+X)  黄
-    1.0f, 0.0f, 0.0f,  1.0f, 1.0f, 0.0f,
-    1.0f, 1.0f, 0.0f,  1.0f, 1.0f, 0.0f,
-    1.0f, 1.0f, 1.0f,  1.0f, 1.0f, 0.0f,
-    1.0f, 1.0f, 1.0f,  1.0f, 1.0f, 0.0f,
-    1.0f, 0.0f, 1.0f,  1.0f, 1.0f, 0.0f,
-    1.0f, 0.0f, 0.0f,  1.0f, 1.0f, 0.0f,
-
-    // 底面 (-Y)  青
-    0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 1.0f,
-    1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 1.0f,
-    1.0f, 0.0f, 1.0f,  0.0f, 1.0f, 1.0f,
-    1.0f, 0.0f, 1.0f,  0.0f, 1.0f, 1.0f,
-    0.0f, 0.0f, 1.0f,  0.0f, 1.0f, 1.0f,
-    0.0f, 0.0f, 0.0f,  0.0f, 1.0f, 1.0f,
-
-    // 顶面 (+Y)  品红
-    0.0f, 1.0f, 0.0f,  1.0f, 0.0f, 1.0f,
-    0.0f, 1.0f, 1.0f,  1.0f, 0.0f, 1.0f,
-    1.0f, 1.0f, 1.0f,  1.0f, 0.0f, 1.0f,
-    1.0f, 1.0f, 1.0f,  1.0f, 0.0f, 1.0f,
-    1.0f, 1.0f, 0.0f,  1.0f, 0.0f, 1.0f,
-    0.0f, 1.0f, 0.0f,  1.0f, 0.0f, 1.0f,
-};
-
 // ---------------- 着色器编译工具 ----------------
 inline GLuint compileShader(GLenum type, const char* src) {
     GLuint shader = glCreateShader(type);
@@ -222,7 +168,7 @@ inline GLuint compileShader(GLenum type, const char* src) {
     if (!ok) {
         char log[1024] = {};
         glGetShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
-        std::fprintf(stderr, "[shader] 编译失败: %s\n", log);
+        LOG_ERROR << "着色器编译失败: " << log;
         glDeleteShader(shader);
         return 0;
     }
@@ -245,7 +191,7 @@ inline GLuint createProgram(const char* vsSrc, const char* fsSrc) {
     if (!ok) {
         char log[1024] = {};
         glGetProgramInfoLog(prog, sizeof(log) - 1, nullptr, log);
-        std::fprintf(stderr, "[program] 链接失败: %s\n", log);
+        LOG_ERROR << "着色器程序链接失败: " << log;
         glDeleteProgram(prog);
         prog = 0;
     }
@@ -278,6 +224,9 @@ struct CaptureResult {
     int         width = 0;
     int         height = 0;
     long long   frame = 0;
+    // 已翻转为左上原点的 RGB 像素，与 PNG 内容一致。
+    // 供 --capture 自校验直接比对，不必再从磁盘读回。
+    std::vector<unsigned char> pixels;
 };
 
 // ---------------- 渲染器 ----------------
@@ -307,7 +256,7 @@ public:
             if (ready_.load()) return true;
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        std::fprintf(stderr, "[renderer] 渲染线程启动超时\n");
+        LOG_ERROR << "渲染线程启动超时";
         return false;
     }
 
@@ -406,19 +355,18 @@ private:
         glfwSwapInterval(1);
 
         if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
-            std::fprintf(stderr, "[renderer] gladLoadGLLoader 失败\n");
+            LOG_ERROR << "gladLoadGLLoader 失败";
             glfwMakeContextCurrent(nullptr);
             return;
         }
 
         if (!initGl()) {
-            std::fprintf(stderr, "[renderer] GL 资源初始化失败\n");
+            LOG_ERROR << "GL 资源初始化失败";
             glfwMakeContextCurrent(nullptr);
             return;
         }
 
-        std::printf("[renderer] 渲染线程就绪，GL=%s\n", (const char*)glGetString(GL_VERSION));
-        std::fflush(stdout);
+        LOG_INFO << "渲染线程就绪，GL=" << (const char*)glGetString(GL_VERSION);
         ready_.store(true);
 
         // 提高系统定时器精度到 1ms。
@@ -477,8 +425,7 @@ private:
         ::timeEndPeriod(1);
         // 交还上下文，之后主线程才能安全销毁窗口
         glfwMakeContextCurrent(nullptr);
-        std::printf("[renderer] 渲染线程退出\n");
-        std::fflush(stdout);
+        LOG_INFO << "渲染线程退出";
     }
 
     bool initGl() {
@@ -488,7 +435,7 @@ private:
         // chunk 专用着色器（纹理数组 + uv + layer）
         chunkProgram_ = createProgram(kChunkVertexShader, kChunkFragmentShader);
         if (!chunkProgram_) {
-            std::fprintf(stderr, "[renderer] chunk 着色器编译失败\n");
+            LOG_ERROR << "chunk 着色器编译失败";
             return false;
         }
         chunkUModel_ = glGetUniformLocation(chunkProgram_, "uModel");
@@ -505,7 +452,8 @@ private:
 
         glBindVertexArray(vao_);
         glBindBuffer(GL_ARRAY_BUFFER, vbo_);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(kCubeVertices), kCubeVertices, GL_STATIC_DRAW);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(debugcube::kCubeVertices),
+                     debugcube::kCubeVertices, GL_STATIC_DRAW);
 
         const GLsizei stride = 6 * sizeof(float);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)0);
@@ -518,7 +466,7 @@ private:
 
         // ---------------- 纹理数组 ----------------
         if (!uploadAtlasLocked()) {
-            std::fprintf(stderr, "[renderer] 纹理数组创建失败\n");
+            LOG_ERROR << "纹理数组创建失败";
             return false;
         }
         // Chunk 的 GPU 资源由 submitMesh()/processUploads() 动态创建。
@@ -527,7 +475,7 @@ private:
         {
             skyProgram_ = createProgram(sky::kVertexShader, sky::kFragmentShader);
             if (!skyProgram_) {
-                std::fprintf(stderr, "[renderer] 天空盒着色器编译失败\n");
+                LOG_ERROR << "天空盒着色器编译失败";
                 return false;
             }
 
@@ -605,16 +553,18 @@ private:
         const float aspect = (float)fbw / (float)fbh;
 
         glm::mat4 model = glm::mat4(1.0f);
-        // 顶点是 [0,1]³（一格）。要让它「站在地面上」就 translate 到
-        // (x, kGroundY, z)，这样它自然占据 y=kGroundY..kGroundY+1，底面贴地。
-        // 位置：相机正前方 7 格。
-        model = glm::translate(model, glm::vec3(0.0f, terrain::kGroundY, -7.0f));
+        // 顶点是 [0,1]³（一格）。位置由 debugcube 提供，渲染器不知道地形常量。
+        model = glm::translate(model, glm::vec3(debugcube::kSpawnX,
+                                               debugcube::kSpawnY,
+                                               debugcube::kSpawnZ));
         if (fixedView_) {
             // 自校验用固定斜视角：绕方块自身中心转，需要先平移到中心再转回来
             const glm::vec3 c(0.5f, 0.5f, 0.5f);
             model = glm::translate(model, c);
-            model = glm::rotate(model, glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-            model = glm::rotate(model, glm::radians(-25.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+            model = glm::rotate(model, glm::radians(debugcube::kFixedYawDeg),
+                                glm::vec3(0.0f, 1.0f, 0.0f));
+            model = glm::rotate(model, glm::radians(debugcube::kFixedPitchDeg),
+                                glm::vec3(1.0f, 0.0f, 0.0f));
             model = glm::translate(model, -c);
         } else {
             const glm::vec3 c(0.5f, 0.5f, 0.5f);
@@ -721,7 +671,7 @@ private:
             r.width = fbw;
             r.height = fbh;
             r.frame = frameNo_.load();
-            r.ok = savePng(req.path, fbw, fbh);
+            r.ok = savePng(req.path, fbw, fbh, &r.pixels);
             results.push_back(std::move(r));
         }
 
@@ -730,7 +680,8 @@ private:
     }
 
     // 回读并写 PNG（仅在渲染线程调用）
-    static bool savePng(const std::string& path, int w, int h) {
+    static bool savePng(const std::string& path, int w, int h,
+                        std::vector<unsigned char>* outFlipped = nullptr) {
         if (w <= 0 || h <= 0) return false;
         if (!s_pngWriter) return false;
 
@@ -753,9 +704,11 @@ private:
             ::CreateDirectoryA(path.substr(0, slash).c_str(), nullptr);
         }
 
-        return s_pngWriter(path.c_str(), w, h, flipped.data(), (int)rowBytes);
+        const bool ok = s_pngWriter(path.c_str(), w, h, flipped.data(), (int)rowBytes);
+        // 自校验需要与 PNG 内容一致的像素，直接回传，免去再从磁盘读一次
+        if (ok && outFlipped) *outFlipped = std::move(flipped);
+        return ok;
     }
-
     static PngWriter s_pngWriter;
 
 public:
@@ -838,15 +791,14 @@ private:
         {
             std::lock_guard<std::mutex> lk(atlasMutex_);
             if (!atlasDirty_ || atlasPending_.empty()) {
-                std::fprintf(stderr, "[renderer] 没有待上传的贴图\n");
+                LOG_WARN << "没有待上传的贴图";
                 return true;
             }
             texs = atlasPending_;
             atlasDirty_ = false;
         }
 
-        std::printf("[renderer] 开始创建纹理数组，%d 层\n", (int)texs.size());
-        std::fflush(stdout);
+        LOG_INFO << "开始创建纹理数组，层数=" << (int)texs.size();
 
         const int layers = (int)texs.size();
         const int w = texs[0].width;
@@ -855,13 +807,13 @@ private:
         // 所有层必须同尺寸，否则 glTexSubImage3D 会写错
         for (const auto& t : texs) {
             if (t.width != w || t.height != h) {
-                std::fprintf(stderr, "[renderer] 贴图尺寸不一致：%s %dx%d vs %dx%d\n",
-                             t.name.c_str(), t.width, t.height, w, h);
+                LOG_ERROR << "贴图尺寸不一致: " << t.name << " " << t.width << "x"
+                          << t.height << " vs " << w << "x" << h;
                 return false;
             }
             if (t.pixels.size() != (size_t)w * h * 4) {
-                std::fprintf(stderr, "[renderer] 贴图像素数据大小不符：%s 期望 %zu 实际 %zu\n",
-                             t.name.c_str(), (size_t)w * h * 4, t.pixels.size());
+                LOG_ERROR << "贴图像素数据大小不符: " << t.name << " 期望 "
+                          << (size_t)w * h * 4 << " 实际 " << t.pixels.size();
                 return false;
             }
         }
@@ -887,7 +839,7 @@ private:
         glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
         glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
 
-        std::printf("[renderer] 纹理数组：%d 层 %dx%d\n", layers, w, h);
+        LOG_INFO << "纹理数组: " << layers << " 层 " << w << "x" << h;
         return true;
     }
 

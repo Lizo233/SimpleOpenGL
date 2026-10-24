@@ -32,6 +32,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "logger.h"
+
 #pragma comment(lib, "ws2_32.lib")
 
 namespace gctl {
@@ -66,14 +68,14 @@ public:
 
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-            std::fprintf(stderr, "[gctl] WSAStartup failed\n");
+            LOG_ERROR << "gctl: WSAStartup 失败";
             return false;
         }
         wsaStarted_ = true;
 
         listen_ = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (listen_ == INVALID_SOCKET) {
-            std::fprintf(stderr, "[gctl] socket failed %d\n", WSAGetLastError());
+            LOG_ERROR << "gctl: socket 失败 " << WSAGetLastError();
             return false;
         }
 
@@ -86,11 +88,11 @@ public:
         ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);   // 只绑回环
 
         if (::bind(listen_, (sockaddr*)&addr, sizeof(addr)) != 0) {
-            std::fprintf(stderr, "[gctl] bind failed %d\n", WSAGetLastError());
+            LOG_ERROR << "gctl: bind 失败 " << WSAGetLastError();
             return false;
         }
         if (::listen(listen_, 16) != 0) {
-            std::fprintf(stderr, "[gctl] listen failed %d\n", WSAGetLastError());
+            LOG_ERROR << "gctl: listen 失败 " << WSAGetLastError();
             return false;
         }
 
@@ -105,7 +107,7 @@ public:
 
         enabled_ = true;
         thread_ = std::thread(&Server::threadMain, this);
-        std::printf("[gctl] 控制通道已启动 127.0.0.1:%d\n", port_);
+        LOG_INFO << "控制通道已启动 127.0.0.1:" << port_;
         return true;
     }
 

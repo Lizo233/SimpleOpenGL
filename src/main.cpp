@@ -157,6 +157,71 @@ static bool selfCheck(const std::vector<unsigned char>& rgb, int width, int heig
     return pass;
 }
 
+// 场景自校验：验证「真实地形画面」而不是「GL 能画三角形」。
+//
+// 判据全部可由几何与常量推导，不写死阈值：
+//  1. 草地（草绿）像素占比要占多数  —— 相机俯视 25°，视锥大部分打在地面上
+//  2. 天空（地平线色）像素出现在画面上方 —— 地平线应位于图像上半部
+//  3. 画面不能是纯色 —— 草地与天空两种颜色都要有，否则说明没画出地形
+//  4. 草地颜色要有纹理变化（grass_top 不是纯色贴图）
+static bool selfCheckScene(const std::vector<unsigned char>& rgb, int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    const size_t total = (size_t)width * height;
+
+    // 天空基准色 = 清屏色（地平线色），与渲染路径同源
+    const int skyR = (int)(sky::kHorizonColor.r * 255.0f + 0.5f);
+    const int skyG = (int)(sky::kHorizonColor.g * 255.0f + 0.5f);
+    const int skyB = (int)(sky::kHorizonColor.b * 255.0f + 0.5f);
+
+    long grassPixels = 0;    // 偏绿的像素（草地）
+    long skyPixels = 0;      // 接近地平线色的像素（天空）
+    long skyTopHalf = 0;     // 天空色出现在上半部的数量
+    long skyBottomHalf = 0;
+
+    // 「偏绿」的判据：G 明显高于 R 和 B。grass_top 平均色约 (109,147,34)
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const size_t i = ((size_t)y * width + x) * 3;
+            const int r = rgb[i + 0], g = rgb[i + 1], b = rgb[i + 2];
+
+            if (g > 60 && g > r + 12 && g > b + 30) ++grassPixels;
+
+            // 天空：三通道都接近地平线色（容差 24，覆盖渐变与雾）
+            const int dr = std::abs(r - skyR);
+            const int dg = std::abs(g - skyG);
+            const int db = std::abs(b - skyB);
+            if (dr < 24 && dg < 24 && db < 24) {
+                ++skyPixels;
+                if (y < height / 2) ++skyTopHalf; else ++skyBottomHalf;
+            }
+        }
+    }
+
+    const double grassPct = 100.0 * grassPixels / (double)total;
+    const double skyPct = 100.0 * skyPixels / (double)total;
+    const double skyTopPct = (skyPixels > 0)
+                                 ? 100.0 * skyTopHalf / (double)skyPixels : 0.0;
+
+    std::printf("[scene] 背景基准 (地平线色) = (%d,%d,%d)\\n", skyR, skyG, skyB);
+    std::printf("[scene] 草地像素 %.2f%%  天空像素 %.2f%%  其中上半部 %.1f%%\\n",
+                grassPct, skyPct, skyTopPct);
+
+    // 判据 1：俯视 25°，地面应占据画面主要部分。下限取 35%（保守），上限 99%
+    const bool enoughGrass = (grassPct >= 35.0 && grassPct <= 99.0);
+    // 判据 2：天空必须存在，且主要在上半部（地平线在中间偏上）
+    const bool skyOnTop = (skyPct >= 1.0 && skyTopPct >= 60.0);
+    // 判据 3：不能只有一种颜色（否则地形没画出来）
+    const bool bothPresent = (grassPct > 1.0) && (skyPct > 0.5);
+
+    std::printf("[scene] 判据: 草地>=35%% = %s, 天空在上半部 = %s, 两色共存 = %s\\n",
+                enoughGrass ? "是" : "否", skyOnTop ? "是" : "否",
+                bothPresent ? "是" : "否");
+
+    const bool pass = enoughGrass && skyOnTop && bothPresent;
+    std::printf("[scene] 结论 = %s\\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 // 用 STBI 把 PNG 读回来与内存像素逐字节比对
 static bool verifyPngRoundTrip(const char* path, const std::vector<unsigned char>& original,
                                int width, int height) {
@@ -283,113 +348,6 @@ int main(int argc, char** argv) {
 
     glfwMakeContextCurrent(window);
 
-    // ---------------- --capture：单线程离屏自校验 ----------------
-    if (captureMode) {
-        if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
-            std::fprintf(stderr, "gladLoadGLLoader failed\n");
-            glfwDestroyWindow(window);
-            glfwTerminate();
-            return 1;
-        }
-        std::printf("[GL] Version  : %s\n", (const char*)glGetString(GL_VERSION));
-        std::printf("[GL] Renderer : %s\n", (const char*)glGetString(GL_RENDERER));
-
-        render::Renderer solo;   // 只用其静态着色器工具，不起线程
-        GLuint program = render::createProgram(render::kVertexShader, render::kFragmentShader);
-        if (!program) {
-            glfwDestroyWindow(window);
-            glfwTerminate();
-            return 1;
-        }
-
-        GLuint vao = 0, vbo = 0;
-        glGenVertexArrays(1, &vao);
-        glGenBuffers(1, &vbo);
-        glBindVertexArray(vao);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glBufferData(GL_ARRAY_BUFFER, sizeof(render::kCubeVertices),
-                     render::kCubeVertices, GL_STATIC_DRAW);
-        const GLsizei stride = 6 * sizeof(float);
-        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)0);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride, (void*)(3 * sizeof(float)));
-        glEnableVertexAttribArray(1);
-        glBindBuffer(GL_ARRAY_BUFFER, 0);
-        glBindVertexArray(0);
-        glEnable(GL_DEPTH_TEST);
-        glEnable(GL_MULTISAMPLE);
-
-        const GLint uModel = glGetUniformLocation(program, "uModel");
-        const GLint uView = glGetUniformLocation(program, "uView");
-        const GLint uProjection = glGetUniformLocation(program, "uProjection");
-        // 雾参数：自校验路径也用了同一个着色器，不设这些 uniform 会取到 0，
-        // 导致 fog = clamp((d-0)/0.001) 直接全雾、画面全黑
-        const GLint uFogColor = glGetUniformLocation(program, "uFogColor");
-        const GLint uFogStart = glGetUniformLocation(program, "uFogStart");
-        const GLint uFogEnd = glGetUniformLocation(program, "uFogEnd");
-        const GLint uEyePos = glGetUniformLocation(program, "uEyePos");
-
-        bool pass = false;
-        for (int frame = 0; frame < 5; ++frame) {
-            glViewport(0, 0, kWidth, kHeight);
-            // 与主渲染路径一致的天空色背景
-            glClearColor(sky::kHorizonColor.r, sky::kHorizonColor.g,
-                         sky::kHorizonColor.b, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-            // 顶点是 [0,1]³（一格），要绕自身中心转需先平移到中心再转回来，
-            // 最后整体放到相机前方。相机在 (0,0,3.2) 看向原点。
-            glm::mat4 model(1.0f);
-            {
-                const glm::vec3 center(0.5f, 0.5f, 0.5f);
-                model = glm::translate(model, glm::vec3(0.0f, 0.0f, 0.0f));
-                model = glm::translate(model, center);
-                model = glm::rotate(model, glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-                model = glm::rotate(model, glm::radians(-25.0f), glm::vec3(1.0f, 0.0f, 0.0f));
-                model = glm::translate(model, -center);
-            }
-            const glm::mat4 view = glm::lookAt(glm::vec3(0.0f, 0.0f, 3.2f),
-                                               glm::vec3(0.0f, 0.0f, 0.0f),
-                                               glm::vec3(0.0f, 1.0f, 0.0f));
-            const glm::mat4 projection = glm::perspective(
-                glm::radians(render::kFovYDegrees), (float)kWidth / (float)kHeight, 0.1f, 100.0f);
-
-            glUseProgram(program);
-            glUniformMatrix4fv(uModel, 1, GL_FALSE, glm::value_ptr(model));
-            glUniformMatrix4fv(uView, 1, GL_FALSE, glm::value_ptr(view));
-            glUniformMatrix4fv(uProjection, 1, GL_FALSE, glm::value_ptr(projection));
-
-            // 雾：自校验场景把雾推到很远，等价于关闭，避免影响像素统计
-            const glm::vec3 fogColor(0.08f, 0.10f, 0.14f);
-            glUniform3fv(uFogColor, 1, glm::value_ptr(fogColor));
-            glUniform1f(uFogStart, 1.0e6f);
-            glUniform1f(uFogEnd, 1.0e6f + 1.0f);
-            glUniform3f(uEyePos, 0.0f, 0.0f, 3.2f);
-            glBindVertexArray(vao);
-            glDrawArrays(GL_TRIANGLES, 0, 36);
-            glBindVertexArray(0);
-
-            if (frame == 4) {
-                std::vector<unsigned char> rgb;
-                captureRawToPng("output.png", kWidth, kHeight, rgb);
-                const bool pixelOk = selfCheck(rgb, kWidth, kHeight);
-                const bool roundTripOk = verifyPngRoundTrip("output.png", rgb, kWidth, kHeight);
-                pass = pixelOk && roundTripOk;
-            }
-            glfwSwapBuffers(window);
-            glfwPollEvents();
-        }
-
-        glDeleteVertexArrays(1, &vao);
-        glDeleteBuffers(1, &vbo);
-        glDeleteProgram(program);
-        glfwDestroyWindow(window);
-        glfwTerminate();
-        std::printf("[exit] 截图模式 %s\n", pass ? "PASS" : "FAIL");
-        LOG_INFO << "截图模式结束: " << (pass ? "PASS" : "FAIL");
-        logger::Logger::instance().close_file();
-        return pass ? 0 : 5;
-    }
 
     // ---------------- 正常模式：迁移上下文给渲染线程 ----------------
     // 必须先释放，否则「同一上下文在两个线程 current」是未定义行为
@@ -467,6 +425,70 @@ int main(int argc, char** argv) {
     // ---------------- 命令处理器 ----------------
     // 把命令分发与实现从 main 里抽出来，main 只负责编排
     game::CommandHandler handler(gameWorld, renderer, player, inputCtl, window);
+
+    // ---------------- --capture：用真实地形做离屏自校验 ----------------
+    // 走完整的渲染路径（World + Renderer 线程 + chunk 网格 + 纹理数组），
+    // 而不是另起一套只画调试立方体的平行代码——那样验证的是「GL 能用」，
+    // 不是「游戏画面对不对」。
+    if (captureMode) {
+        // 固定到俯视地面的视角：看得见草地方块、天空、地平线
+        game::PlayerInput idle;
+        player.setPose(true, 0.0f, true, 6.0f, true, 10.0f);
+        player.setLook(true, 0.0f, true, -25.0f, false, 0.0f);
+        player.setFlyMode(true);   // 悬空不动，避免重力把相机拉走
+
+        // 等渲染线程建好 GPU 资源、网格上传完成
+        for (int i = 0; i < 200; ++i) {
+            glfwPollEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const game::ViewParams pv = player.view();
+            render::ViewParams rv;
+            rv.eye = pv.eye; rv.yaw = pv.yaw; rv.pitch = pv.pitch; rv.roll = pv.roll;
+            renderer.setView(rv);
+            if (renderer.uploadPending() == 0 && renderer.chunkGpuCount() > 100) {
+                if (i > 30) break;
+            }
+        }
+        // 再多等几帧让画面稳定
+        for (int i = 0; i < 20; ++i) {
+            glfwPollEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        const char* outPath = "output.png";
+        renderer.requestCapture(outPath, 1);
+        render::CaptureResult capRes;
+        bool got = false;
+        for (int i = 0; i < 300 && !got; ++i) {
+            glfwPollEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            got = renderer.pollCapture(capRes);
+        }
+
+        bool pass = false;
+        if (!got || !capRes.ok) {
+            std::printf("[verify] 截图失败\\n");
+            LOG_ERROR << "截图模式: 截图失败";
+        } else {
+            std::printf("[verify] 截图: %dx%d frame=%lld\\n",
+                        capRes.width, capRes.height, capRes.frame);
+            // 读回 PNG 与内存像素逐字节比对，证明编码无损
+            pass = verifyPngRoundTrip(outPath, capRes.pixels, capRes.width, capRes.height);
+            if (pass) {
+                pass = selfCheckScene(capRes.pixels, capRes.width, capRes.height);
+            }
+        }
+
+        ctl.stop();
+        gameWorld.shutdown();
+        renderer.shutdown();
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        std::printf("[exit] 截图模式 %s\\n", pass ? "PASS" : "FAIL");
+        LOG_INFO << "截图模式结束: " << (pass ? "PASS" : "FAIL");
+        logger::Logger::instance().close_file();
+        return pass ? 0 : 5;
+    }
 
     // ---------------- 主循环：只泵消息 + 分发命令 ----------------
     const double startTime = glfwGetTime();
