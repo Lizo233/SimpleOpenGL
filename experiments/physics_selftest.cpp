@@ -212,6 +212,45 @@ static void testFly() {
     check(up.pos.y > 5.5f, "飞行模式按上升应升高");
 }
 
+// 8. 脱困：起始就卡在方块里时，移动应能脱离
+static void testStuckEscape() {
+    std::printf("[test] 被困后能脱困\n");
+    world::World w;
+    makeGround(w, 8);
+    // 把角色脚底所在的方块变成实心（模拟方块被放到脚下）
+    w.setBlockAt(0, 0, 0, world::kBlockGrass);
+
+    physics::Body b;
+    b.pos = glm::vec3(0.0f, 0.0f, 0.0f);   // 起始就与 (0,0,0) 重叠
+
+    check(physics::collides(w, b.pos), "起始应处于重叠状态");
+
+    // 朝 +X 走 1 秒，应该能挪出去
+    const physics::Body r = simulate(w, b, glm::vec3(4.0f, 0.0f, 0.0f), false,
+                                     1.0f, 1.0f / 120.0f);
+    std::printf("  脱困后 pos.x=%.3f\n", r.pos.x);
+    check(r.pos.x > 0.5f, "应能移出被困方块");
+}
+
+// 9. 放置前校验：方块不能与角色身体重叠
+static void testBlockOverlapsBody() {
+    std::printf("[test] 放置重叠校验\n");
+    using namespace physics;
+
+    // 角色站在 (0,0,0)：AABB 是 x[-0.3,0.3], y[0,1.8], z[-0.3,0.3]
+    const glm::vec3 anchor(0.0f, 0.0f, 0.0f);
+
+    // 脚底那格 (0,0,0) 与身体重叠 -> 应判定重叠
+    check(blockOverlapsBody(0, 0, 0, anchor), "脚底格应判为重叠");
+    // 头部那格 (0,1,0) 也重叠（身高 1.8）
+    check(blockOverlapsBody(0, 1, 0, anchor), "头部格应判为重叠");
+    // 脚下一格 (0,-1,0) 不重叠（在脚下的地面）
+    check(!blockOverlapsBody(0, -1, 0, anchor), "地面格不应判为重叠");
+    // 侧移一格 (1,0,0) 不重叠（身体半宽 0.3）
+    check(!blockOverlapsBody(1, 0, 0, anchor), "侧方一格不应判为重叠");
+    std::printf("  5 项边界判定完成\n");
+}
+
 int main() {
     std::printf("=== 物理自检 ===\n\n");
     testFall();
@@ -229,6 +268,10 @@ int main() {
     testNoTunnel();
     std::printf("\n");
     testFly();
+    std::printf("\n");
+    testStuckEscape();
+    std::printf("\n");
+    testBlockOverlapsBody();
 
     std::printf("\n=== 结果：%s（失败 %d 项）===\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

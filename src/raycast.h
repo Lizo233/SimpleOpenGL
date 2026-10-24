@@ -58,6 +58,30 @@ inline RayHit raycastVoxel(World& world, const glm::vec3& origin,
     int by = (int)std::floor(origin.y);
     int bz = (int)std::floor(origin.z);
 
+    // 特例：起点本身就在实心方块内部（例如相机/眼点被卡进方块里）。
+    // 正常情况 DDA 会跳过起点体素（避免站在方块上拾取脚下），
+    // 但若起点体素是实心的，说明我们已经在方块里了 —— 此时应当直接命中它，
+    // 否则射线会从方块内部穿出去，什么也打不到，玩家就永远挖不开困住自己的方块。
+    {
+        const uint8_t here = getBlockAt(world, bx, by, bz);
+        if (here != kBlockAir) {
+            result.hit = true;
+            result.bx = bx; result.by = by; result.bz = bz;
+            // 法线未知：取射线方向的反向（指向来处），保证放置时往外放
+            result.nx = (d.x > 0.0f) ? -1 : ((d.x < 0.0f) ? 1 : 0);
+            result.ny = (d.y > 0.0f) ? -1 : ((d.y < 0.0f) ? 1 : 0);
+            result.nz = (d.z > 0.0f) ? -1 : ((d.z < 0.0f) ? 1 : 0);
+            // 只保留主分量，避免斜方向给出三个非零法线
+            const float ax = std::fabs(d.x), ay = std::fabs(d.y), az = std::fabs(d.z);
+            if (ax >= ay && ax >= az)      { result.ny = 0; result.nz = 0; }
+            else if (ay >= ax && ay >= az) { result.nx = 0; result.nz = 0; }
+            else                           { result.nx = 0; result.ny = 0; }
+            result.block = here;
+            result.distance = 0.0f;
+            return result;
+        }
+    }
+
     const int stepX = (d.x > 0.0f) ? 1 : ((d.x < 0.0f) ? -1 : 0);
     const int stepY = (d.y > 0.0f) ? 1 : ((d.y < 0.0f) ? -1 : 0);
     const int stepZ = (d.z > 0.0f) ? 1 : ((d.z < 0.0f) ? -1 : 0);

@@ -62,6 +62,28 @@ inline bool collides(world::World& w, const glm::vec3& anchor) {
     return false;
 }
 
+// 给定「脚底中心」，返回角色 AABB 是否与实心方块重叠
+inline bool bodyOverlapsBlock(world::World& w, float x, float y, float z) {
+    return collides(w, glm::vec3(x, y, z));
+}
+
+// 检查某个方块格子是否与角色 AABB 重叠。
+// 用于放置方块前的前置校验：不能把方块放到自己身上。
+inline bool blockOverlapsBody(float bx, float by, float bz,
+                              const glm::vec3& anchor) {
+    const float minX = anchor.x - kHalfWidth;
+    const float maxX = anchor.x + kHalfWidth;
+    const float minY = anchor.y;
+    const float maxY = anchor.y + kHeight;
+    const float minZ = anchor.z - kHalfWidth;
+    const float maxZ = anchor.z + kHalfWidth;
+
+    // 方块占据 [bx, bx+1) 等区间；用开区间比较避免贴边误判
+    return (bx < maxX && bx + 1.0f > minX) &&
+           (by < maxY && by + 1.0f > minY) &&
+           (bz < maxZ && bz + 1.0f > minZ);
+}
+
 // 运动状态
 struct Body {
     glm::vec3 pos{ 0.0f, 0.0f, 0.0f };   // 脚底中心
@@ -70,15 +92,25 @@ struct Body {
 };
 
 // 分轴移动一步：返回该轴是否被阻挡
-// 先算目标位置，若重叠则回退（不做滑动求解，逐轴分离本身已能处理贴墙滑行）
 inline bool moveAxis(world::World& w, Body& body, int axis, float delta) {
     if (delta == 0.0f) return false;
 
     const float old = body.pos[axis];
+
+    // 先判断「移动前」是否已经卡在方块里。
+    // 若已重叠，说明角色被困住了（例如方块被放到脚下、或从高处挤进方块）。
+    // 此时若仍按「新位置重叠就回退」处理，每一步都被判非法，人就永远出不来。
+    // 所以脱困时允许任何能让重叠减轻的移动。
+    const bool stuckAtStart = collides(w, body.pos);
+
     body.pos[axis] = old + delta;
 
     if (collides(w, body.pos)) {
-        body.pos[axis] = old;      // 回退
+        if (stuckAtStart) {
+            // 已困住：允许这一步（哪怕是重叠的），让玩家能往外挪出去
+            return false;
+        }
+        body.pos[axis] = old;      // 正常情况：回退
         return true;
     }
     return false;

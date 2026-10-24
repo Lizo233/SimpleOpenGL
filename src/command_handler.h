@@ -413,6 +413,18 @@ private:
             return res;
         }
 
+        // 不能把方块放到自己身上：会把自己卡进方块里，之后所有移动都被判定重叠、
+        // 全部回退，人就锁死了出不来。这里直接拒绝并说明原因。
+        if (physics::blockOverlapsBody((float)px, (float)py, (float)pz,
+                                       glm::vec3(cam.x, cam.y, cam.z))) {
+            char res[256];
+            std::snprintf(res, sizeof(res),
+                          "{\"ok\":false,\"id\":%lld,\"error\":\"would_trap_player\","
+                          "\"target\":[%d,%d,%d]}",
+                          id, px, py, pz);
+            return res;
+        }
+
         // 用 setBlockAt 而不是「先 find 再拒绝」：
         // 地面只生成了 cy=-1 那一层 chunk，往地面上方放方块需要 cy=0 的 chunk，
         // 它一开始不存在。若这里拒绝，玩家永远没法在地面上搭东西。

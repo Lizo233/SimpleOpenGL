@@ -92,23 +92,39 @@ static void testReach() {
     }
 }
 
-// 4. 起点所在方块被跳过
+// 4. 起点处理的两个不同场景（必须区分）：
+//    a) 站在方块「上」方（起点在空气里）-> 不应拾取脚下那块
+//    b) 卡在方块「内部」（起点在实心格内）-> 必须能命中它，否则永远挖不开脱困
 static void testSkipOrigin() {
-    std::printf("[test] 跳过起点所在方块\n");
+    std::printf("[test] 起点处理的两种情况\n");
     using namespace world;
 
     World w;
-    // 相机站在方块里：方块在 (0,0,0)，相机也在 (0.5,0.5,0.5)
-    setupBlock(w, 0, 0, 0, kBlockGrass);
-    // 前方 3 格再放一个
-    setupBlock(w, 0, 0, -3, kBlockGrass);
+    w.setBlockAt(0, -1, 0, kBlockGrass);   // 脚下是地面方块
+    // 前方 3 格的方块必须与视线同高：射线从 y=1.62 水平射出，
+    // 所以要放在 y=1 那一格（占据 y=1..2），否则射线从它上方掠过打不到。
+    w.setBlockAt(0, 1, -3, kBlockGrass);
 
-    const RayHit h = raycastVoxel(w, glm::vec3(0.5f, 0.5f, 0.5f),
-                                  glm::vec3(0, 0, -1), 10.0f);
-    std::printf("  起点在方块内: hit=%d block=(%d,%d,%d)\n",
-                h.hit, h.bx, h.by, h.bz);
-    check(h.hit, "应命中前方方块");
-    check(h.bz == -3, "不应拾取脚下的方块(0,0,0)");
+    // (a) 站在方块上：眼睛在 y=1.62 的空气里
+    {
+        const RayHit h = raycastVoxel(w, glm::vec3(0.5f, 1.62f, 0.5f),
+                                      glm::vec3(0, 0, -1), 10.0f);
+        std::printf("  (a) 站在方块上方: hit=%d block=(%d,%d,%d)\n",
+                    h.hit, h.bx, h.by, h.bz);
+        check(h.hit, "应命中前方方块");
+        check(h.bz == -3, "不应拾取脚下的 (0,-1,0)");
+    }
+
+    // (b) 卡在方块内部：眼睛就在 (0,-1,0) 这个实心格里
+    {
+        const RayHit h = raycastVoxel(w, glm::vec3(0.5f, -0.5f, 0.5f),
+                                      glm::vec3(0, 0, -1), 10.0f);
+        std::printf("  (b) 卡在方块内部: hit=%d block=(%d,%d,%d) dist=%.2f\n",
+                    h.hit, h.bx, h.by, h.bz, h.distance);
+        check(h.hit, "卡在方块内时应命中自身（否则永远挖不开）");
+        check(h.bx == 0 && h.by == -1 && h.bz == 0, "应命中 (0,-1,0)");
+        check(h.distance < 0.01f, "命中自身时距离应为 0");
+    }
 }
 
 // 5. forwardFromAngles 与渲染器的方向公式一致
