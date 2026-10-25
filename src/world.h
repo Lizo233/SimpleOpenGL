@@ -104,6 +104,9 @@ public:
 
     // 确保某 chunk 存在；不存在则创建并生成地形（幂等）。
     // 返回该 chunk，以及「是否本次新建」。
+    //
+    // 新建时要把 6 个已存在的邻居标脏：邻居原本以为这边是空气，
+    // 边缘面全部生成；现在这边有实体了，那些面该被剔除。
     std::shared_ptr<Chunk> ensureChunk(const ChunkPos& p, const terrain::Config& cfg,
                                        bool* created = nullptr) {
         std::lock_guard<std::mutex> lk(chunkMutex_);
@@ -120,6 +123,9 @@ public:
         chunks_.emplace(p, sp);
         if (created) *created = true;
         ++generated_;
+
+        // 邻居从无到有：让已存在的 6 个邻居重建，剔除与新邻居贴着的面
+        markNeighborChunksDirtyLocked(p);
         return sp;
     }
 
@@ -138,6 +144,9 @@ public:
     // 卸载某 chunk。先标 removed，再从 map 移除。
     // 工作线程持有 shared_ptr，所以对象不会立即析构；它算完网格后
     // 检查 removed 标志并丢弃结果，避免为已卸载 chunk 上传 GPU 资源。
+    //
+    // 卸载后相邻 chunk 的边缘面必须重新生成（那边外面变成空气了），
+    // 所以要把 6 个邻居标脏——否则会露出空洞。
     bool removeChunk(const ChunkPos& p) {
         std::lock_guard<std::mutex> lk(chunkMutex_);
         auto it = chunks_.find(p);
@@ -145,6 +154,7 @@ public:
         it->second->removed.store(true, std::memory_order_relaxed);
         chunks_.erase(it);
         ++unloaded_;
+        markNeighborChunksDirtyLocked(p);
         return true;
     }
 
@@ -182,6 +192,9 @@ public:
 
     // 按世界坐标写一个方块；目标 chunk 不存在时自动创建。
     // 供命令与自检使用（不含依赖上层的逻辑）。
+    //
+    // 若改的是 chunk 边缘方块，相邻 chunk 的网格会受影响（那边贴着这个方块的
+    // 面该不该生成变了），必须一并标脏，否则会出现残留面或空洞。
     bool setBlockAt(int wx, int wy, int wz, uint8_t id) {
         std::lock_guard<std::mutex> lk(chunkMutex_);
         const ChunkPos cp = chunkOf(wx, wy, wz);
@@ -189,6 +202,9 @@ public:
         int lx, ly, lz;
         localOf(wx, wy, wz, lx, ly, lz);
         c->set(lx, ly, lz, id);
+
+        // 边缘方块：标脏相邻 chunk（只需 6 个面方向，棱角不共享面）
+        markNeighborsDirtyLocked(cp, lx, ly, lz);
         return true;
     }
 
@@ -210,6 +226,16 @@ public:
     size_t chunkCount() {
         std::lock_guard<std::mutex> lk(chunkMutex_);
         return chunks_.size();
+    }
+
+    // 当前还有多少 chunk 待重建网格（供 capture 判断「是否真的画完了」）
+    int dirtyChunkCount() const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        int n = 0;
+        for (auto& kv : chunks_) {
+            if (kv.second->dirty.load(std::memory_order_relaxed)) ++n;
+        }
+        return n;
     }
 
     // 收集当前所有脏 chunk（给工作线程用）
@@ -249,6 +275,100 @@ public:
     long long unloadedChunks() const { return unloaded_.load(); }
 
 private:
+    // 六个面方向的偏移，顺序与 chunkmesh.h 的 faces[] 一致
+    //   0 +Y  1 -Y  2 +X  3 -X  4 +Z  5 -Z
+    static constexpr int kNeighborDir[6][3] = {
+        {  0,  1,  0 },
+        {  0, -1,  0 },
+        {  1,  0,  0 },
+        { -1,  0,  0 },
+        {  0,  0,  1 },
+        {  0,  0, -1 },
+    };
+
+    // 把 p 的 6 个相邻 chunk 标脏（已存在才标）。调用方必须持有 chunkMutex_。
+    void markNeighborChunksDirtyLocked(const ChunkPos& p) {
+        for (auto& d : kNeighborDir) {
+            auto it = chunks_.find({ p.x + d[0], p.y + d[1], p.z + d[2] });
+            if (it != chunks_.end()) {
+                it->second->dirty.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // 某个方块被改动后，若它位于 chunk 边缘，则标脏对应的相邻 chunk。
+    // 只标「贴着这个方块的那个面方向」——棱和角不共享面，不需要标。
+    // 调用方必须持有 chunkMutex_。
+    void markNeighborsDirtyLocked(const ChunkPos& cp, int lx, int ly, int lz) {
+        auto mark = [&](int dx, int dy, int dz) {
+            auto it = chunks_.find({ cp.x + dx, cp.y + dy, cp.z + dz });
+            if (it != chunks_.end()) {
+                it->second->dirty.store(true, std::memory_order_relaxed);
+            }
+        };
+        if (lx == 0)              mark(-1, 0, 0);
+        if (lx == kChunkSize - 1) mark( 1, 0, 0);
+        if (ly == 0)              mark(0, -1, 0);
+        if (ly == kChunkSize - 1) mark(0,  1, 0);
+        if (lz == 0)              mark(0, 0, -1);
+        if (lz == kChunkSize - 1) mark(0, 0,  1);
+    }
+
+    // 拷贝 p 的 6 个邻居的边缘层到 nf，并把各邻居的版本写进 outVer。
+    // 调用方必须持有 chunkMutex_。
+    // 邻居不存在时 present 保持 false，网格侧会视为空气，版本记 0。
+    void copyNeighborFacesLocked(const ChunkPos& p, NeighborFaces& nf,
+                                 uint32_t outVer[6]) const {
+        nf.clear();
+        for (int i = 0; i < 6; ++i) outVer[i] = 0;
+
+        for (int dir = 0; dir < 6; ++dir) {
+            const ChunkPos np{ p.x + kNeighborDir[dir][0],
+                               p.y + kNeighborDir[dir][1],
+                               p.z + kNeighborDir[dir][2] };
+            auto it = chunks_.find(np);
+            if (it == chunks_.end()) continue;   // 邻居不存在 -> 视为空气
+            const Chunk& nb = *it->second;
+            nf.present[dir] = true;
+            outVer[dir] = nb.version.load(std::memory_order_relaxed);
+
+            // 取邻居贴着本 chunk 的那一层
+            uint8_t* dst = nf.face[dir];
+            switch (dir) {
+                case 0:   // +Y：邻居的 ly=0 层，索引 (lx, lz)
+                    for (int x = 0; x < kChunkSize; ++x)
+                        for (int z = 0; z < kChunkSize; ++z)
+                            dst[x * kChunkSize + z] = nb.get(x, 0, z);
+                    break;
+                case 1:   // -Y：邻居的 ly=15 层
+                    for (int x = 0; x < kChunkSize; ++x)
+                        for (int z = 0; z < kChunkSize; ++z)
+                            dst[x * kChunkSize + z] = nb.get(x, kChunkSize - 1, z);
+                    break;
+                case 2:   // +X：邻居的 lx=0 层，索引 (ly, lz)
+                    for (int y = 0; y < kChunkSize; ++y)
+                        for (int z = 0; z < kChunkSize; ++z)
+                            dst[y * kChunkSize + z] = nb.get(0, y, z);
+                    break;
+                case 3:   // -X：邻居的 lx=15 层
+                    for (int y = 0; y < kChunkSize; ++y)
+                        for (int z = 0; z < kChunkSize; ++z)
+                            dst[y * kChunkSize + z] = nb.get(kChunkSize - 1, y, z);
+                    break;
+                case 4:   // +Z：邻居的 lz=0 层，索引 (lx, ly)
+                    for (int x = 0; x < kChunkSize; ++x)
+                        for (int y = 0; y < kChunkSize; ++y)
+                            dst[x * kChunkSize + y] = nb.get(x, y, 0);
+                    break;
+                default:  // 5 -Z：邻居的 lz=15 层
+                    for (int x = 0; x < kChunkSize; ++x)
+                        for (int y = 0; y < kChunkSize; ++y)
+                            dst[x * kChunkSize + y] = nb.get(x, y, kChunkSize - 1);
+                    break;
+            }
+        }
+    }
+
     // 调用方必须已持有 chunkMutex_
     Chunk* getOrCreateLocked(const ChunkPos& p) {
         auto it = chunks_.find(p);
@@ -295,14 +415,19 @@ private:
                     continue;
                 }
 
-                // 加锁拷贝数据快照，随后在锁外计算
+                // 加锁拷贝数据快照（自己 + 6 个邻居的边缘层），随后在锁外计算。
+                // 邻居只拷边缘层：网格只在越界一格时查邻居，
+                // 拷整个邻居要多 24 KB 且拉长锁持有时间。
                 Chunk snapshot;
                 snapshot.pos = chunk->pos;
+                NeighborFaces nf;
                 uint32_t ver = 0;
+                uint32_t nbVer[6] = {};   // 邻居版本快照，用于算完后校验
                 {
                     std::lock_guard<std::mutex> lk(chunkMutex_);
                     std::memcpy(snapshot.blocks, chunk->blocks, kChunkVolume);
                     ver = chunk->version.load(std::memory_order_relaxed);
+                    copyNeighborFacesLocked(chunk->pos, nf, nbVer);
                 }
 
                 // 先清脏标记：期间若有新修改，set() 会重新置 true
@@ -312,10 +437,30 @@ private:
                 MeshResult res;
                 res.pos = chunk->pos;
                 res.version = ver;
-                buildChunkVertices(snapshot, res.vertices);
+                buildChunkVertices(snapshot, res.vertices, &nf);
 
-                // 版本校验：若计算期间内容又变了，丢弃这次结果
-                if (chunk->version.load(std::memory_order_relaxed) != ver) {
+                // 版本校验：若计算期间内容又变了，丢弃这次结果。
+                //
+                // 除了自己的版本，还要校验 6 个邻居的版本：
+                // 邻居边缘方块在计算期间被改动，会让这次算出的边缘面过时
+                // （该剔除的没剔除、该生成的没生成）。此时标脏重算，
+                // 而不是把错误结果上传。
+                bool stale = (chunk->version.load(std::memory_order_relaxed) != ver);
+                if (!stale) {
+                    std::lock_guard<std::mutex> lk(chunkMutex_);
+                    for (int d = 0; d < 6; ++d) {
+                        const ChunkPos np{ chunk->pos.x + kNeighborDir[d][0],
+                                           chunk->pos.y + kNeighborDir[d][1],
+                                           chunk->pos.z + kNeighborDir[d][2] };
+                        auto it = chunks_.find(np);
+                        const uint32_t cur =
+                            (it == chunks_.end())
+                                ? 0u
+                                : it->second->version.load(std::memory_order_relaxed);
+                        if (cur != nbVer[d]) { stale = true; break; }
+                    }
+                }
+                if (stale) {
                     dropped_.fetch_add(1);
                     chunk->dirty.store(true, std::memory_order_relaxed);
                     continue;

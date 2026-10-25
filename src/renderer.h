@@ -837,10 +837,27 @@ private:
 private:
 
 public:
-    // 工作线程调用：投递一块已算好的网格，由渲染线程上传
+    // 工作线程调用：投递一块已算好的网格，由渲染线程上传。
+    //
+    // 按 chunk 位置**去重**：同一个 chunk 在队列里只保留最新版本。
+    //
+    // 为什么必须去重：跨 chunk 边缘面剔除引入邻居标脏后，一个 chunk 会被
+    // 反复重建（首次铺满 R=12 实测平均 5.42 次/chunk，共 11025 次结果）。
+    // 若全部追加进队列，而渲染侧每帧只消费 kUploadBudgetPerFrame=2 个，
+    // 队列会积压到 9000+ 项，要十几秒才排空——画面长时间残缺，
+    // 而且排在前面的都是过期的中间版本，上传了也会被后来的覆盖。
+    //
+    // 去重后队列长度上限就是 chunk 数，且每个 chunk 只上传最终版本。
     void submitMesh(world::MeshResult&& result) {
         std::lock_guard<std::mutex> lk(uploadMutex_);
-        uploadQueue_.push_back(std::move(result));
+        auto it = uploadMap_.find(result.pos);
+        if (it != uploadMap_.end()) {
+            // 已排队：替换成新版本，队列长度不变
+            it->second = std::move(result);
+            replacedUploads_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        uploadMap_.emplace(result.pos, std::move(result));
         uploadPending_.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -850,6 +867,8 @@ public:
     long long totalVertices() const { return totalVertices_.load(); }
     long long uploadedChunks() const { return uploaded_.load(); }
     long long skippedUploads() const { return skipped_.load(); }
+    long long replacedUploads() const { return replacedUploads_.load(); }
+    long long emptyDropped() const { return emptyDropped_.load(); }
 
 public:
     // 主线程调用：请求卸载某 chunk 的 GPU 资源。
@@ -931,9 +950,11 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
             world::MeshResult job;
             {
                 std::lock_guard<std::mutex> lk(uploadMutex_);
-                if (uploadQueue_.empty()) return;
-                job = std::move(uploadQueue_.front());
-                uploadQueue_.pop_front();
+                if (uploadMap_.empty()) return;
+                // 从去重表里取一项（顺序无所谓，每个 chunk 只有一个最新版本）
+                auto it = uploadMap_.begin();
+                job = std::move(it->second);
+                uploadMap_.erase(it);
                 uploadPending_.fetch_sub(1, std::memory_order_relaxed);
             }
 
@@ -1046,7 +1067,10 @@ private:
     std::unordered_map<world::ChunkPos, ChunkGpu, world::ChunkPosHash> chunkGpu_;
 
     std::mutex uploadMutex_;
-    std::deque<world::MeshResult> uploadQueue_;
+    // 按 chunk 位置去重的待上传表：同一 chunk 只保留最新版本。
+    // 用 map 而不是 deque，是因为邻居标脏会让同一 chunk 反复重建，
+    // 追加式队列会积压大量过期中间版本（实测积压 9000+，排空要十几秒）。
+    std::unordered_map<world::ChunkPos, world::MeshResult, world::ChunkPosHash> uploadMap_;
 
     // 卸载队列与「已卸载」登记（防显存泄漏）
     std::mutex unloadMutex_;
@@ -1059,6 +1083,7 @@ private:
     std::atomic<int> uploadPending_{0};
     std::atomic<int> chunkGpuCount_{0};
     std::atomic<long long> emptyDropped_{0};   // 空网格直接丢弃的数量
+    std::atomic<long long> replacedUploads_{0}; // 去重时被新版本替换的次数
     std::atomic<long long> totalVertices_{0};
     std::atomic<long long> uploaded_{0};
     std::atomic<long long> skipped_{0};

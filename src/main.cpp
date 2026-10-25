@@ -572,7 +572,13 @@ int main(int argc, char** argv) {
         // 水平列都有方块算），实际地形有高低，R=12 实测 660 而上界是 882，
         // 等上界会一直等到超时。
         //
-        // 可靠判据：上传队列已清空 **且** GPU chunk 数连续若干次不再增长。
+        // 可靠判据：上传队列已清空 **且** 世界侧没有脏 chunk **且**
+        // GPU chunk 数连续若干次不再增长。
+        //
+        // 必须加「世界侧没有脏 chunk」：跨 chunk 剔除引入邻居标脏后，
+        // 一个 chunk 会被反复重建，工作线程在「刚处理完一批」与「又产出新一批」
+        // 之间存在短暂的队列空窗期。只看 uploadPending()==0 会在空窗期误判完成，
+        // 实测导致 2034 个有网格的 chunk 只上传了 1166 个就截图。
         const int expectUpper = renderCfg.expectedMeshedChunks();
         std::printf("[capture] 期望网格 chunk 数上界 = %d（每帧上传 %d 个）\n",
                     expectUpper, render::kUploadBudgetPerFrame);
@@ -580,14 +586,16 @@ int main(int argc, char** argv) {
         int stable = 0;
         int lastGpu = -1;
         int waited = 0;
-        for (int i = 0; i < 3000; ++i) {
+        for (int i = 0; i < 6000; ++i) {
             glfwPollEvents();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             renderer.setView(player.view());   // 同一个类型，无需转换
             waited = i;
 
             const int gpu = renderer.chunkGpuCount();
-            if (renderer.uploadPending() == 0 && gpu == lastGpu && gpu > 0) {
+            const int dirty = gameWorld.dirtyChunkCount();
+            if (renderer.uploadPending() == 0 && dirty == 0 &&
+                gpu == lastGpu && gpu > 0) {
                 if (++stable >= 30) break;     // 稳定 300ms 视为完成
             } else {
                 stable = 0;
@@ -595,12 +603,15 @@ int main(int argc, char** argv) {
             lastGpu = gpu;
 
             if (i % 50 == 0) {
-                std::printf("[capture] %5d ms  gpu=%d  pending=%d\n",
-                            i * 10, gpu, renderer.uploadPending());
+                std::printf("[capture] %5d ms  gpu=%d  pending=%d  dirty=%d\n",
+                            i * 10, gpu, renderer.uploadPending(), dirty);
             }
         }
-        std::printf("[capture] 等待结束: %d ms, 最终 gpu=%d（上界 %d）\n",
-                    waited * 10, renderer.chunkGpuCount(), expectUpper);
+        std::printf("[capture] 等待结束: %d ms, 最终 gpu=%d（上界 %d）"
+                    " 上传 %lld 次 替换 %lld 次 空丢弃 %lld 次\n",
+                    waited * 10, renderer.chunkGpuCount(), expectUpper,
+                    renderer.uploadedChunks(), renderer.replacedUploads(),
+                    renderer.emptyDropped());
         // 再多等几帧让画面稳定
         for (int i = 0; i < 20; ++i) {
             glfwPollEvents();
