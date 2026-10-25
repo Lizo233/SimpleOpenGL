@@ -18,6 +18,7 @@
 // 分帧完成避免主线程冻结。正常行走一次只需十几个，一帧内就够。
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -136,6 +137,17 @@ public:
 
         // 先把扫描列表准备好：为空或已走完时，按当前中心重建一份。
         // 必须在消费预算「之前」重建，否则第一帧会扫空列表、白等一帧。
+        //
+        // 顺序要求（用户指定）：按距离由近到远生成，R=0 → R=1 → R=2 …
+        // 也就是玩家脚下的 chunk 最先出现，然后一圈圈向外扩散。
+        //
+        // 原来的写法是 dy/dz/dx 三层循环，顺序是「先竖直到顶、再逐层」，
+        // 加上同层从角落 (-R,-R) 开始，看起来像随机顺序。
+        //
+        // 现在按三维距离平方 dx²+dy²+dz² 排序。为什么用距离平方而不是
+        // 单纯的「层」：竖直方向也是 |dy| ≤ R 的圆柱，
+        // 用真实三维距离才能保证「离玩家近的真的先生成」。
+        // 距离相同的用坐标做次级排序，保证顺序确定、可复现（便于自检）。
         if (scanIndex_ >= scanList_.size()) {
             scanList_.clear();
             scanIndex_ = 0;
@@ -151,6 +163,27 @@ public:
                     }
                 }
             }
+
+            // 按到玩家的三维距离平方升序排列。
+            // 中心按值捕获：排序期间 center_ 不该被改动，按值更安全，
+            // 也避免 lambda 里读成员造成意外依赖。
+            const world::ChunkPos c = center_;
+            std::stable_sort(scanList_.begin(), scanList_.end(),
+                             [c](const world::ChunkPos& a, const world::ChunkPos& b) {
+                                 const int ax = a.x - c.x;
+                                 const int ay = a.y - c.y;
+                                 const int az = a.z - c.z;
+                                 const int bx = b.x - c.x;
+                                 const int by = b.y - c.y;
+                                 const int bz = b.z - c.z;
+                                 const int da = ax * ax + ay * ay + az * az;
+                                 const int db = bx * bx + by * by + bz * bz;
+                                 if (da != db) return da < db;
+                                 // 同距离：按 (dy, dz, dx) 定序，保证可复现
+                                 if (ay != by) return ay < by;
+                                 if (az != bz) return az < bz;
+                                 return ax < bx;
+                             });
         }
 
         // 从断点继续消费预算（ensureChunk 幂等，重复访问已存在的 chunk 不会重建）
