@@ -9,6 +9,11 @@
 |---|---|
 | [docs/controls.md](docs/controls.md) | **键鼠操作说明** —— 所有按键、鼠标、模式切换、手感参数 |
 | [docs/gctl-reference.md](docs/gctl-reference.md) | **gctl 控制通道参考** —— Agent 用的全部命令与协议 |
+
+> `gctl` = `g`（game）+ `ctl`（control），即「游戏控制」。
+> 用 `ctl` 而非 `gc` 是为避开 garbage collection 的常见缩写；
+> `ctl` 后缀沿用 `systemctl` / `sysctl` 这类 Unix 控制命令的惯例。
+> 游戏侧服务端在 `src/gctl.h`，Agent 侧客户端在 `src/gctl_cli.cpp`。
 | 本文件 | 架构、实现细节、踩过的坑 |
 
 ## 架构

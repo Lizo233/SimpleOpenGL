@@ -1,5 +1,13 @@
 // gctl.h —— 游戏内运行时控制通道（Agent 操控接口）
 //
+// 命名：gctl = g（game）+ ctl（control），即「游戏控制」。
+//   - 用 ctl 而不是 gc，是为了避开 gc = garbage collection 这个常见缩写。
+//   - ctl 后缀沿用 systemctl / sysctl 这类 Unix 控制命令的惯例。
+//   - 取三个字母是为了让命令短到能随手敲（gctl state / gctl pick）。
+// 两端分工：
+//   - gctl::Server（本文件）  游戏侧服务端，负责收包 / 入队 / 回包
+//   - gctl.exe（gctl_cli.cpp）Agent 侧客户端，命令行工具
+//
 // 设计要点：
 //  1. 控制线程只做「收包 / 入队 / 回包」，绝不碰 OpenGL 或游戏状态。
 //  2. 所有会改状态或读画面的命令，都排进队列，由主线程在帧边界取出执行。

@@ -1,5 +1,11 @@
 # gctl 控制通道参考手册
 
+> **关于名字**：`gctl` = `g`（game）+ `ctl`（control），即「游戏控制」。
+> 用 `ctl` 而非 `gc` 是为了避开 `gc` = garbage collection 这个常见缩写；
+> `ctl` 后缀沿用 `systemctl` / `sysctl` 这类 Unix 控制命令的惯例。
+> 两端分工：`gctl::Server`（`src/gctl.h`）是游戏侧服务端，
+> `gctl.exe`（`src/gctl_cli.cpp`）是 Agent 侧客户端。
+
 Agent 在**运行时**操控游戏的完整接口。所有命令都经过实测（`[实测]` 标注），
 版本对应仓库提交 `58eaad8`。
 
