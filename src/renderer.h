@@ -212,9 +212,14 @@ using ViewParams = view::Params;
 // 渲染器只负责「把这些数字画出来」，不负责取数。
 // 数据由主线程填好（它才认识 Player / World / RenderConfig），
 // 渲染线程只读。这样 HUD 不引入 Player -> Renderer 的反向依赖。
+//
+// 注意：显示开关**不在**这个结构里。
+// 它曾经是 HudState::enabled，但那样每帧 setHudState 会整体覆盖，
+// 主线程必须「先读 hudEnabled() 再写回」才不会把开关重置——
+// 这不是原子的，toggleHud 恰好落在两步之间就会被覆盖丢失，
+// 而且任何新增的 setHudState 调用点忘记读回就会让 HUD 关不掉。
+// 现在开关独立成 Renderer::hudVisible_，数据与配置分离，没有这个陷阱。
 struct HudState {
-    bool  enabled = true;
-
     // 性能
     float fps = 0.0f;
     long long frame = 0;
@@ -709,13 +714,15 @@ private:
     // 布局是「左上角状态面板 + 中央准星 + 底部提示」。
     // 所有坐标按像素算，再按窗口高度做缩放，保证 1080p 和 720p 观感一致。
     void drawHud(int fbw, int fbh) {
-        // 加锁拷一份快照：主线程会持续 setHudState，渲染线程不能直接读成员
+        // 开关是独立成员，先读（无锁，atomic）
+        if (!hudVisible_.load(std::memory_order_relaxed)) return;
+
+        // 加锁拷一份数据快照：主线程会持续 setHudState，渲染线程不能直接读成员
         HudState st;
         {
             std::lock_guard<std::mutex> lk(hudMutex_);
             st = hudState_;
         }
-        if (!st.enabled) return;
 
         hud::Builder b;
 
@@ -830,20 +837,14 @@ public:
         hudState_ = s;
     }
 
-    // 主线程调用：HUD 显示开关
+    // 主线程调用：HUD 显示开关（独立于 HudState，setHudState 不会覆盖它）
     bool toggleHud() {
-        std::lock_guard<std::mutex> lk(hudMutex_);
-        hudState_.enabled = !hudState_.enabled;
-        return hudState_.enabled;
+        const bool v = !hudVisible_.load(std::memory_order_relaxed);
+        hudVisible_.store(v, std::memory_order_relaxed);
+        return v;
     }
-    bool hudEnabled() const {
-        std::lock_guard<std::mutex> lk(hudMutex_);
-        return hudState_.enabled;
-    }
-    void setHudEnabled(bool v) {
-        std::lock_guard<std::mutex> lk(hudMutex_);
-        hudState_.enabled = v;
-    }
+    bool hudEnabled() const { return hudVisible_.load(std::memory_order_relaxed); }
+    void setHudEnabled(bool v) { hudVisible_.store(v, std::memory_order_relaxed); }
 
 private:
 
@@ -1287,6 +1288,9 @@ private:
     hud::Renderer hudRenderer_;
     mutable std::mutex hudMutex_;
     HudState hudState_;
+    // 显示开关：独立于 hudState_，setHudState 不会覆盖它。
+    // 用 atomic 而不是放进 mutex，是因为它只需要单次读/写，没有复合操作。
+    std::atomic<bool> hudVisible_{true};
     std::atomic<long long> totalVertices_{0};
     std::atomic<long long> uploaded_{0};
     std::atomic<long long> skipped_{0};
