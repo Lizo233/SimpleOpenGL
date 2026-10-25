@@ -110,19 +110,14 @@ public:
         if (in.fast) speed *= 3.0f;
 
         // ---- 飞行模式：无碰撞、无重力 ----
-        // 直接沿视线方向自由移动（含俯仰），可以穿过方块，方便观察世界。
+        // 轴分离：WASD 只走水平（按 yaw，不受俯仰影响），
+        //         Space/Shift 只走竖直。两者互不干扰。
+        // 这样飞行和行走的水平手感完全一致，抬头低头不会改变前进方向。
         if (flyMode_) {
-            // 视线方向（含俯仰），与射线方向同一公式，保证「看哪飞哪」
-            const glm::vec3 look = world::forwardFromAngles(yaw_, pitch_);
-            // 水平前后用 yaw 投影（保持贴地平飞手感），上下用 up
             glm::vec3 move(0.0f);
             move += fwd * in.forward * speed;
             move += right * in.right * speed;
-            move += glm::vec3(0.0f, in.up * speed, 0.0f);
-            // 若只按前后且看向上下，允许沿视线飞（更符合直觉）
-            if (in.forward != 0.0f && in.up == 0.0f) {
-                move.y += look.y * in.forward * speed;
-            }
+            move.y += in.up * speed;          // Space/Shift 的竖直分量
 
             pos_ += move * step;
             vel_ = glm::vec3(0.0f);

@@ -174,6 +174,23 @@ int main(int argc, char** argv) {
 
         std::string body = kvToJson(kvOnly);
 
+        // fly 支持裸词 on/off：gctl fly on  =>  {"on":1}
+        // speed 支持裸词 up/down/reset：gctl speed up => {"up":1}
+        // 裸词不含 '='，不会被 kvOnly 收集，所以这里单独处理。
+        // 不处理的话 "gctl fly on" 会发出没有 on 参数的请求，服务端按「切换」处理，
+        // 结果是「想开启却切换掉了」——文档写的是 fly on，行为必须一致。
+        if (kvOnly.empty() && positional.size() >= 2) {
+            const std::string& a = positional[1];
+            if (verb == "fly") {
+                if (a == "on" || a == "1" || a == "true")        body = "\"on\":1";
+                else if (a == "off" || a == "0" || a == "false") body = "\"on\":0";
+            } else if (verb == "speed") {
+                if (a == "up" || a == "inc")         body = "\"up\":1";
+                else if (a == "down" || a == "dec")  body = "\"down\":1";
+                else if (a == "reset" || a == "0")   body = "\"reset\":1";
+            }
+        }
+
         // capture 的路径是位置参数：capture shots/a.png
         if (verb == "capture" && kvOnly.empty() && positional.size() >= 2) {
             body = "\"path\":\"" + jsonEscape(positional[1]) + "\"";

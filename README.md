@@ -3,6 +3,14 @@
 从 `OpenMinecraft` 仓库抽取第三方依赖搭成的 OpenGL 程序。核心设计是**渲染独占一个线程**，
 主线程只处理窗口消息与 Agent 控制命令，因此拖拽窗口时渲染完全不受影响。
 
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/controls.md](docs/controls.md) | **键鼠操作说明** —— 所有按键、鼠标、模式切换、手感参数 |
+| [docs/gctl-reference.md](docs/gctl-reference.md) | **gctl 控制通道参考** —— Agent 用的全部命令与协议 |
+| 本文件 | 架构、实现细节、踩过的坑 |
+
 ## 架构
 
 ```

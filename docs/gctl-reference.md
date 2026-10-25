@@ -257,15 +257,17 @@ gctl fly off        # 关闭（恢复重力与碰撞）
 gctl fly            # 不传参数则切换
 ```
 
+`on` / `off` 也可写成 `on=1` / `on=0`，效果相同。
+
 **飞行模式无碰撞箱**：不受重力、不撞方块。切换时无论开关都会清零竖直速度。
 
 #### `speed` — 速度倍率（等价于 - / = / 0 键）
 
 ```powershell
 gctl speed              # 只查询
-gctl speed up=1         # 等价按一次 =  （×2）
-gctl speed down=1       # 等价按一次 -  （×0.5）
-gctl speed reset=1      # 等价按一次 0  （恢复默认）
+gctl speed up           # 等价按一次 =  （×2），也可写 up=1
+gctl speed down         # 等价按一次 -  （×0.5），也可写 down=1
+gctl speed reset        # 等价按一次 0  （恢复默认），也可写 reset=1
 ```
 
 倍率范围 `[0.125, 32]`（钳制）。响应：
@@ -275,6 +277,10 @@ gctl speed reset=1      # 等价按一次 0  （恢复默认）
 ```
 
 真机上这三个键都用**按下沿**检测，按住不放只生效一次。
+
+> 裸词（`on` / `off` / `up` / `down` / `reset`）由客户端特判翻译成 JSON 参数。
+> 客户端只自动收集 `k=v` 形式，裸词不会进 JSON —— 早期版本因此出现
+> 「`gctl fly on` 实际是切换」的问题，现已修正。
 
 ---
 

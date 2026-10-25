@@ -250,6 +250,43 @@ static void testFlyNoCollision() {
         std::printf("  埋在方块里按上升 1 秒 -> y=%.3f（应能升出来）\n", p.pos().y);
         check(p.pos().y > 1.5f, "飞行模式应能从方块里升起（无碰撞）");
     }
+
+    // 飞行模式下 WASD 只走水平：抬头 45° 按 W，高度不应变化
+    {
+        world::World w2; makeGround(w2, 64);
+        game::Player p;
+        p.spawn(0.0f, 10.0f, 0.0f);
+        p.setFlyMode(true);
+
+        // 抬头 45 度（lookDy 负值 = 抬头）
+        game::PlayerInput look; look.lookDy = -375.0f;   // pitch +45
+        p.update(look, 0.0f, w2);
+        std::printf("  抬头到 pitch=%.0f 度\n", p.pitch());
+
+        const float y0 = p.pos().y;
+        game::PlayerInput in; in.forward = 1.0f;
+        run(p, w2, in, 1.0f);
+        std::printf("  抬头时按 W 1 秒 -> y=%.3f（应保持 %.3f 不变）, z=%.3f\n",
+                    p.pos().y, y0, p.pos().z);
+        check(near(p.pos().y, y0, 0.01f), "抬头时按 W 不应改变高度（WASD 只走水平）");
+        check(p.pos().z < -2.5f, "水平位移应正常");
+    }
+
+    // 飞行模式下 Space/Shift 只走竖直：不应产生水平位移
+    {
+        world::World w2; makeGround(w2, 64);
+        game::Player p;
+        p.spawn(0.0f, 10.0f, 0.0f);
+        p.setFlyMode(true);
+
+        game::PlayerInput in; in.up = 1.0f;
+        run(p, w2, in, 1.0f);
+        std::printf("  只按 Space 1 秒 -> y=%.3f, x=%.3f z=%.3f（水平应不动）\n",
+                    p.pos().y, p.pos().x, p.pos().z);
+        check(p.pos().y > 12.0f, "Space 应上升");
+        check(near(p.pos().x, 0.0f, 0.01f) && near(p.pos().z, 0.0f, 0.01f),
+              "Space 不应产生水平位移");
+    }
 }
 
 // 5c. 速度倍率（- / = / 0）
