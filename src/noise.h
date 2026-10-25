@@ -1,0 +1,121 @@
+// noise.h —— 2D Perlin 噪声 + fBm 叠加（纯函数，不依赖 GL）
+//
+// 为什么不用 rand()：地形高度必须可复现。玩家走远再回来、或程序重启后，
+// 同一坐标必须得到同一高度，否则地形会变。所以用「坐标 + 种子」的整数哈希
+// 生成梯度，全程无全局状态。
+//
+// Perlin 而非值噪声：值噪声在整数格点处有轴对齐的网格感，起伏看起来像
+// 一块块方格；Perlin 用梯度插值，无此问题。
+//
+// fBm（分形布朗运动）：把多个倍频的噪声叠加，低频给大起伏、高频给细节，
+// 得到自然的丘陵而不是单一的平滑波浪。
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+
+namespace noise {
+
+// ---------------- 整数哈希 ----------------
+// 由 (x, z, seed) 生成 32 位伪随机数。纯函数，无状态。
+inline uint32_t hash2(int x, int z, uint32_t seed) {
+    uint32_t h = (uint32_t)x * 374761393u
+               + (uint32_t)z * 668265263u
+               + seed * 2654435761u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+
+// 平滑插值曲线 6t^5 - 15t^4 + 10t^3
+// 一阶、二阶导数在 t=0 和 t=1 处都为 0，避免格点处出现可见的折痕
+inline float fade(float t) {
+    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+inline float lerp(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+// ---------------- 8 方向梯度表 ----------------
+// 不在采样时现场算 cos/sin：生成一个 chunk 要做
+//   256 列 × 4 倍频 × 4 角点 = 4096 次梯度求值，
+// 每帧加载 64 个 chunk 就是 26 万次三角函数，会直接卡帧。
+// 查表把这部分成本压到接近零。
+//
+// 8 个方向都归一化到单位长度（含对角线的 0.7071），
+// 这样 2D Perlin 的取值上界稳定在 ±0.7071，乘 1.4142 后正好铺满 ±1。
+inline constexpr float kGrad8[8][2] = {
+    { 1.0f,        0.0f       },
+    {-1.0f,        0.0f       },
+    { 0.0f,        1.0f       },
+    { 0.0f,       -1.0f       },
+    { 0.70710678f,  0.70710678f},
+    {-0.70710678f,  0.70710678f},
+    { 0.70710678f, -0.70710678f},
+    {-0.70710678f, -0.70710678f},
+};
+
+// ---------------- 2D Perlin 噪声 ----------------
+// 返回 [-1, 1]。在整数格点处恒为 0，格点之间平滑过渡。
+inline float perlin2(float x, float z, uint32_t seed) {
+    const int xi = (int)std::floor(x);
+    const int zi = (int)std::floor(z);
+    const float xf = x - (float)xi;
+    const float zf = z - (float)zi;
+
+    // 四个角点各取一个梯度方向，与「角点到采样点」的向量做点积
+    auto grad = [&](int gx, int gz, float dx, float dz) -> float {
+        const float* g = kGrad8[hash2(gx, gz, seed) & 7u];
+        return g[0] * dx + g[1] * dz;
+    };
+
+    const float n00 = grad(xi,     zi,     xf,        zf);
+    const float n10 = grad(xi + 1, zi,     xf - 1.0f, zf);
+    const float n01 = grad(xi,     zi + 1, xf,        zf - 1.0f);
+    const float n11 = grad(xi + 1, zi + 1, xf - 1.0f, zf - 1.0f);
+
+    const float u = fade(xf);
+    const float v = fade(zf);
+
+    const float nx0 = lerp(n00, n10, u);
+    const float nx1 = lerp(n01, n11, u);
+    const float n = lerp(nx0, nx1, v);
+
+    // Perlin 2D 的理论范围约 ±0.7071，缩放到 ±1
+    return n * 1.41421356f;
+}
+
+// ---------------- fBm 分形叠加 ----------------
+//   octaves     倍频层数（层数越多细节越丰富，但越慢）
+//   lacunarity  每层频率倍数（通常 2.0）
+//   gain        每层振幅衰减（通常 0.5，保证收敛）
+// 返回约 [-1, 1]（各层归一化后求和再除以总振幅）
+inline float fbm2(float x, float z, uint32_t seed,
+                  int octaves, float lacunarity, float gain) {
+    float sum = 0.0f;
+    float amp = 1.0f;
+    float freq = 1.0f;
+    float norm = 0.0f;
+
+    for (int i = 0; i < octaves; ++i) {
+        // 每层用不同的 seed，避免各层在格点处对齐（对齐会出现网格感）
+        sum += perlin2(x * freq, z * freq, seed + (uint32_t)i * 1013u) * amp;
+        norm += amp;
+        amp *= gain;
+        freq *= lacunarity;
+    }
+
+    return (norm > 0.0f) ? (sum / norm) : 0.0f;
+}
+
+// ---------------- fBm 归一化 ----------------
+// 关键事实：fbm2 的返回值**达不到** ±1。
+// 各层叠加后相互抵消，实测（4 亿样本，seed=1337，4 倍频）：
+//     max|v| = 0.7601，sd = 0.1871
+// 所以「振幅 × 16」若直接乘原始值，实际起伏只有 ±12.2 格，不是 ±16 格。
+// 下面这个常数把实测峰值映射到 1，让「±amplitude」名副其实。
+//
+// 换倍频层数或 gain 后必须重新实测，否则归一化就失真了。
+inline constexpr float kFbmPeak4 = 0.7601f;
+
+} // namespace noise

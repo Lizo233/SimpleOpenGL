@@ -30,11 +30,8 @@
 
 namespace game {
 
-// 地表参数（与 main 里的地形配置保持一致，由调用方传入）
-struct TerrainConfig {
-    int groundY = 0;    // 地表顶面高度（方块占 y-1 那一层）
-    int depth = 4;      // 地表下方实心层数
-};
+// 地表参数由 terrain::Config 定义（terrain.h），这里不再重复定义。
+// 加载器只负责「哪些 chunk 该存在」，地形长什么样是 terrain 的事。
 
 // 加载统计
 struct LoaderStats {
@@ -98,7 +95,7 @@ public:
     //   onUnload：通知外部（通常是 Renderer）释放该 chunk 的 GPU 资源
     //   onLoad  ：通知外部该 chunk 重新加载了（需清除「已卸载」标记）
     void update(const world::ChunkPos& playerChunk, world::World& world,
-                const TerrainConfig& cfg,
+                const terrain::Config& cfg,
                 const std::function<void(const world::ChunkPos&)>& onUnload = {},
                 const std::function<void(const world::ChunkPos&)>& onLoad = {}) {
         // 玩家没换 chunk、也不需要重新同步、且没有未完成的加载：直接返回。
@@ -160,7 +157,7 @@ public:
         while (budget > 0 && scanIndex_ < scanList_.size()) {
             const world::ChunkPos p = scanList_[scanIndex_++];
             bool created = false;
-            world.ensureChunk(p, cfg.groundY, cfg.depth, &created);
+            world.ensureChunk(p, cfg, &created);
             if (onLoad) onLoad(p);
             if (created) { ++n; --budget; }
         }

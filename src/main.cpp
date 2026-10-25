@@ -279,14 +279,15 @@ int main(int argc, char** argv) {
 
     // ---------------- 世界（Chunk 系统） ----------------
     world::World gameWorld;
-    // 地表下方 4 层实心：只有 1 层时挖穿会直接看到天空
-    constexpr int kGroundDepth = 4;
-    constexpr int kGroundY = (int)terrain::kGroundY;
 
-    // 地形配置：平坦地面，地表顶面在 kGroundY，向下 kGroundDepth 层实心
-    game::TerrainConfig terrainCfg;
-    terrainCfg.groundY = kGroundY;
-    terrainCfg.depth = kGroundDepth;
+    // 地形配置：噪声起伏，基线 kSeaLevel，上下各 amplitude 格。
+    // 所有地形形状都由这一个结构决定（见 terrain.h）。
+    terrain::Config terrainCfg;
+    terrainCfg.baseHeight = terrain::kSeaLevel;   // 64
+    terrainCfg.amplitude  = 16;                   // 地表 [48, 80]
+    terrainCfg.scale      = 128.0f;               // 密度
+    terrainCfg.seed       = 1337u;
+    terrainCfg.depth      = 4;                    // 地表下方实心层数
 
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
@@ -314,8 +315,12 @@ int main(int argc, char** argv) {
     inputCtl.attach(window);
 
     // ---------------- 玩家 ----------------
+    // 出生在地形表面上：按 (0,0) 列的实际高度放置，否则可能卡在地里或悬空。
     game::Player player;
-    player.spawn(0.0f, terrain::kGroundY, 0.0f);
+    {
+        const int spawnH = terrain::heightAt(0, 0, terrainCfg);
+        player.spawn(0.0f, (float)spawnH, 0.0f);
+    }
 
     // 出生点周围加载。加载受每帧预算限制，这里循环到加载完成为止
     // （启动时一次性铺满，避免第一帧画面空白）。
@@ -334,8 +339,11 @@ int main(int argc, char** argv) {
              << gameWorld.solidCount() << " 个实心方块, 空 chunk "
              << gameWorld.emptyChunkCount() << " 个（圆柱 R="
              << renderCfg.renderDistance << "，加载半径 "
-             << renderCfg.loadRadiusBlocks << " 格，地表下 "
-             << kGroundDepth << " 层）";
+             << renderCfg.loadRadiusBlocks << " 格，地表基线 "
+             << terrainCfg.baseHeight << " ± " << terrainCfg.amplitude
+             << " 格，密度 " << (int)terrainCfg.scale << "，种子 "
+             << terrainCfg.seed << "，地表下 "
+             << terrainCfg.depth << " 层）";
 
     // ---------------- 命令处理器 ----------------
     // 把命令分发与实现从 main 里抽出来，main 只负责编排
@@ -347,9 +355,12 @@ int main(int argc, char** argv) {
     // 而不是另起一套只画调试立方体的平行代码——那样验证的是「GL 能用」，
     // 不是「游戏画面对不对」。
     if (captureMode) {
-        // 固定到俯视地面的视角：看得见草地方块、天空、地平线
+        // 固定到俯视地面的视角：看得见草地方块、天空、地平线。
+        // 相机高度必须相对「地形实际高度」定位，不能写死：
+        // 地形基线从 0 提到 64 后，旧的固定 y=6 会埋在地底，只能拍到天空。
         game::PlayerInput idle;
-        player.setPose(true, 0.0f, true, 6.0f, true, 10.0f);
+        const int capH = terrain::heightAt(0, 0, terrainCfg);
+        player.setPose(true, 0.0f, true, (float)(capH + 6), true, 10.0f);
         player.setLook(true, 0.0f, true, -25.0f, false, 0.0f);
         player.setFlyMode(true);   // 悬空不动，避免重力把相机拉走
 

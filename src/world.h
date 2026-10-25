@@ -27,6 +27,7 @@
 
 #include "chunk.h"
 #include "chunkmesh.h"
+#include "terrain.h"
 
 namespace world {
 
@@ -59,27 +60,39 @@ public:
     World& operator=(const World&) = delete;
 
     // ---------------- 单 chunk 地形生成 ----------------
-    // 无限平坦地形：地表顶面固定在 groundY，向下 depth 层实心。
+    // 噪声地形：每列的高度由 terrain::heightAt 按世界坐标算出，
+    // 地表顶面在 h，向下 depth 层实心（h 本身是空气，h-1 是草方块）。
     // 只填充这个 chunk 自己范围内的方块，不涉及邻居（符合「Chunk 只管 Chunk」）。
     //
-    // 竖直方向约定：地表方块占 y = groundY-1 那一层（即 chunk cy 由坐标决定）。
-    // 对 11×11×11 加载来说，只有 cy 落在 [groundY-depth, groundY-1] 范围内的
-    // chunk 才有内容，其余是纯空气（保留 blocks 空间但不绘制）。
-    void generateChunkTerrain(Chunk& chunk, int groundY, int depth) {
+    // 高度必须按「世界坐标」算而不是「chunk 内坐标」：相邻 chunk 的边缘列
+    // 只有用同一个世界坐标才能得到同一个高度，否则接缝处会错开一格。
+    //
+    // 性能：高度计算提到 ly 循环外，每列只算一次（每 chunk 256 次），
+    // 而不是每个方块算一次（4096 次）。
+    void generateChunkTerrain(Chunk& chunk, const terrain::Config& cfg) {
         const int baseX = chunk.pos.x * kChunkSize;
         const int baseY = chunk.pos.y * kChunkSize;
         const int baseZ = chunk.pos.z * kChunkSize;
 
         for (int lx = 0; lx < kChunkSize; ++lx) {
+            const int wx = baseX + lx;
             for (int lz = 0; lz < kChunkSize; ++lz) {
-                for (int ly = 0; ly < kChunkSize; ++ly) {
+                const int wz = baseZ + lz;
+
+                // 该列地表顶面（世界 y）。实心方块占 [h-depth, h)
+                const int h = terrain::heightAt(wx, wz, cfg);
+
+                // 转成 chunk 内的 ly 区间，并裁剪到这个 chunk 的竖直范围
+                int ly0 = h - cfg.depth - baseY;
+                int ly1 = h - baseY;          // 开区间
+                if (ly0 < 0) ly0 = 0;
+                if (ly1 > kChunkSize) ly1 = kChunkSize;
+
+                for (int ly = ly0; ly < ly1; ++ly) {
                     const int wy = baseY + ly;
-                    if (wy < groundY - depth || wy >= groundY) {
-                        continue;   // 这一列不在实心范围内，留空气
-                    }
                     // 最顶层是草，其余是泥土
                     chunk.set(lx, ly, lz,
-                              (wy == groundY - 1) ? kBlockGrass : kBlockDirt);
+                              (wy == h - 1) ? kBlockGrass : kBlockDirt);
                 }
             }
         }
@@ -87,7 +100,7 @@ public:
 
     // 确保某 chunk 存在；不存在则创建并生成地形（幂等）。
     // 返回该 chunk，以及「是否本次新建」。
-    std::shared_ptr<Chunk> ensureChunk(const ChunkPos& p, int groundY, int depth,
+    std::shared_ptr<Chunk> ensureChunk(const ChunkPos& p, const terrain::Config& cfg,
                                        bool* created = nullptr) {
         std::lock_guard<std::mutex> lk(chunkMutex_);
         auto it = chunks_.find(p);
@@ -98,7 +111,7 @@ public:
 
         auto c = std::make_shared<Chunk>();
         c->pos = p;
-        generateChunkTerrain(*c, groundY, depth);
+        generateChunkTerrain(*c, cfg);
         auto sp = c;
         chunks_.emplace(p, sp);
         if (created) *created = true;

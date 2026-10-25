@@ -23,10 +23,14 @@ static void check(bool cond, const char* what) {
     }
 }
 
-static game::TerrainConfig makeCfg() {
-    game::TerrainConfig c;
-    c.groundY = 0;    // 地表顶面 y=0，方块占 y=-1
-    c.depth = 4;      // y=-4..-1 实心
+// 自检用平坦地形：amplitude=0 时 heightAt 恒等于 baseHeight，
+// 语义与原来的「groundY=0，实心 y=-4..-1」完全一致，
+// 这样下面所有期望值（1024 个方块、顶层是草等）都仍然成立。
+static terrain::Config makeCfg() {
+    terrain::Config c;
+    c.baseHeight = 0;   // 地表顶面 y=0，方块占 y=-1
+    c.amplitude  = 0;   // 平坦：不起伏
+    c.depth      = 4;   // y=-4..-1 实心
     return c;
 }
 
@@ -150,10 +154,10 @@ static void testRenderConfig() {
 static void testChunkTerrain() {
     std::printf("[test] 单 chunk 地形生成\n");
     world::World w;
-    const game::TerrainConfig cfg = makeCfg();
+    const terrain::Config cfg = makeCfg();
 
     const world::ChunkPos groundChunk{ 0, -1, 0 };
-    auto chunk = w.ensureChunk(groundChunk, cfg.groundY, cfg.depth);
+    auto chunk = w.ensureChunk(groundChunk, cfg);
     check(chunk != nullptr, "应创建成功");
 
     int solid = chunk->solidCount.load();
@@ -168,9 +172,9 @@ static void testChunkTerrain() {
 static void testEmptyChunk() {
     std::printf("[test] 空 chunk\n");
     world::World w;
-    const game::TerrainConfig cfg = makeCfg();
+    const terrain::Config cfg = makeCfg();
 
-    auto high = w.ensureChunk({ 0, 3, 0 }, cfg.groundY, cfg.depth);
+    auto high = w.ensureChunk({ 0, 3, 0 }, cfg);
     check(high != nullptr, "空 chunk 也应存在（保留空间）");
     check(high->solidCount.load() == 0, "高空 chunk 应无方块");
     check(w.emptyChunkCount() == 1, "空 chunk 计数应为 1");
@@ -180,7 +184,7 @@ static void testEmptyChunk() {
 static void testLoadUnload() {
     std::printf("[test] 移动加载与迟滞带\n");
     world::World w;
-    const game::TerrainConfig cfg = makeCfg();
+    const terrain::Config cfg = makeCfg();
     game::WorldLoader loader;
 
     render::RenderConfig rc;   // R=5
@@ -227,7 +231,7 @@ static void testLoadUnload() {
 static void testNoLeak() {
     std::printf("[test] 走远再回来（无泄漏）\n");
     world::World w;
-    const game::TerrainConfig cfg = makeCfg();
+    const terrain::Config cfg = makeCfg();
     game::WorldLoader loader;
     render::RenderConfig rc;
     loader.setConfig(rc);
@@ -269,9 +273,9 @@ static void testNoLeak() {
 static void testRemovedFlag() {
     std::printf("[test] 卸载标记\n");
     world::World w;
-    const game::TerrainConfig cfg = makeCfg();
+    const terrain::Config cfg = makeCfg();
 
-    auto c = w.ensureChunk({ 0, -1, 0 }, cfg.groundY, cfg.depth);
+    auto c = w.ensureChunk({ 0, -1, 0 }, cfg);
     check(!c->removed.load(), "新建时 removed 应为 false");
 
     check(w.removeChunk({ 0, -1, 0 }), "卸载应返回 true");
