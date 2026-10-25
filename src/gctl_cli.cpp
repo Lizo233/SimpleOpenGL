@@ -184,6 +184,9 @@ int main(int argc, char** argv) {
             if (verb == "fly") {
                 if (a == "on" || a == "1" || a == "true")        body = "\"on\":1";
                 else if (a == "off" || a == "0" || a == "false") body = "\"on\":0";
+            } else if (verb == "debugcube") {
+                if (a == "on" || a == "1" || a == "true")        body = "\"on\":1";
+                else if (a == "off" || a == "0" || a == "false") body = "\"on\":0";
             } else if (verb == "speed") {
                 if (a == "up" || a == "inc")         body = "\"up\":1";
                 else if (a == "down" || a == "dec")  body = "\"down\":1";

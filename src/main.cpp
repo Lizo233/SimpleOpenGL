@@ -391,6 +391,10 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--side") == 0) {
             captureMode = true;
             captureSide = true;
+        } else if (std::strcmp(argv[i], "--cube") == 0 && i + 1 < argc) {
+            // --cube on|off：调试立方体显示开关（等价 gctl debugcube on|off）
+            const char* a = argv[++i];
+            debugcube::setEnabled(std::strcmp(a, "off") != 0 && std::strcmp(a, "0") != 0);
         } else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             autoExitSeconds = std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {

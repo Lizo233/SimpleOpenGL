@@ -415,6 +415,21 @@ gctl spin angle=45      # 直接跳到指定角度
 
 只影响画面中央那个六色立方体（调试参照物），与地形无关。
 
+#### `debugcube` — 调试立方体显示开关
+
+```powershell
+gctl debugcube          # 不传参数则切换
+gctl debugcube on       # 显示（默认就是开）
+gctl debugcube off      # 隐藏，省掉一次 draw call
+```
+
+`on` / `off` 也可写成 `on=1` / `on=0`。当前状态可在 `gctl state` 的
+`debugcube` 字段看到。
+
+> 地形填实到 y=0 后，立方体默认位置 `(0, 0, -7)` 埋在地下、玩家又出生在
+> y≈64，正常游玩看不见它。默认仍为开启（它是排查渲染管线问题最直接的
+> 参照物——六种颜色能一眼看出某个面或某个轴出了问题），不需要时关掉即可。
+
 #### `renderdist` — 区块渲染距离
 
 ```powershell
@@ -590,6 +605,7 @@ gctl capture shots/pose_b.png
 | `getblock` | `x` `y` `z` | 否 |
 | `capture` | 位置参数 `path` | **是** |
 | `spin` | `speed` / `angle` | 否 |
+| `debugcube` | `on`（可省略=切换） | 否 |
 | `renderdist` | `dist`（可省略=查询） | 否 |
 | `chunks` | — | 否 |
 | `quit` | — | 否 |

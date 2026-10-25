@@ -493,7 +493,8 @@ gctl speed up=1     # 速度 ×2（等价按 =）
 gctl speed down=1   # 速度 ×0.5（等价按 -）
 gctl speed reset=1  # 恢复默认（等价按 0）
 gctl jump           # 请求一次跳跃
-gctl state          # 返回 vy / onGround / fly / eyeY
+gctl debugcube off  # 隐藏调试立方体（默认开，省一次 draw call）
+gctl state          # 返回 vy / onGround / fly / eyeY / debugcube
 ```
 
 ### 实测 `[实测]`

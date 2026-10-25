@@ -105,6 +105,7 @@ public:
         if (cmd.verb == "place")       return cmdPlace(raw, id);
         if (cmd.verb == "fly")         return cmdFly(raw, id);
         if (cmd.verb == "jump")        return cmdJump(id);
+        if (cmd.verb == "debugcube")   return cmdDebugCube(raw, id);
         if (cmd.verb == "speed")       return cmdSpeed(raw, id);
         if (cmd.verb == "renderdist")  return cmdRenderDist(raw, id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
@@ -153,7 +154,7 @@ private:
         std::snprintf(perf, sizeof(perf),
                       "\"fps\":%.2f,\"frame\":%lld,\"angle\":%.2f,\"speed\":%.2f,"
                       "\"mainLoops\":%lld,\"moveSpeed\":%.2f,\"speedScale\":%.4f,"
-                      "\"effectiveSpeed\":%.3f,"
+                      "\"effectiveSpeed\":%.3f,\"debugcube\":%s,"
                       "\"input\":{\"fwd\":%d,\"back\":%d,\"left\":%d,\"right\":%d,"
                       "\"up\":%d,\"down\":%d,\"fast\":%d,\"captured\":%d}",
                       (double)renderer_.fps(), renderer_.frame(),
@@ -161,6 +162,7 @@ private:
                       mainLoopCount_, (double)player_.moveSpeed(),
                       (double)player_.speedScale(),
                       (double)player_.effectiveSpeed(),
+                      debugcube::enabled() ? "true" : "false",
                       ist.forward ? 1 : 0, ist.back ? 1 : 0,
                       ist.left ? 1 : 0, ist.right ? 1 : 0,
                       ist.up ? 1 : 0, ist.down ? 1 : 0, ist.fast ? 1 : 0,
@@ -403,6 +405,21 @@ private:
         player_.setFlyMode(on);
         return "{\"ok\":true,\"id\":" + std::to_string(id) +
                ",\"fly\":" + (on ? "true" : "false") + "}";
+    }
+
+    // ---------------- debugcube：调试立方体显示开关 ----------------
+    // on=1 开，on=0 关，不传则切换。默认开（见 debugcube.h）。
+    std::string cmdDebugCube(const std::string& raw, long long id) {
+        double v = 0.0;
+        bool on;
+        if (jsonFindNumber(raw, "on", v)) {
+            on = (v != 0.0);
+            debugcube::setEnabled(on);
+        } else {
+            on = debugcube::toggle();
+        }
+        return "{\"ok\":true,\"id\":" + std::to_string(id) +
+               ",\"debugcube\":" + (on ? "true" : "false") + "}";
     }
 
     // ---------------- jump：请求一次跳跃 ----------------

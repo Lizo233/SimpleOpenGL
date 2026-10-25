@@ -13,6 +13,19 @@
 
 namespace debugcube {
 
+// ---------------- 显示开关 ----------------
+// 默认开启（用户指定）。可用 `gctl debugcube on|off` 或 `gctl debugcube` 切换。
+//
+// 为什么需要开关：地形填实到 y=0 后，立方体原本的位置 (0,0,-7) 埋在地下、
+// 而玩家出生在 y≈64，正常游玩时根本看不见它，却每帧仍在画一次 draw call。
+// 需要时开、不需要时关，比直接删掉更灵活——它仍是排查渲染管线问题的
+// 最直接参照物（六种颜色能一眼看出某个面/某个轴出了问题）。
+inline bool g_enabled = true;
+
+inline bool enabled() { return g_enabled; }
+inline void setEnabled(bool v) { g_enabled = v; }
+inline bool toggle() { g_enabled = !g_enabled; return g_enabled; }
+
 // 顶点数：6 面 × 2 三角 × 3 顶点 = 36。
 // 供 glDrawArrays 使用，避免在渲染器里写死数字。
 inline constexpr int kVertexCount = 36;

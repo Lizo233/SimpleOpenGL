@@ -631,16 +631,18 @@ private:
         // 画所有 chunk（纹理数组着色器；顶点已是世界坐标，用单位矩阵）
         drawChunks(view, projection, cam.eye, fogColor, cfg);
 
-        // 再画调试立方体（顶点色着色器）
-        glUseProgram(program_);
-        glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
-        glUniform1f(uFogStart_, cfg.fogStart);
-        glUniform1f(uFogEnd_, cfg.fogEnd);
-        glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
-        glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
-        glBindVertexArray(vao_);
-        glDrawArrays(GL_TRIANGLES, 0, debugcube::kVertexCount);   // 不写死 36
-        glBindVertexArray(0);
+        // 再画调试立方体（顶点色着色器）。可用 gctl debugcube off 关闭。
+        if (debugcube::enabled()) {
+            glUseProgram(program_);
+            glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
+            glUniform1f(uFogStart_, cfg.fogStart);
+            glUniform1f(uFogEnd_, cfg.fogEnd);
+            glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
+            glUniformMatrix4fv(uModel_, 1, GL_FALSE, glm::value_ptr(model));
+            glBindVertexArray(vao_);
+            glDrawArrays(GL_TRIANGLES, 0, debugcube::kVertexCount);   // 不写死 36
+            glBindVertexArray(0);
+        }
 
         // 截图必须在 SwapBuffers 之前回读，否则读到已交换的后备缓冲
         processCaptures(fbw, fbh);
