@@ -77,17 +77,31 @@ static void testLoadRange() {
 static void testRenderConfig() {
     std::printf("[test] RenderConfig 派生量\n");
 
-    render::RenderConfig cfg;   // 默认 R=5
+    render::RenderConfig cfg;   // 默认渲染距离（见 kDefaultRenderDistance）
     std::printf("  R=%d: 加载半径=%.0f 雾=%.0f~%.0f 远平面=%.0f\n",
                 cfg.renderDistance, (double)cfg.loadRadiusBlocks,
                 (double)cfg.fogStart, (double)cfg.fogEnd, (double)cfg.farPlane);
 
-    check(cfg.renderDistance == 5, "默认渲染距离应为 5");
-    check(std::fabs(cfg.loadRadiusBlocks - 80.0f) < 0.01f, "加载半径应为 80 格");
-    check(std::fabs(cfg.fogEnd - 76.0f) < 0.01f, "雾终点应为 76（80-4）");
-    check(std::fabs(cfg.fogStart - 68.0f) < 0.01f, "雾起点应为 68（80-12）");
-    check(std::fabs(cfg.farPlane - 120.0f) < 0.01f,
-          "远平面应为 120（加载半径 80 × 1.5）");
+    // 默认值从 kDefaultRenderDistance 推导，不写死数字。
+    // 之前这里写死 R=5 / 80 / 76 / 68 / 120，默认改成 12 后全部失效，
+    // 但当时没重跑这个自检，直到一次全量回归才暴露。
+    // 断言应该校验「派生关系」，而不是「某个历史快照的具体数值」。
+    const int R0 = render::kDefaultRenderDistance;
+    const float radius0 = (float)(R0 * render::kBlocksPerChunkSide);
+    const float fogEnd0 = radius0 - render::kFogEndInset;
+    const float fogStart0 = radius0 - render::kFogStartInset;
+    const float far0 = radius0 * render::kFarPlaneScale;
+
+    check(cfg.renderDistance == R0,
+          "默认渲染距离应等于 kDefaultRenderDistance");
+    check(std::fabs(cfg.loadRadiusBlocks - radius0) < 0.01f,
+          "加载半径应为 R × 16");
+    check(std::fabs(cfg.fogEnd - fogEnd0) < 0.01f,
+          "雾终点应为 加载半径 - kFogEndInset");
+    check(std::fabs(cfg.fogStart - fogStart0) < 0.01f,
+          "雾起点应为 加载半径 - kFogStartInset");
+    check(std::fabs(cfg.farPlane - far0) < 0.01f,
+          "远平面应为 加载半径 × kFarPlaneScale");
     check(cfg.constraintsHold(), "约束链应成立");
 
     // 改渲染距离

@@ -1,6 +1,7 @@
 // renderer.h —— 独立渲染线程封装
 //
-// 设计要点（均经实验验证，见 experiments/probe_glthread.cpp）：
+// 设计要点（均经实验验证，结论见下；验证用的探针已随结论落地删除，
+// 当时的验证方法可在 git 历史里查）：
 //  1. GL 上下文「迁移」而非复制：主线程创建窗口后立刻 MakeCurrent(nullptr)，
 //     渲染线程再 MakeCurrent(window) 接管。全程只有一个上下文，
 //     因此不需要 wglShareLists，也没有 VAO 不共享的问题。
