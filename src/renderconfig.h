@@ -38,6 +38,12 @@ inline constexpr int kDefaultRenderDistance = 5;
 inline constexpr float kFogEndInset   = 4.0f;
 inline constexpr float kFogStartInset = 12.0f;
 
+// 远平面相对加载半径的倍数。
+// 远平面必须 > 雾终点（否则雾没遮完几何就被裁，露硬边）；
+// 取 1.5 倍留足余量，代价是深度缓冲精度略降（near=0.1 时 far/near 从 800 变 1200，
+// 24 位深度下仍绰绰有余）。
+inline constexpr float kFarPlaneScale = 1.5f;
+
 // 每帧最多新建多少个 chunk（避免改渲染距离时一次性卡死）。
 // 正常行走一次只需 11~22 个，一帧内就能完成；只有改渲染距离才需要分帧。
 inline constexpr int kLoadBudgetPerFrame = 64;
@@ -70,7 +76,7 @@ struct RenderConfig {
                                     kMinRenderDistance, kMaxRenderDistance);
 
         loadRadiusBlocks = (float)(renderDistance * kBlocksPerChunkSide);
-        farPlane = loadRadiusBlocks;
+        farPlane = loadRadiusBlocks * kFarPlaneScale;
         fogEnd   = loadRadiusBlocks - kFogEndInset;
         fogStart = loadRadiusBlocks - kFogStartInset;
 

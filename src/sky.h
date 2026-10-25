@@ -21,11 +21,10 @@ inline constexpr glm::vec3 kMainColor(113.0f / 255.0f, 163.0f / 255.0f, 247.0f /
 // 天顶：主色压暗、略偏紫，制造纵深
 inline const glm::vec3 kZenithColor = kMainColor * glm::vec3(0.55f, 0.62f, 0.92f);
 
-// 地平线：主色提亮、去饱和，接近雾霾白
+// 地平线：主色提亮、去饱和，接近雾霾白。
+// 这个颜色同时是雾色、清屏色、以及天空盒地平线以下的颜色，
+// 三者必须严格一致，否则地面淡出后会与天空出现接缝。
 inline const glm::vec3 kHorizonColor = glm::mix(kMainColor, glm::vec3(0.93f, 0.96f, 1.0f), 0.62f);
-
-// 地面以下（相机往下看时露出的部分）：接近地平线但略暗
-inline const glm::vec3 kGroundColor = glm::mix(kHorizonColor, glm::vec3(0.35f, 0.40f, 0.45f), 0.45f);
 
 // ---------------- 几何 ----------------
 // 单位立方体，从内侧看。范围 [-1,1]³，渲染时按相机位置平移、按需要缩放。
@@ -75,7 +74,13 @@ void main()
 }
 )GLSL";
 
-// 片元着色器：按方向的 y 分量做垂直渐变
+// 片元着色器：地平线以上按方向做垂直渐变；地平线以下（y < 0）恒为地平线色。
+//
+// 为什么 y < 0 不渐变：
+//   雾是「距离函数」——地面在 fogEnd 处完全变成 kHorizonColor，与视线方向无关。
+//   若天空盒在地平线以下也做渐变（原来的做法），屏幕地平线附近天空的颜色
+//   就不等于雾色，地面淡出后与天空之间会出现可见色带。
+//   让地平线以下恒为地平线色，两者在接缝处严格同色。
 inline const char* kFragmentShader = R"GLSL(
 #version 330 core
 in vec3 vDir;
@@ -83,24 +88,21 @@ out vec4 FragColor;
 
 uniform vec3 uZenith;
 uniform vec3 uHorizon;
-uniform vec3 uGround;
 
 void main()
 {
     vec3 d = normalize(vDir);
     float y = d.y;
 
-    vec3 col;
-    if (y >= 0.0) {
-        // 地平线 -> 天顶：用 pow 让渐变集中在地平线附近，天空上部更均匀
-        float t = pow(clamp(y, 0.0, 1.0), 0.55);
-        col = mix(uHorizon, uZenith, t);
-    } else {
-        // 地平线 -> 地面下方
-        float t = pow(clamp(-y, 0.0, 1.0), 0.6);
-        col = mix(uHorizon, uGround, t);
+    if (y <= 0.0) {
+        // 地平线及以下：恒为地平线色，与雾色严格一致
+        FragColor = vec4(uHorizon, 1.0);
+        return;
     }
-    FragColor = vec4(col, 1.0);
+
+    // 地平线 -> 天顶：用 pow 让渐变集中在地平线附近，天空上部更均匀
+    float t = pow(clamp(y, 0.0, 1.0), 0.55);
+    FragColor = vec4(mix(uHorizon, uZenith, t), 1.0);
 }
 )GLSL";
 

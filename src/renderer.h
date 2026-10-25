@@ -492,7 +492,6 @@ private:
             skyUProj_ = glGetUniformLocation(skyProgram_, "uProjection");
             skyUZenith_ = glGetUniformLocation(skyProgram_, "uZenith");
             skyUHorizon_ = glGetUniformLocation(skyProgram_, "uHorizon");
-            skyUGround_ = glGetUniformLocation(skyProgram_, "uGround");
         }
 
         glEnable(GL_DEPTH_TEST);
@@ -605,7 +604,6 @@ private:
             glUniformMatrix4fv(skyUProj_, 1, GL_FALSE, glm::value_ptr(projection));
             glUniform3fv(skyUZenith_, 1, glm::value_ptr(sky::kZenithColor));
             glUniform3fv(skyUHorizon_, 1, glm::value_ptr(sky::kHorizonColor));
-            glUniform3fv(skyUGround_, 1, glm::value_ptr(sky::kGroundColor));
             glBindVertexArray(skyVao_);
             glDrawArrays(GL_TRIANGLES, 0, sky::kSkyVertexCount);
             glBindVertexArray(0);
@@ -1051,7 +1049,6 @@ private:
     GLint skyUProj_ = -1;
     GLint skyUZenith_ = -1;
     GLint skyUHorizon_ = -1;
-    GLint skyUGround_ = -1;
     GLint uModel_ = -1;
     GLuint uView_ = 0;
     GLuint uProjection_ = 0;

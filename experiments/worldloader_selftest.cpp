@@ -81,7 +81,8 @@ static void testRenderConfig() {
     check(std::fabs(cfg.loadRadiusBlocks - 80.0f) < 0.01f, "加载半径应为 80 格");
     check(std::fabs(cfg.fogEnd - 76.0f) < 0.01f, "雾终点应为 76（80-4）");
     check(std::fabs(cfg.fogStart - 68.0f) < 0.01f, "雾起点应为 68（80-12）");
-    check(std::fabs(cfg.farPlane - 80.0f) < 0.01f, "远平面应为 80");
+    check(std::fabs(cfg.farPlane - 120.0f) < 0.01f,
+          "远平面应为 120（加载半径 80 × 1.5）");
     check(cfg.constraintsHold(), "约束链应成立");
 
     // 改渲染距离
@@ -92,7 +93,28 @@ static void testRenderConfig() {
     check(std::fabs(cfg.loadRadiusBlocks - 48.0f) < 0.01f, "R=3 加载半径 48");
     check(std::fabs(cfg.fogEnd - 44.0f) < 0.01f, "R=3 雾终点 44");
     check(std::fabs(cfg.fogStart - 36.0f) < 0.01f, "R=3 雾起点 36");
+    check(std::fabs(cfg.farPlane - 72.0f) < 0.01f, "R=3 远平面 72（48 × 1.5）");
     check(cfg.constraintsHold(), "R=3 约束链应成立");
+
+    // 比例关系：远平面恒为加载半径的 1.5 倍（对所有合法半径都成立）
+    {
+        bool ratioOk = true;
+        for (int r = render::kMinRenderDistance; r <= render::kMaxRenderDistance; ++r) {
+            render::RenderConfig c;
+            c.setRenderDistance(r);
+            const float expect = c.loadRadiusBlocks * render::kFarPlaneScale;
+            if (std::fabs(c.farPlane - expect) > 0.01f) {
+                std::printf("  [FAIL] R=%d 远平面 %.1f != 加载半径 %.1f x %.1f\n",
+                            r, (double)c.farPlane,
+                            (double)c.loadRadiusBlocks,
+                            (double)render::kFarPlaneScale);
+                ratioOk = false;
+            }
+        }
+        check(ratioOk, "远平面应恒为加载半径的 1.5 倍");
+        std::printf("  远平面 = 加载半径 × %.1f（R=2..32 全部成立）\n",
+                    (double)render::kFarPlaneScale);
+    }
 
     // 钳制：下限 2
     cfg.setRenderDistance(1);
