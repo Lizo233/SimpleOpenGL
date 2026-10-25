@@ -32,10 +32,10 @@ inline constexpr int kMinRenderDistance = 2;
 inline constexpr int kMaxRenderDistance = 32;
 
 // 默认渲染距离（chunk 数）
-// R=12 → 加载半径 192 格、雾 180~188 格、远平面 288 格。
-// 实测代价：11025 个 chunk（方块数据 43 MB + 顶点约 93 MB），
-// 但其中只有 882 个有方块（地形只占 cy=3、4 两层），其余是空 chunk。
-inline constexpr int kDefaultRenderDistance = 12;
+// R=16 → 加载半径 256 格、雾 244~252 格、远平面 384 格。
+// 实测代价见 README 的性能表；跨 chunk 边缘面剔除后顶点数大幅下降，
+// 显存不再是瓶颈，主要开销转移到 chunk 数量本身（26301 个）。
+inline constexpr int kDefaultRenderDistance = 16;
 
 // 雾终点 / 雾起点相对加载半径的偏移（格）
 inline constexpr float kFogEndInset   = 4.0f;
