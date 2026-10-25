@@ -106,8 +106,29 @@ public:
         const glm::vec3 fwd(std::sin(yawRad), 0.0f, -std::cos(yawRad));
         const glm::vec3 right(std::cos(yawRad), 0.0f, std::sin(yawRad));
 
-        float speed = moveSpeed_;
+        float speed = moveSpeed_ * speedScale_;
         if (in.fast) speed *= 3.0f;
+
+        // ---- 飞行模式：无碰撞、无重力 ----
+        // 直接沿视线方向自由移动（含俯仰），可以穿过方块，方便观察世界。
+        if (flyMode_) {
+            // 视线方向（含俯仰），与射线方向同一公式，保证「看哪飞哪」
+            const glm::vec3 look = world::forwardFromAngles(yaw_, pitch_);
+            // 水平前后用 yaw 投影（保持贴地平飞手感），上下用 up
+            glm::vec3 move(0.0f);
+            move += fwd * in.forward * speed;
+            move += right * in.right * speed;
+            move += glm::vec3(0.0f, in.up * speed, 0.0f);
+            // 若只按前后且看向上下，允许沿视线飞（更符合直觉）
+            if (in.forward != 0.0f && in.up == 0.0f) {
+                move.y += look.y * in.forward * speed;
+            }
+
+            pos_ += move * step;
+            vel_ = glm::vec3(0.0f);
+            onGround_ = false;
+            return;
+        }
 
         glm::vec3 hv;
         hv.x = (fwd.x * in.forward + right.x * in.right) * speed;
@@ -120,13 +141,21 @@ public:
         body.onGround = onGround_;
 
         physics::step(world, body, hv, in.jump, step,
-                      /*gravityEnabled=*/!flyMode_,
-                      flyMode_ ? in.up : 0.0f);
+                      /*gravityEnabled=*/true,
+                      /*flyVertical=*/0.0f);
 
         pos_ = body.pos;
         vel_ = body.vel;
         onGround_ = body.onGround;
     }
+
+    // ---- 速度倍率（- / = / 0 键）----
+    void speedScaleUp()   { speedScale_ *= 2.0f; clampSpeedScale(); }
+    void speedScaleDown() { speedScale_ *= 0.5f; clampSpeedScale(); }
+    void speedScaleReset() { speedScale_ = 1.0f; }
+    float speedScale() const { return speedScale_; }
+    // 当前实际水平速度（格/秒），供读数
+    float effectiveSpeed() const { return moveSpeed_ * speedScale_; }
 
     // ---------------- 动作 ----------------
     void toggleFly() { setFlyMode(!flyMode_); }
@@ -275,7 +304,18 @@ private:
     float roll_ = 0.0f;
     bool onGround_ = false;
     bool flyMode_ = false;
-    float moveSpeed_ = 3.0f;              // 格/秒
+    float moveSpeed_ = 3.0f;              // 基础移动速度（格/秒）
+    float speedScale_ = 1.0f;             // 倍率（- / = / 0 键调节）
+
+    // 倍率钳制：防止连按 = 后速度大到穿模或 float 溢出
+    void clampSpeedScale() {
+        if (speedScale_ < kMinSpeedScale) speedScale_ = kMinSpeedScale;
+        if (speedScale_ > kMaxSpeedScale) speedScale_ = kMaxSpeedScale;
+    }
+
+public:
+    static constexpr float kMinSpeedScale = 0.125f;   // 连续按 3 次减半
+    static constexpr float kMaxSpeedScale = 32.0f;    // 连续按 5 次加倍
 };
 
 } // namespace game

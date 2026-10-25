@@ -144,6 +144,12 @@ private:
                 self->flyToggle_ = true;      // 主循环取走并切换飞行模式
             } else if (key == GLFW_KEY_SPACE) {
                 self->jumpRequest_ = true;    // 按下沿触发一次跳跃
+            } else if (key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT) {
+                self->speedDelta_ = -1;       // 速度 ×0.5
+            } else if (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD) {
+                self->speedDelta_ = +1;       // 速度 ×2
+            } else if (key == GLFW_KEY_0 || key == GLFW_KEY_KP_0) {
+                self->speedReset_ = true;     // 恢复默认速度
             } else if (key == GLFW_KEY_ESCAPE) {
                 if (self->captured_) {
                     self->setCapture(false);    // 先释放鼠标
@@ -246,6 +252,24 @@ public:
     }
     void requestJump() { jumpRequest_ = true; }
 
+    // 速度倍率调整（- / = / 0 的按下沿）。
+    // 返回 -1 表示减半、+1 表示加倍、0 表示无操作。
+    // 用「按下沿」而不是「按住」，否则按住不放会每帧都乘一次。
+    int takeSpeedDelta() {
+        const int v = speedDelta_;
+        speedDelta_ = 0;
+        return v;
+    }
+    // 恢复默认速度请求（0 键）
+    bool takeSpeedReset() {
+        const bool v = speedReset_;
+        speedReset_ = false;
+        return v;
+    }
+    // 供 Agent 模拟（等价于按一次对应键）
+    void requestSpeedDelta(int d) { speedDelta_ = d; }
+    void requestSpeedReset() { speedReset_ = true; }
+
 private:
     GLFWwindow* window_ = nullptr;
 
@@ -257,6 +281,8 @@ private:
     int placeClicks_ = 0;
     bool flyToggle_ = false;
     bool jumpRequest_ = false;
+    int  speedDelta_ = 0;        // -1 减半 / +1 加倍 / 0 无操作
+    bool speedReset_ = false;    // 恢复默认速度
 
     float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
     float virtualDx_ = 0.0f, virtualDy_ = 0.0f;

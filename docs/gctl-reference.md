@@ -252,12 +252,29 @@ gctl jump
 #### `fly` — 切换/设置飞行模式
 
 ```powershell
-gctl fly on         # 开启（无重力，Space/Shift 升降）
-gctl fly off        # 关闭（恢复重力）
+gctl fly on         # 开启（无重力、无碰撞，可穿过方块）
+gctl fly off        # 关闭（恢复重力与碰撞）
 gctl fly            # 不传参数则切换
 ```
 
-切换时**无论开关都会清零竖直速度**，避免带着飞行/下落速度继续运动。
+**飞行模式无碰撞箱**：不受重力、不撞方块。切换时无论开关都会清零竖直速度。
+
+#### `speed` — 速度倍率（等价于 - / = / 0 键）
+
+```powershell
+gctl speed              # 只查询
+gctl speed up=1         # 等价按一次 =  （×2）
+gctl speed down=1       # 等价按一次 -  （×0.5）
+gctl speed reset=1      # 等价按一次 0  （恢复默认）
+```
+
+倍率范围 `[0.125, 32]`（钳制）。响应：
+
+```json
+{"ok":true,"action":"up","speedScale":2.0,"baseSpeed":3.0,"effectiveSpeed":6.0}
+```
+
+真机上这三个键都用**按下沿**检测，按住不放只生效一次。
 
 ---
 
@@ -553,6 +570,7 @@ gctl capture shots/pose_b.png
 | `clearinput` | — | 否 |
 | `jump` | — | 否 |
 | `fly` | `on`（可省略=切换） | 否 |
+| `speed` | `up` / `down` / `reset`（可省略=查询） | 否 |
 | `pick` | — | 否 |
 | `dig` | — | 否 |
 | `place` | `block` | 否 |

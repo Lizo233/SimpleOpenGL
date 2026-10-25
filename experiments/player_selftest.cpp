@@ -197,9 +197,125 @@ static void testFly() {
     check(p.pos().y < 12.0f, "关闭飞行后应下落");
 }
 
+// 5b. 飞行模式无碰撞：应能穿过方块
+static void testFlyNoCollision() {
+    std::printf("[test] 飞行模式无碰撞\n");
+    world::World w;
+    makeGround(w);
+
+    // 在角色正前方堆一堵实心墙
+    for (int y = 0; y <= 3; ++y) {
+        for (int z = -4; z <= -2; ++z) {
+            w.setBlockAt(0, y, z, world::kBlockGrass);
+        }
+    }
+
+    // 重力模式：撞墙应被挡住
+    {
+        game::Player p;
+        p.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput in; in.forward = 1.0f;
+        run(p, w, in, 2.0f);
+        std::printf("  重力模式前进 2 秒 -> z=%.3f（应被墙挡住）\n", p.pos().z);
+        check(p.pos().z > -2.0f, "重力模式不应穿过墙");
+    }
+
+    // 飞行模式：应穿过去
+    {
+        game::Player p;
+        p.spawn(0.0f, 0.0f, 0.0f);
+        p.setFlyMode(true);
+        game::PlayerInput in; in.forward = 1.0f;
+        run(p, w, in, 2.0f);
+        std::printf("  飞行模式前进 2 秒 -> z=%.3f（应穿墙）\n", p.pos().z);
+        check(p.pos().z < -4.0f, "飞行模式应穿过墙（无碰撞箱）");
+        check(!p.onGround(), "飞行时 onGround 应为 false");
+        check(near(p.vy(), 0.0f), "飞行时不应有竖直速度残留");
+    }
+
+    // 飞行模式可以竖直穿方块（按 up 从地面里升起来）
+    {
+        world::World w2;
+        // 把角色整个埋进实心方块
+        for (int x = -1; x <= 1; ++x)
+            for (int y = 0; y <= 2; ++y)
+                for (int z = -1; z <= 1; ++z)
+                    w2.setBlockAt(x, y, z, world::kBlockGrass);
+
+        game::Player p;
+        p.spawn(0.0f, 0.0f, 0.0f);
+        p.setFlyMode(true);
+        game::PlayerInput in; in.up = 1.0f;
+        run(p, w2, in, 1.0f);
+        std::printf("  埋在方块里按上升 1 秒 -> y=%.3f（应能升出来）\n", p.pos().y);
+        check(p.pos().y > 1.5f, "飞行模式应能从方块里升起（无碰撞）");
+    }
+}
+
+// 5c. 速度倍率（- / = / 0）
+static void testSpeedScale() {
+    std::printf("[test] 速度倍率\n");
+    world::World w;
+    makeGround(w);
+
+    game::Player p;
+    p.spawn(0.0f, 0.0f, 0.0f);
+
+    check(near(p.speedScale(), 1.0f), "初始倍率应为 1");
+    std::printf("  初始: 倍率 %.3f, 实际速度 %.2f 格/秒\n",
+                p.speedScale(), p.effectiveSpeed());
+
+    // 按两次 =
+    p.speedScaleUp();
+    p.speedScaleUp();
+    std::printf("  按 2 次 = -> 倍率 %.3f（期望 4）\n", p.speedScale());
+    check(near(p.speedScale(), 4.0f), "两次加倍应为 4");
+    check(near(p.effectiveSpeed(), p.moveSpeed() * 4.0f), "实际速度应为 4 倍");
+
+    // 按一次 -
+    p.speedScaleDown();
+    std::printf("  按 1 次 - -> 倍率 %.3f（期望 2）\n", p.speedScale());
+    check(near(p.speedScale(), 2.0f), "减半后应为 2");
+
+    // 按 0 恢复
+    p.speedScaleReset();
+    std::printf("  按 0 -> 倍率 %.3f（期望 1）\n", p.speedScale());
+    check(near(p.speedScale(), 1.0f), "复位后应为 1");
+
+    // 上限钳制：连续加倍很多次
+    for (int i = 0; i < 20; ++i) p.speedScaleUp();
+    std::printf("  连续 20 次 = -> 倍率 %.3f（上限 %.1f）\n",
+                p.speedScale(), game::Player::kMaxSpeedScale);
+    check(p.speedScale() <= game::Player::kMaxSpeedScale, "应钳制在倍率上限");
+
+    // 下限钳制
+    for (int i = 0; i < 20; ++i) p.speedScaleDown();
+    std::printf("  连续 20 次 - -> 倍率 %.4f（下限 %.3f）\n",
+                p.speedScale(), game::Player::kMinSpeedScale);
+    check(p.speedScale() >= game::Player::kMinSpeedScale, "应钳制在倍率下限");
+
+    // 倍率真的影响位移
+    {
+        world::World w2; makeGround(w2, 32);
+        game::Player a; a.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput in; in.forward = 1.0f;
+        run(a, w2, in, 1.0f);
+        const float d1 = std::fabs(a.pos().z);
+
+        world::World w3; makeGround(w3, 64);
+        game::Player b; b.spawn(0.0f, 0.0f, 0.0f);
+        b.speedScaleUp();          // ×2
+        run(b, w3, in, 1.0f);
+        const float d2 = std::fabs(b.pos().z);
+
+        std::printf("  1 秒位移: 倍率1 -> %.2f 格, 倍率2 -> %.2f 格（比值 %.2f）\n",
+                    d1, d2, d2 / d1);
+        check(near(d2 / d1, 2.0f, 0.15f), "倍率 2 的位移应约为 2 倍");
+    }
+}
+
 // 6. 拾取：射线从眼睛出发
-static void testPick() {
-    std::printf("[test] 拾取\n");
+static void testPick() {    std::printf("[test] 拾取\n");
     world::World w; makeGround(w);
 
     game::Player p;
@@ -332,6 +448,8 @@ int main() {
     testMoveDirection();std::printf("\n");
     testGravity();      std::printf("\n");
     testFly();          std::printf("\n");
+    testFlyNoCollision();std::printf("\n");
+    testSpeedScale();   std::printf("\n");
     testPick();         std::printf("\n");
     testDig();          std::printf("\n");
     testPlace();        std::printf("\n");

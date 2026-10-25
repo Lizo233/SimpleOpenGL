@@ -423,7 +423,6 @@ int main(int argc, char** argv) {
             glfwSetWindowShouldClose(window, GLFW_TRUE);
         }
 
-        // ---------------- 键鼠输入 -> 相机 ----------------
         // ---------------- 键鼠输入 -> 玩家 ----------------
         {
             const double dt = now - lastInputTime;
@@ -437,7 +436,26 @@ int main(int argc, char** argv) {
             // F 键切换飞行模式（按下沿触发）
             if (inputCtl.takeFlyToggle()) {
                 player.toggleFly();
-                LOG_INFO << "飞行模式: " << (player.flyMode() ? "开" : "关");
+                LOG_INFO << "飞行模式: " << (player.flyMode() ? "开" : "关")
+                         << "（当前速度倍率 " << player.speedScale() << "）";
+            }
+
+            // - / = / 0 调速度（都是按下沿，按住不放只生效一次）
+            {
+                const int d = inputCtl.takeSpeedDelta();
+                if (d < 0) {
+                    player.speedScaleDown();
+                    LOG_INFO << "速度 ×0.5 -> 倍率 " << player.speedScale()
+                             << "（" << player.effectiveSpeed() << " 格/秒）";
+                } else if (d > 0) {
+                    player.speedScaleUp();
+                    LOG_INFO << "速度 ×2 -> 倍率 " << player.speedScale()
+                             << "（" << player.effectiveSpeed() << " 格/秒）";
+                }
+                if (inputCtl.takeSpeedReset()) {
+                    player.speedScaleReset();
+                    LOG_INFO << "速度已恢复默认（" << player.effectiveSpeed() << " 格/秒）";
+                }
             }
 
             // 组装玩家输入：物理与视角全部在 Player 里推进

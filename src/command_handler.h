@@ -105,6 +105,7 @@ public:
         if (cmd.verb == "place")       return cmdPlace(raw, id);
         if (cmd.verb == "fly")         return cmdFly(raw, id);
         if (cmd.verb == "jump")        return cmdJump(id);
+        if (cmd.verb == "speed")       return cmdSpeed(raw, id);
         if (cmd.verb == "renderdist")  return cmdRenderDist(raw, id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
         if (cmd.verb == "quit")        return cmdQuit(id);
@@ -151,12 +152,15 @@ private:
         char perf[512];
         std::snprintf(perf, sizeof(perf),
                       "\"fps\":%.2f,\"frame\":%lld,\"angle\":%.2f,\"speed\":%.2f,"
-                      "\"mainLoops\":%lld,\"moveSpeed\":%.2f,"
+                      "\"mainLoops\":%lld,\"moveSpeed\":%.2f,\"speedScale\":%.4f,"
+                      "\"effectiveSpeed\":%.3f,"
                       "\"input\":{\"fwd\":%d,\"back\":%d,\"left\":%d,\"right\":%d,"
                       "\"up\":%d,\"down\":%d,\"fast\":%d,\"captured\":%d}",
                       (double)renderer_.fps(), renderer_.frame(),
                       (double)renderer_.spinAngle(), (double)renderer_.spinSpeed(),
                       mainLoopCount_, (double)player_.moveSpeed(),
+                      (double)player_.speedScale(),
+                      (double)player_.effectiveSpeed(),
                       ist.forward ? 1 : 0, ist.back ? 1 : 0,
                       ist.left ? 1 : 0, ist.right ? 1 : 0,
                       ist.up ? 1 : 0, ist.down ? 1 : 0, ist.fast ? 1 : 0,
@@ -405,6 +409,45 @@ private:
     std::string cmdJump(long long id) {
         input_.requestJump();
         return "{\"ok\":true,\"id\":" + std::to_string(id) + "}";
+    }
+
+    // ---------------- speed：速度倍率（等价于按 - / = / 0）----------------
+    //   up=1     -> 等价按一次 =  (×2)
+    //   down=1   -> 等价按一次 -  (×0.5)
+    //   reset=1  -> 等价按一次 0  (恢复默认)
+    // 不传任何参数则只查询。
+    std::string cmdSpeed(const std::string& raw, long long id) {
+        double v = 0.0;
+        bool acted = false;
+        const char* action = "query";
+
+        if (jsonFindNumber(raw, "up", v) && v != 0.0) {
+            player_.speedScaleUp();
+            action = "up";
+            acted = true;
+        } else if (jsonFindNumber(raw, "down", v) && v != 0.0) {
+            player_.speedScaleDown();
+            action = "down";
+            acted = true;
+        } else if (jsonFindNumber(raw, "reset", v) && v != 0.0) {
+            player_.speedScaleReset();
+            action = "reset";
+            acted = true;
+        }
+
+        if (acted) {
+            LOG_INFO << "速度倍率 " << action << " -> " << player_.speedScale()
+                     << "（" << player_.effectiveSpeed() << " 格/秒）";
+        }
+
+        char res[256];
+        std::snprintf(res, sizeof(res),
+                      "{\"ok\":true,\"id\":%lld,\"action\":\"%s\","
+                      "\"speedScale\":%.4f,\"baseSpeed\":%.3f,\"effectiveSpeed\":%.3f}",
+                      id, action, (double)player_.speedScale(),
+                      (double)player_.moveSpeed(),
+                      (double)player_.effectiveSpeed());
+        return res;
     }
 
     // ---------------- renderdist：设置区块渲染距离 ----------------
