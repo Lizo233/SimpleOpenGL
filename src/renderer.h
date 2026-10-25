@@ -21,6 +21,7 @@
 #include "chunk.h"
 #include "chunkmesh.h"
 #include "debugcube.h"
+#include "hud.h"
 #include "logger.h"
 #include "renderconfig.h"
 #include "sky.h"
@@ -206,6 +207,48 @@ inline GLuint createProgram(const char* vsSrc, const char* fsSrc) {
 // 渲染器只关心「从哪看、朝哪看」，不关心玩家有没有落地、飞没飞。
 // 契约定义在 viewparams.h（Player 与 Renderer 的共同底层），此处不重复定义。
 using ViewParams = view::Params;
+
+// ---------------- HUD 数据 ----------------
+// 渲染器只负责「把这些数字画出来」，不负责取数。
+// 数据由主线程填好（它才认识 Player / World / RenderConfig），
+// 渲染线程只读。这样 HUD 不引入 Player -> Renderer 的反向依赖。
+struct HudState {
+    bool  enabled = true;
+
+    // 性能
+    float fps = 0.0f;
+    long long frame = 0;
+
+    // 位置与视角
+    float px = 0.0f, py = 0.0f, pz = 0.0f;
+    float eyeY = 0.0f;
+    float yaw = 0.0f, pitch = 0.0f;
+    bool  fly = false;
+    bool  onGround = false;
+    float vy = 0.0f;
+    float speedScale = 1.0f;
+
+    // 准星指向（-1 表示没指到方块）
+    int   pickX = -1, pickY = -1, pickZ = -1;
+    int   pickBlock = 0;
+    float pickDist = 0.0f;
+
+    // 世界
+    int   chunks = 0;
+    int   solidBlocks = 0;
+    int   emptyChunks = 0;
+    int   gpuChunks = 0;
+    long long vertices = 0;
+    int   uploadPending = 0;
+
+    // 渲染配置
+    int   renderDistance = 0;
+    float fogStart = 0.0f, fogEnd = 0.0f, farPlane = 0.0f;
+
+    // 提示
+    bool  debugcube = true;
+    bool  captured = false;     // 鼠标是否被捕获（false 时提示点击）
+};
 
 // ---------------- 截图请求 / 结果 ----------------
 struct CaptureRequest {
@@ -511,10 +554,17 @@ private:
         uFogStart_ = glGetUniformLocation(program_, "uFogStart");
         uFogEnd_ = glGetUniformLocation(program_, "uFogEnd");
         uEyePos_ = glGetUniformLocation(program_, "uEyePos");
+
+        // HUD（屏幕空间覆盖层）。失败不致命：没有 HUD 游戏照常能玩，
+        // 只是看不到状态信息，所以这里只记日志、不返回 false。
+        if (!hudRenderer_.init()) {
+            LOG_WARN << "HUD 初始化失败，将不显示状态信息";
+        }
         return true;
     }
 
     void destroyGl() {
+        hudRenderer_.destroy();
         if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
         if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
         destroyChunks();
@@ -645,12 +695,157 @@ private:
             glBindVertexArray(0);
         }
 
+        // HUD 最后画：它是覆盖层，必须盖在所有 3D 内容之上
+        drawHud(fbw, fbh);
+
         // 截图必须在 SwapBuffers 之前回读，否则读到已交换的后备缓冲
         processCaptures(fbw, fbh);
 
         glfwSwapBuffers(window_);
         frameNo_.fetch_add(1, std::memory_order_relaxed);
     }
+
+    // ---------------- HUD 布局与绘制（渲染线程调用） ----------------
+    // 布局是「左上角状态面板 + 中央准星 + 底部提示」。
+    // 所有坐标按像素算，再按窗口高度做缩放，保证 1080p 和 720p 观感一致。
+    void drawHud(int fbw, int fbh) {
+        // 加锁拷一份快照：主线程会持续 setHudState，渲染线程不能直接读成员
+        HudState st;
+        {
+            std::lock_guard<std::mutex> lk(hudMutex_);
+            st = hudState_;
+        }
+        if (!st.enabled) return;
+
+        hud::Builder b;
+
+        // 以 1080p 为基准的缩放：小于 900 高时用 1x，否则用 2x 点阵更清楚
+        const int scale = (fbh >= 900) ? 2 : 1;
+        const int lineH = (hud::kGlyphH + 4) * scale;
+        const int pad = 8 * scale;
+        const int margin = 10 * scale;
+
+        // ---- 左上：状态面板 ----
+        char line[128];
+        std::vector<std::string> rows;
+
+        std::snprintf(line, sizeof(line), "FPS %d  FRAME %lld",
+                      (int)(st.fps + 0.5f), st.frame);
+        rows.push_back(line);
+
+        std::snprintf(line, sizeof(line), "XYZ %.1f %.1f %.1f",
+                      st.px, st.py, st.pz);
+        rows.push_back(line);
+
+        std::snprintf(line, sizeof(line), "YAW %.0f  PITCH %.0f",
+                      st.yaw, st.pitch);
+        rows.push_back(line);
+
+        std::snprintf(line, sizeof(line), "MODE %s%s",
+                      st.fly ? "FLY" : "WALK",
+                      st.fly ? "" : (st.onGround ? " (GROUND)" : " (AIR)"));
+        rows.push_back(line);
+
+        std::snprintf(line, sizeof(line), "SPEED x%.2f  VY %.1f",
+                      st.speedScale, st.vy);
+        rows.push_back(line);
+
+        // 准星指向
+        if (st.pickX >= 0) {
+            std::snprintf(line, sizeof(line), "AIM %d %d %d  BLK %d  %.2f",
+                          st.pickX, st.pickY, st.pickZ,
+                          st.pickBlock, st.pickDist);
+        } else {
+            std::snprintf(line, sizeof(line), "AIM NONE");
+        }
+        rows.push_back(line);
+
+        // 世界统计
+        std::snprintf(line, sizeof(line), "CHUNKS %d  EMPTY %d  GPU %d",
+                      st.chunks, st.emptyChunks, st.gpuChunks);
+        rows.push_back(line);
+
+        std::snprintf(line, sizeof(line), "SOLID %d  VERTS %lld",
+                      st.solidBlocks, st.vertices);
+        rows.push_back(line);
+
+        std::snprintf(line, sizeof(line), "R %d  FOG %.0f-%.0f  FAR %.0f",
+                      st.renderDistance,
+                      (double)st.fogStart, (double)st.fogEnd,
+                      (double)st.farPlane);
+        rows.push_back(line);
+
+        // 计算面板尺寸
+        int maxW = 0;
+        for (auto& r : rows) {
+            const int w = hud::textWidth(r.c_str(), scale);
+            if (w > maxW) maxW = w;
+        }
+        const int panelW = maxW + pad * 2;
+        const int panelH = (int)rows.size() * lineH + pad * 2 - (4 * scale);
+
+        // 面板底 + 细描边
+        b.rect((float)margin, (float)margin,
+               (float)panelW, (float)panelH, hud::kPanelBg);
+        b.border((float)margin, (float)margin,
+                 (float)panelW, (float)panelH, (float)scale, hud::kPanelEdge);
+
+        // 逐行文字（前两行用亮色，其余用暗色，视觉分层）
+        int ty = margin + pad;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const hud::Color& c = (i == 0) ? hud::kTextGood : hud::kTextDim;
+            b.textShadow((float)(margin + pad), (float)ty, rows[i].c_str(), scale, c);
+            ty += lineH;
+        }
+
+        // ---- 中央准星：十字 + 中心点 ----
+        {
+            const float cx = fbw * 0.5f;
+            const float cy = fbh * 0.5f;
+            const float arm = 6.0f * scale;   // 每臂长度
+            const float th  = (float)scale;   // 线粗
+            b.rect(cx - arm, cy - th * 0.5f, arm * 2, th, hud::kCrosshair);
+            b.rect(cx - th * 0.5f, cy - arm, th, arm * 2, hud::kCrosshair);
+        }
+
+        // ---- 底部提示 ----
+        if (!st.captured) {
+            const char* tip = "CLICK TO CAPTURE MOUSE   TAB TO RELEASE   F FLY   G HUD";
+            const int tw = hud::textWidth(tip, scale);
+            const float tx = (fbw - tw) * 0.5f;
+            const float tyy = fbh - (float)(lineH + margin);
+            b.rect(tx - pad, tyy - pad * 0.5f,
+                   (float)(tw + pad * 2), (float)(lineH + pad), hud::kPanelBg);
+            b.textShadow(tx, tyy, tip, scale, hud::kTextMain);
+        }
+
+        hudRenderer_.draw(b, fbw, fbh);
+    }
+
+public:
+    // ---------------- HUD ----------------
+    // 主线程调用：把要显示的数据交给渲染线程。渲染器只画，不取数。
+    void setHudState(const HudState& s) {
+        std::lock_guard<std::mutex> lk(hudMutex_);
+        hudState_ = s;
+    }
+
+    // 主线程调用：HUD 显示开关
+    bool toggleHud() {
+        std::lock_guard<std::mutex> lk(hudMutex_);
+        hudState_.enabled = !hudState_.enabled;
+        return hudState_.enabled;
+    }
+    bool hudEnabled() const {
+        std::lock_guard<std::mutex> lk(hudMutex_);
+        return hudState_.enabled;
+    }
+    void setHudEnabled(bool v) {
+        std::lock_guard<std::mutex> lk(hudMutex_);
+        hudState_.enabled = v;
+    }
+
+private:
 
     void processCaptures(int fbw, int fbh) {
         std::deque<CaptureRequest> todo;
@@ -1087,6 +1282,11 @@ private:
     std::atomic<int> chunkGpuCount_{0};
     std::atomic<long long> emptyDropped_{0};   // 空网格直接丢弃的数量
     std::atomic<long long> replacedUploads_{0}; // 去重时被新版本替换的次数
+
+    // ---------------- HUD ----------------
+    hud::Renderer hudRenderer_;
+    mutable std::mutex hudMutex_;
+    HudState hudState_;
     std::atomic<long long> totalVertices_{0};
     std::atomic<long long> uploaded_{0};
     std::atomic<long long> skipped_{0};

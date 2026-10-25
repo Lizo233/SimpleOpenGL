@@ -380,6 +380,8 @@ int main(int argc, char** argv) {
     bool controlEnabled = false;
     bool captureMode = false;
     bool captureSide = false;    // 侧面视角：看地形剖面，验证地下是实心的
+    bool hudOnStartup = true;    // HUD 默认开启
+    bool hudExplicit = false;    // 命令行是否显式指定了 --hud
     double autoExitSeconds = 0.0;
     long long autoExitFrames = 0;
 
@@ -395,6 +397,11 @@ int main(int argc, char** argv) {
             // --cube on|off：调试立方体显示开关（等价 gctl debugcube on|off）
             const char* a = argv[++i];
             debugcube::setEnabled(std::strcmp(a, "off") != 0 && std::strcmp(a, "0") != 0);
+        } else if (std::strcmp(argv[i], "--hud") == 0 && i + 1 < argc) {
+            // --hud on|off：HUD 显示开关（等价 gctl hud on|off 或按 G）
+            const char* a = argv[++i];
+            hudOnStartup = std::strcmp(a, "off") != 0 && std::strcmp(a, "0") != 0;
+            hudExplicit = true;
         } else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             autoExitSeconds = std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -485,6 +492,12 @@ int main(int argc, char** argv) {
     loader.setConfig(renderCfg);
     renderer.setRenderConfig(renderCfg);
 
+    // HUD 初始开关（--hud off 可关掉，便于截图时不受遮挡）
+    renderer.setHudEnabled(hudOnStartup);
+    if (hudExplicit) {
+        LOG_INFO << "HUD 启动状态: " << (hudOnStartup ? "显示" : "隐藏");
+    }
+
     // 启动网格工作线程：算好的顶点投递给渲染线程上传
     gameWorld.startWorkers(1, [&renderer](world::MeshResult&& r) {
         renderer.submitMesh(std::move(r));
@@ -537,6 +550,57 @@ int main(int argc, char** argv) {
     // 把命令分发与实现从 main 里抽出来，main 只负责编排
     game::CommandHandler handler(gameWorld, renderer, player, inputCtl, window,
                                  renderCfg, loader);
+
+    // ---------------- HUD 状态填充 ----------------
+    // 取数在这里做——只有主线程认识 Player / World / RenderConfig，
+    // 渲染器只负责把这些数字画出来（不反向依赖）。
+    // 抽成 lambda 是因为 capture 路径和主循环都需要填同一份数据，
+    // 两处各写一遍会漂移（改了一处忘另一处）。
+    auto fillHud = [&]() {
+        render::HudState hs;
+        hs.fps = (float)renderer.fps();
+        hs.frame = renderer.frame();
+        hs.px = player.pos().x;
+        hs.py = player.pos().y;
+        hs.pz = player.pos().z;
+        hs.eyeY = player.eyePos().y;
+        hs.yaw = player.yaw();
+        hs.pitch = player.pitch();
+        hs.fly = player.flyMode();
+        hs.onGround = player.onGround();
+        hs.vy = player.vy();
+        hs.speedScale = player.speedScale();
+
+        // 准星指向：用和 dig / place 完全相同的那条射线
+        const world::RayHit pick = player.pick(gameWorld);
+        if (pick.hit) {
+            hs.pickX = pick.bx;
+            hs.pickY = pick.by;
+            hs.pickZ = pick.bz;
+            hs.pickBlock = (int)pick.block;
+            hs.pickDist = pick.distance;
+        }
+
+        hs.chunks = (int)gameWorld.chunkCount();
+        hs.solidBlocks = gameWorld.solidCount();
+        hs.emptyChunks = gameWorld.emptyChunkCount();
+        hs.gpuChunks = renderer.chunkGpuCount();
+        hs.vertices = renderer.totalVertices();
+        hs.uploadPending = renderer.uploadPending();
+
+        hs.renderDistance = renderCfg.renderDistance;
+        hs.fogStart = renderCfg.fogStart;
+        hs.fogEnd = renderCfg.fogEnd;
+        hs.farPlane = renderCfg.farPlane;
+
+        hs.debugcube = debugcube::enabled();
+        hs.captured = inputCtl.captured();
+
+        // setHudState 是整体覆盖，必须把当前开关读回来带上，
+        // 否则每次 set 都会把 enabled 重置回默认值。
+        hs.enabled = renderer.hudEnabled();
+        renderer.setHudState(hs);
+    };
 
     // ---------------- --capture：用真实地形做离屏自校验 ----------------
     // 走完整的渲染路径（World + Renderer 线程 + chunk 网格 + 纹理数组），
@@ -594,6 +658,7 @@ int main(int argc, char** argv) {
             glfwPollEvents();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             renderer.setView(player.view());   // 同一个类型，无需转换
+            fillHud();
             waited = i;
 
             const int gpu = renderer.chunkGpuCount();
@@ -750,6 +815,15 @@ int main(int argc, char** argv) {
             // 把玩家视角同步给渲染器（renderer 只读，不做物理）。
             // ViewParams 定义在 viewparams.h，两边共用同一份契约，无需字段转换。
             renderer.setView(player.view());
+
+            // HUD 显示开关（G 键）
+            if (inputCtl.takeHudToggle()) {
+                const bool on = renderer.toggleHud();
+                LOG_INFO << "HUD " << (on ? "显示" : "隐藏");
+            }
+
+            // 填充 HUD 数据（与 capture 路径共用同一个 lambda，避免两处漂移）
+            fillHud();
 
             // 鼠标点击 -> 挖 / 放（真机左键右键，和 Agent 的 dig/place 走同一条链路）
             for (int n = inputCtl.takeDigClicks(); n > 0; --n) {

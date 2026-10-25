@@ -106,6 +106,7 @@ public:
         if (cmd.verb == "fly")         return cmdFly(raw, id);
         if (cmd.verb == "jump")        return cmdJump(id);
         if (cmd.verb == "debugcube")   return cmdDebugCube(raw, id);
+        if (cmd.verb == "hud")         return cmdHud(raw, id);
         if (cmd.verb == "speed")       return cmdSpeed(raw, id);
         if (cmd.verb == "renderdist")  return cmdRenderDist(raw, id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
@@ -420,6 +421,21 @@ private:
         }
         return "{\"ok\":true,\"id\":" + std::to_string(id) +
                ",\"debugcube\":" + (on ? "true" : "false") + "}";
+    }
+
+    // ---------------- hud：HUD 显示开关 ----------------
+    // on=1 开，on=0 关，不传则切换。等价于按 G 键。
+    std::string cmdHud(const std::string& raw, long long id) {
+        double v = 0.0;
+        bool on;
+        if (jsonFindNumber(raw, "on", v)) {
+            on = (v != 0.0);
+            renderer_.setHudEnabled(on);
+        } else {
+            on = renderer_.toggleHud();
+        }
+        return "{\"ok\":true,\"id\":" + std::to_string(id) +
+               ",\"hud\":" + (on ? "true" : "false") + "}";
     }
 
     // ---------------- jump：请求一次跳跃 ----------------

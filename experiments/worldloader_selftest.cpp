@@ -269,10 +269,22 @@ static void testNoLeak() {
 
     const int endCount = (int)w.chunkCount();
     std::printf("  起始 %d -> 绕行后回到原点 %d\n", startCount, endCount);
-    // 迟滞带会保留刚走过的区域，允许有界残留
-    const int upper = startCount * 2;   // 粗上界，真正的判据是下面「重复路径不增长」
     check(endCount >= startCount, "回到原点后应至少加载满完整范围");
-    check(endCount <= upper, "残留不应超过上界（否则是泄漏）");
+
+    // 残留上界按几何推导，不用「startCount × 常数」这种拍脑袋倍数。
+    //
+    // 迟滞带保留的范围 = 当前范围 + 走过的轨迹带。
+    // 保守上界：起点范围与终点范围各自是 R 的圆柱，两者中心相距最远
+    // 12 格，所以并集不超过「半径 R+12 的圆柱」。
+    // 用 expectedChunkCount(R + 12) 当上界，它随 R 自动伸缩，
+    // 不会再像固定 2 倍那样在大半径下失效。
+    {
+        const int R = rc.renderDistance;
+        const int upper = game::WorldLoader::expectedChunkCount(R + 12);
+        std::printf("  残留上界 = 半径 %d 的圆柱 = %d（实际 %d）\n",
+                    R + 12, upper, endCount);
+        check(endCount <= upper, "残留不应超过「半径 R+12 圆柱」上界");
+    }
 
     // 真正的泄漏判据：再走一遍同样路径，不应继续增长
     for (int i = 1; i <= 12; ++i) sync({ i, 0, 0 });

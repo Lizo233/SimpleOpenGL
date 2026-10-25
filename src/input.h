@@ -150,6 +150,8 @@ private:
                 self->speedDelta_ = +1;       // 速度 ×2
             } else if (key == GLFW_KEY_0 || key == GLFW_KEY_KP_0) {
                 self->speedReset_ = true;     // 恢复默认速度
+            } else if (key == GLFW_KEY_G) {
+                self->hudToggle_ = true;      // 显示 / 隐藏 HUD
             } else if (key == GLFW_KEY_ESCAPE) {
                 if (self->captured_) {
                     self->setCapture(false);    // 先释放鼠标
@@ -270,12 +272,21 @@ public:
     void requestSpeedDelta(int d) { speedDelta_ = d; }
     void requestSpeedReset() { speedReset_ = true; }
 
+    // HUD 显示开关（G 键的按下沿）
+    bool takeHudToggle() {
+        const bool v = hudToggle_;
+        hudToggle_ = false;
+        return v;
+    }
+    void requestHudToggle() { hudToggle_ = true; }
+
 private:
     GLFWwindow* window_ = nullptr;
 
     bool captured_ = false;
     bool firstMouse_ = true;
     double lastX_ = 0.0, lastY_ = 0.0;
+    bool hudToggle_ = false;
 
     int digClicks_ = 0;
     int placeClicks_ = 0;
