@@ -16,6 +16,7 @@ log/
 
 # 自校验输出
 output.png
+output_side.png
 
 # 复制到运行目录的 DLL（源在 libs/）
 /glfw3.dll

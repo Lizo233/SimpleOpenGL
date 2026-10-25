@@ -24,13 +24,14 @@ static void check(bool cond, const char* what) {
 }
 
 // 自检用平坦地形：amplitude=0 时 heightAt 恒等于 baseHeight，
-// 语义与原来的「groundY=0，实心 y=-4..-1」完全一致，
-// 这样下面所有期望值（1024 个方块、顶层是草等）都仍然成立。
+// 实心区间恒为 [bedrockY, baseHeight)。
+// 取 bedrockY=-4、baseHeight=0，就是「实心 y=-4..-1」，
+// 与原来自检的期望值（1024 个方块、顶层是草等）完全一致。
 static terrain::Config makeCfg() {
     terrain::Config c;
-    c.baseHeight = 0;   // 地表顶面 y=0，方块占 y=-1
-    c.amplitude  = 0;   // 平坦：不起伏
-    c.depth      = 4;   // y=-4..-1 实心
+    c.baseHeight = 0;    // 地表顶面 y=0，方块占 y=-1
+    c.amplitude  = 0;    // 平坦：不起伏
+    c.bedrockY   = -4;   // 实心 y=-4..-1，共 4 层
     return c;
 }
 

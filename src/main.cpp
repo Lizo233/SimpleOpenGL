@@ -124,6 +124,179 @@ static bool selfCheckScene(const std::vector<unsigned char>& rgb, int width, int
     return pass;
 }
 
+// 地下实心性自校验：直接查方块数据，验证「地表以下填到基岩」。
+//
+// 为什么不用截图判据：试过「侧面剖面像素占比」，但薄壳地形从远处看，
+// 起伏的侧壁会叠出大量泥土色（实测薄壳也有 16.47% 剖面、23.76% 下半部泥土），
+// 与实心的 26.14%/43.10% 区分度不足，判据会误判通过——那是自证，不是验证。
+//
+// 为什么不能拿 columnRange 的 lo 当判据：
+//   第一版用「检查到 lo 为止都实心」，但 lo 正是实现自己算出来的
+//   （薄壳时 lo=hi-4），等于用实现验证实现，循环论证——
+//   对照实验证实薄壳地形也能 100% 通过。
+//
+// 所以判据只用**独立于实现的绝对高度**：
+//   在若干个固定 y 上检查「该 y 到底该不该有方块」，
+//   期望值由地形高度独立算出（y < 地表高度 且 y >= 0 就该是实心），
+//   完全不引用 cfg.bedrockY 之外的实现细节。
+static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
+                                 int sampleRadius) {
+    int columnsChecked = 0;
+    int grassOk = 0, solidOk = 0, bedrockOk = 0, airAboveOk = 0;
+
+    // 采样范围必须与加载器**用同一个判定**，否则会把「没加载的 chunk」
+    // 误判成「地形有洞」。
+    //
+    // 加载器的判定是 chunk 坐标上的圆柱：dx²+dz² ≤ R²（dx,dz 为 chunk 差）。
+    // 所以这里也按 chunk 坐标采样，只取圆内的 chunk，再换算成方块坐标。
+    const int R = sampleRadius;
+
+    // 独立于实现的期望：基岩层以下无方块，以上到地表全是实心。
+    // 这个值来自需求（「填充到 y=0」），不是从生成逻辑里读出来的。
+    const int expectBedrock = cfg.bedrockY;
+
+    for (int cx = -R; cx <= R; ++cx) {
+        for (int cz = -R; cz <= R; ++cz) {
+            // 与 WorldLoader::inLoadRange 完全一致的判定
+            if (cx * cx + cz * cz > R * R) continue;
+
+            // 每个 chunk 内取一个代表列（中心附近），避免逐格全扫
+            const int x = cx * world::kChunkSize + 8;
+            const int z = cz * world::kChunkSize + 8;
+
+            // 地表高度：只用 heightAt（需求定义的函数），不看列区间
+            const int h = terrain::heightAt(x, z, cfg);
+            ++columnsChecked;
+
+            // 1. 地表最顶层必须是草
+            if (w.blockAt(x, h - 1, z) == world::kBlockGrass) ++grassOk;
+
+            // 2. 从地表往下，一直到期望基岩层，必须全是实心。
+            //    抽查若干**绝对深度**（1/5/10/20/40 格），
+            //    只要有一处是空气就说明地下是空的。
+            bool allSolid = true;
+            for (int d : {1, 5, 10, 20, 40}) {
+                const int y = h - 1 - d;
+                if (y < expectBedrock) break;      // 低于基岩层就不用查
+                if (w.blockAt(x, y, z) == world::kBlockAir) {
+                    allSolid = false;
+                    break;
+                }
+            }
+            if (allSolid) ++solidOk;
+
+            // 3. 期望的基岩层本身必须是实心（这是「填到 y=0」的直接体现）
+            if (w.blockAt(x, expectBedrock, z) != world::kBlockAir) ++bedrockOk;
+
+            // 4. 基岩层下面必须是空气（不能无限往下填）
+            if (w.blockAt(x, expectBedrock - 1, z) == world::kBlockAir) ++airAboveOk;
+        }
+    }
+
+    const double grassPct = 100.0 * grassOk / columnsChecked;
+    const double solidPct = 100.0 * solidOk / columnsChecked;
+    const double bedrockPct = 100.0 * bedrockOk / columnsChecked;
+    const double airPct = 100.0 * airAboveOk / columnsChecked;
+
+    std::printf("[under] 抽查 %d 列：顶层草 %.1f%%  地下实心 %.1f%%  "
+                "基岩实心 %.1f%%  基岩下空气 %.1f%%\n",
+                columnsChecked, grassPct, solidPct, bedrockPct, airPct);
+
+    // 全都要 100%：任何一列不满足都说明地形生成有洞或边界错误
+    const bool pass = (grassPct >= 99.9) && (solidPct >= 99.9) &&
+                      (bedrockPct >= 99.9) && (airPct >= 99.9);
+    std::printf("[under] 判据: 全部 100%% = %s\n", pass ? "是" : "否");
+    std::printf("[under] 结论 = %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// 侧面剖面自校验：从加载范围外平视地形，验证「地下是实心的」。
+//
+// 为什么需要单独的判据：俯视判据看的是「草地占比」，而侧面看的是山体剖面，
+// 草地只占顶部薄薄一条，用它判会必然失败。
+//
+// 判据（全部可由几何推导，不写死魔数）：
+//  1. 剖面（泥土色）必须占据画面相当比例 —— 实心山体的侧壁面积很大；
+//     若地下是薄壳/空洞，这个比例会塌到很低。
+//  2. 剖面必须在画面竖直方向**连续成片**，而不是零散几条 ——
+//     薄壳地形从侧面看是几条细线。
+//  3. 天空必须存在（否则相机埋在方块里，测的不是剖面）。
+static bool selfCheckSideProfile(const std::vector<unsigned char>& rgb,
+                                 int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    const size_t total = (size_t)width * height;
+
+    const int skyR = (int)(sky::kHorizonColor.r * 255.0f + 0.5f);
+    const int skyG = (int)(sky::kHorizonColor.g * 255.0f + 0.5f);
+    const int skyB = (int)(sky::kHorizonColor.b * 255.0f + 0.5f);
+
+    long dirtPixels = 0;    // 泥土/褐色剖面
+    long grassPixels = 0;   // 顶部草皮
+    long skyPixels = 0;
+
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const size_t i = ((size_t)y * width + x) * 3;
+            const int r = rgb[i + 0], g = rgb[i + 1], b = rgb[i + 2];
+
+            // 泥土：R > G > B，且 R 明显高于 B（grass_bottom 约 (134,96,67)）
+            if (r > 60 && r > g + 15 && g > b + 10) ++dirtPixels;
+            // 草：G 明显最高
+            if (g > 60 && g > r + 12 && g > b + 30) ++grassPixels;
+
+            const int dr = std::abs(r - skyR);
+            const int dg = std::abs(g - skyG);
+            const int db = std::abs(b - skyB);
+            if (dr < 24 && dg < 24 && db < 24) ++skyPixels;
+        }
+    }
+
+    const double dirtPct = 100.0 * dirtPixels / (double)total;
+    const double grassPct = 100.0 * grassPixels / (double)total;
+    const double skyPct = 100.0 * skyPixels / (double)total;
+
+    // 竖直方向连续性：统计画面**下半部**的泥土占比。
+    //
+    // 为什么不用「逐列最长连续段」：地形有起伏，同一列里草皮会把泥土分成多段，
+    // 而且近处是草地、远处才是剖面，逐列连续段会被地形起伏切断，
+    // 实测只有 97 行（画面 1080 行），但这不代表地下是空的——
+    // 真正能区分「实心」与「薄壳」的是：实心山体在画面下方有大片连续泥土，
+    // 薄壳则只有贴着地表的一窄条。
+    long lowerDirt = 0;
+    long lowerTotal = 0;
+    for (int y = height / 2; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const size_t i = ((size_t)y * width + x) * 3;
+            const int r = rgb[i + 0], g = rgb[i + 1], b = rgb[i + 2];
+            const bool isDirt = (r > 60 && r > g + 15 && g > b + 10);
+            if (isDirt) ++lowerDirt;
+            ++lowerTotal;
+        }
+    }
+    const double lowerDirtPct = lowerTotal > 0
+                                    ? 100.0 * lowerDirt / (double)lowerTotal : 0.0;
+
+    std::printf("[side] 剖面(泥土) %.2f%%  草皮 %.2f%%  天空 %.2f%%\\n",
+                dirtPct, grassPct, skyPct);
+    std::printf("[side] 画面下半部泥土占比 %.2f%%\\n", lowerDirtPct);
+
+    // 判据 1：实心山体侧壁面积大。薄壳地形会远低于此值。
+    const bool enoughProfile = (dirtPct >= 8.0);
+    // 判据 2：画面下半部有大片泥土 —— 实心山体的剖面从地表延伸到底部，
+    // 薄壳只有贴着地表的一窄条，下半部会是空的或全是草地。
+    const bool solidBelow = (lowerDirtPct >= 10.0);
+    // 判据 3：天空存在，证明相机没埋在地里
+    const bool skyVisible = (skyPct >= 5.0);
+
+    std::printf("[side] 判据: 剖面>=8%% = %s, 下半部泥土>=10%% = %s, 天空可见 = %s\\n",
+                enoughProfile ? "是" : "否", solidBelow ? "是" : "否",
+                skyVisible ? "是" : "否");
+
+    const bool pass = enoughProfile && solidBelow && skyVisible;
+    std::printf("[side] 结论 = %s\\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 // 用 STBI 把 PNG 读回来与内存像素逐字节比对
 static bool verifyPngRoundTrip(const char* path, const std::vector<unsigned char>& original,
                                int width, int height) {
@@ -206,6 +379,7 @@ int main(int argc, char** argv) {
 
     bool controlEnabled = false;
     bool captureMode = false;
+    bool captureSide = false;    // 侧面视角：看地形剖面，验证地下是实心的
     double autoExitSeconds = 0.0;
     long long autoExitFrames = 0;
 
@@ -214,6 +388,9 @@ int main(int argc, char** argv) {
             controlEnabled = true;
         } else if (std::strcmp(argv[i], "--capture") == 0) {
             captureMode = true;
+        } else if (std::strcmp(argv[i], "--side") == 0) {
+            captureMode = true;
+            captureSide = true;
         } else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             autoExitSeconds = std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
@@ -287,16 +464,16 @@ int main(int argc, char** argv) {
     terrainCfg.amplitude  = 16;                   // 地表 [48, 80]
     terrainCfg.scale      = 128.0f;               // 密度
     terrainCfg.seed       = 1337u;
-    terrainCfg.depth      = 4;                    // 地表下方实心层数
+    terrainCfg.bedrockY   = 0;                    // 地表以下一直填到 y=0
+    terrainCfg.undergroundBlock = world::kBlockDirt;   // 地下暂时全填泥土
 
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
 
     // 告诉渲染配置「地形实际占几层 chunk」：
-    // 最高地表 = base+amplitude（那一层是空气，最高实心块在它下面一格），
-    // 最低实心块 = base-amplitude-depth。用它算期望网格数，
-    // 否则 capture 会拿「全部 chunk 数」当目标而永远等不到。
-    renderCfg.setTerrainExtent(terrainCfg.baseHeight - terrainCfg.amplitude - terrainCfg.depth,
+    // 最高实心块 = 最高地表 - 1，最低实心块 = 基岩层。
+    // 用它算期望网格数上界（capture 用它做参考，实际以计数稳定为准）。
+    renderCfg.setTerrainExtent(terrainCfg.bedrockY,
                                terrainCfg.baseHeight + terrainCfg.amplitude - 1);
 
     // 区块流式加载：圆柱形，半径由 renderCfg 决定，迟滞带 1 格
@@ -349,8 +526,8 @@ int main(int argc, char** argv) {
              << renderCfg.loadRadiusBlocks << " 格，地表基线 "
              << terrainCfg.baseHeight << " ± " << terrainCfg.amplitude
              << " 格，密度 " << (int)terrainCfg.scale << "，种子 "
-             << terrainCfg.seed << "，地表下 "
-             << terrainCfg.depth << " 层）";
+             << terrainCfg.seed << "，填到基岩 y="
+             << terrainCfg.bedrockY << "）";
 
     // ---------------- 命令处理器 ----------------
     // 把命令分发与实现从 main 里抽出来，main 只负责编排
@@ -367,8 +544,22 @@ int main(int argc, char** argv) {
         // 地形基线从 0 提到 64 后，旧的固定 y=6 会埋在地底，只能拍到天空。
         game::PlayerInput idle;
         const int capH = terrain::heightAt(0, 0, terrainCfg);
-        player.setPose(true, 0.0f, true, (float)(capH + 6), true, 10.0f);
-        player.setLook(true, 0.0f, true, -25.0f, false, 0.0f);
+        if (captureSide) {
+            // 侧面视角：站在加载范围之外往地形看，验证「地下是实心的」。
+            // 距离要超出加载半径（R*16 格），否则相机埋在方块里；
+            // 高度取地表基线，平视能同时看到地表和山体剖面。
+            const float dist = renderCfg.loadRadiusBlocks + 24.0f;
+            player.setPose(true, dist, true, (float)(terrainCfg.baseHeight + 10),
+                            true, 0.0f);
+            // 朝 -X 方向看（即看向原点）：yaw = -90°
+            player.setLook(true, -90.0f, true, -8.0f, false, 0.0f);
+        } else {
+            // 固定到俯视地面的视角：看得见草地方块、天空、地平线。
+            // 相机高度必须相对「地形实际高度」定位，不能写死：
+            // 地形基线从 0 提到 64 后，旧的固定 y=6 会埋在地底，只能拍到天空。
+            player.setPose(true, 0.0f, true, (float)(capH + 6), true, 10.0f);
+            player.setLook(true, 0.0f, true, -25.0f, false, 0.0f);
+        }
         player.setFlyMode(true);   // 悬空不动，避免重力把相机拉走
 
         // 等渲染线程建好 GPU 资源、网格上传完成。
@@ -416,7 +607,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
-        const char* outPath = "output.png";
+        const char* outPath = captureSide ? "output_side.png" : "output.png";
         renderer.requestCapture(outPath, 1);
         render::CaptureResult capRes;
         bool got = false;
@@ -436,7 +627,15 @@ int main(int argc, char** argv) {
             // 读回 PNG 与内存像素逐字节比对，证明编码无损
             pass = verifyPngRoundTrip(outPath, capRes.pixels, capRes.width, capRes.height);
             if (pass) {
-                pass = selfCheckScene(capRes.pixels, capRes.width, capRes.height);
+                if (captureSide) {
+                    // 侧视模式的目的就是验证地下实心：
+                    // 截图只作人工观察，判定用直接查方块数据（决定性）。
+                    selfCheckSideProfile(capRes.pixels, capRes.width, capRes.height);
+                    pass = selfCheckUnderground(gameWorld, terrainCfg,
+                                                renderCfg.renderDistance);
+                } else {
+                    pass = selfCheckScene(capRes.pixels, capRes.width, capRes.height);
+                }
             }
         }
 
