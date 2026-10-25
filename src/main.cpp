@@ -292,6 +292,13 @@ int main(int argc, char** argv) {
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
 
+    // 告诉渲染配置「地形实际占几层 chunk」：
+    // 最高地表 = base+amplitude（那一层是空气，最高实心块在它下面一格），
+    // 最低实心块 = base-amplitude-depth。用它算期望网格数，
+    // 否则 capture 会拿「全部 chunk 数」当目标而永远等不到。
+    renderCfg.setTerrainExtent(terrainCfg.baseHeight - terrainCfg.amplitude - terrainCfg.depth,
+                               terrainCfg.baseHeight + terrainCfg.amplitude - 1);
+
     // 区块流式加载：圆柱形，半径由 renderCfg 决定，迟滞带 1 格
     game::WorldLoader loader;
     loader.setConfig(renderCfg);
@@ -364,15 +371,45 @@ int main(int argc, char** argv) {
         player.setLook(true, 0.0f, true, -25.0f, false, 0.0f);
         player.setFlyMode(true);   // 悬空不动，避免重力把相机拉走
 
-        // 等渲染线程建好 GPU 资源、网格上传完成
-        for (int i = 0; i < 200; ++i) {
+        // 等渲染线程建好 GPU 资源、网格上传完成。
+        //
+        // 不能用「uploadPending()==0」当完成条件：工作线程是分批产出网格的，
+        // 一批上传完到下一批产出之间 uploadPending 会瞬时归零，
+        // 此时 GPU 上可能只上传了很少一部分 chunk，截图就会拍到大片空白。
+        //
+        // 也不能等「达到期望数」：expectedMeshedChunks() 是上界（按每层所有
+        // 水平列都有方块算），实际地形有高低，R=12 实测 660 而上界是 882，
+        // 等上界会一直等到超时。
+        //
+        // 可靠判据：上传队列已清空 **且** GPU chunk 数连续若干次不再增长。
+        const int expectUpper = renderCfg.expectedMeshedChunks();
+        std::printf("[capture] 期望网格 chunk 数上界 = %d（每帧上传 %d 个）\n",
+                    expectUpper, render::kUploadBudgetPerFrame);
+
+        int stable = 0;
+        int lastGpu = -1;
+        int waited = 0;
+        for (int i = 0; i < 3000; ++i) {
             glfwPollEvents();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             renderer.setView(player.view());   // 同一个类型，无需转换
-            if (renderer.uploadPending() == 0 && renderer.chunkGpuCount() > 100) {
-                if (i > 30) break;
+            waited = i;
+
+            const int gpu = renderer.chunkGpuCount();
+            if (renderer.uploadPending() == 0 && gpu == lastGpu && gpu > 0) {
+                if (++stable >= 30) break;     // 稳定 300ms 视为完成
+            } else {
+                stable = 0;
+            }
+            lastGpu = gpu;
+
+            if (i % 50 == 0) {
+                std::printf("[capture] %5d ms  gpu=%d  pending=%d\n",
+                            i * 10, gpu, renderer.uploadPending());
             }
         }
+        std::printf("[capture] 等待结束: %d ms, 最终 gpu=%d（上界 %d）\n",
+                    waited * 10, renderer.chunkGpuCount(), expectUpper);
         // 再多等几帧让画面稳定
         for (int i = 0; i < 20; ++i) {
             glfwPollEvents();

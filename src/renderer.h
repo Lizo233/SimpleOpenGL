@@ -922,7 +922,12 @@ private:
 
 private:    // 渲染线程调用：从队列取出若干块并上传（每帧限量，避免卡顿）
     void processUploads(int budget) {
-        for (int i = 0; i < budget; ++i) {
+        // 注意：空网格（一个方块都没有的 chunk）不消耗预算。
+        // 它们占加载范围的绝大多数——R=12 时 11025 个 chunk 里 10365 个是空的。
+        // 若让空网格也占一次预算（每帧仅 2 个），光排队就要 20 秒以上，
+        // 而有内容的 chunk 全被排在它们后面，画面长时间是残缺的。
+        // 空网格也不需要 VAO/VBO，直接丢弃即可。
+        while (budget > 0) {
             world::MeshResult job;
             {
                 std::lock_guard<std::mutex> lk(uploadMutex_);
@@ -939,12 +944,27 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
                 continue;
             }
 
+            // 空网格：不建 GPU 资源、不占预算。
+            // 若之前有网格（比如方块被挖空），要把旧的 GPU 资源释放掉。
+            if (job.vertices.empty()) {
+                auto old = chunkGpu_.find(job.pos);
+                if (old != chunkGpu_.end()) {
+                    if (old->second.vao) glDeleteVertexArrays(1, &old->second.vao);
+                    if (old->second.vbo) glDeleteBuffers(1, &old->second.vbo);
+                    chunkGpu_.erase(old);
+                    chunkGpuCount_.store((int)chunkGpu_.size());
+                }
+                emptyDropped_.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+
             auto& gpu = chunkGpu_[job.pos];
             if (gpu.version > job.version) {
                 // 已有更新的版本，丢弃这次过期的结果
                 skipped_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
+            --budget;
 
             const GLsizeiptr bytes = (GLsizeiptr)(job.vertices.size() * sizeof(float));
             if (gpu.vao == 0) {
@@ -1038,6 +1058,7 @@ private:
     std::unordered_set<world::ChunkPos, world::ChunkPosHash> deadPositions_;
     std::atomic<int> uploadPending_{0};
     std::atomic<int> chunkGpuCount_{0};
+    std::atomic<long long> emptyDropped_{0};   // 空网格直接丢弃的数量
     std::atomic<long long> totalVertices_{0};
     std::atomic<long long> uploaded_{0};
     std::atomic<long long> skipped_{0};

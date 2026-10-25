@@ -32,7 +32,10 @@ inline constexpr int kMinRenderDistance = 2;
 inline constexpr int kMaxRenderDistance = 32;
 
 // 默认渲染距离（chunk 数）
-inline constexpr int kDefaultRenderDistance = 5;
+// R=12 → 加载半径 192 格、雾 180~188 格、远平面 288 格。
+// 实测代价：11025 个 chunk（方块数据 43 MB + 顶点约 93 MB），
+// 但其中只有 882 个有方块（地形只占 cy=3、4 两层），其余是空 chunk。
+inline constexpr int kDefaultRenderDistance = 12;
 
 // 雾终点 / 雾起点相对加载半径的偏移（格）
 inline constexpr float kFogEndInset   = 4.0f;
@@ -57,6 +60,9 @@ struct RenderConfig {
     float fogStart = 0.0f;           // 雾起点（格）
     float fogEnd = 0.0f;             // 雾终点（格）
     float farPlane = 0.0f;           // 投影远平面（格）
+
+    // 地形占据的竖直 chunk 层数（由 setTerrainExtent 注入，默认 1）
+    int terrainLayers = 1;
 
     RenderConfig() { recompute(); }
 
@@ -114,12 +120,38 @@ struct RenderConfig {
         return (double)totalChunks() * 4096.0 / (1024.0 * 1024.0);
     }
 
-    // 估算顶点显存（MB）：只有地表那一层有网格，
-    // 每 chunk 约 4608 顶点 × 6 float × 4 字节 ≈ 110 KB
+    // 估算顶点显存（MB）：只有地表附近那几层 chunk 有网格。
+    // solidLayers 由 terrain 的起伏幅度推出（见 expectedMeshedChunks）。
     double estimatedVertexMB() const {
-        const int solidLayers = 1;   // 当前地形只有 cy=-1 一层有方块
-        const int meshed = cylinderChunkCount(renderDistance, solidLayers);
+        const int meshed = expectedMeshedChunks();
         return (double)meshed * 4608.0 * 6.0 * 4.0 / (1024.0 * 1024.0);
+    }
+
+    // 本次加载范围内「真正会产生网格」的 chunk 数（上界）。
+    //
+    // 为什么需要它：竖直方向是 |dy| <= R 共 2R+1 层，但地形只占少数几层
+    // （R=12 时 25 层里只有 cy=3、4 两层有方块，其余 92% 是空 chunk）。
+    // capture 要等「已上传数达到这个值」才算画完。
+    //
+    // 注意这是**上界**：按「每层所有水平列都有方块」算。实际地形有高低，
+    // 某列只在部分层有方块（R=12 实测 660 个，而上界是 441×2=882）。
+    // 所以 capture 不能等满这个数，要等「上传队列清空且数量不再增长」。
+    int expectedMeshedChunks() const {
+        const int layers = terrainLayers > 0 ? terrainLayers : 1;
+        return cylinderChunkCount(renderDistance, layers);
+    }
+
+    // 由地形参数设定「有方块的竖直层数」。terrain.h 的 Config 决定这个值，
+    // 这里只存结果，避免 renderconfig 反向依赖 terrain。
+    void setTerrainExtent(int lowestBlockY, int highestBlockY) {
+        const int loChunk = floorDiv(lowestBlockY, kBlocksPerChunkSide);
+        const int hiChunk = floorDiv(highestBlockY, kBlocksPerChunkSide);
+        terrainLayers = hiChunk - loChunk + 1;
+        if (terrainLayers < 1) terrainLayers = 1;
+    }
+
+    static int floorDiv(int a, int b) {
+        return (a >= 0) ? (a / b) : -(((-a) + b - 1) / b);
     }
 
     // 是否超过软上限（只警告，不阻止——用户要求 R 无硬上限）
