@@ -110,23 +110,26 @@ inline void buildChunkVertices(const Chunk& chunk, std::vector<float>& out) {
                             break;
 
                         case 2:   // +X
-                            push(fx + 1, fy,     fz,     0.0f, 1.0f, layer);
+                            // 绕序必须是逆时针（从 +X 外面看）。原来顺序反了，
+                            // 开启 GL_CULL_FACE 后这个面会被整个剔掉（出现破洞）。
                             push(fx + 1, fy,     fz + 1, 1.0f, 1.0f, layer);
-                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer);
-
-                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer);
-                            push(fx + 1, fy + 1, fz,     0.0f, 0.0f, layer);
                             push(fx + 1, fy,     fz,     0.0f, 1.0f, layer);
+                            push(fx + 1, fy + 1, fz,     0.0f, 0.0f, layer);
+
+                            push(fx + 1, fy + 1, fz,     0.0f, 0.0f, layer);
+                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer);
+                            push(fx + 1, fy,     fz + 1, 1.0f, 1.0f, layer);
                             break;
 
                         case 3:   // -X
-                            push(fx, fy,     fz + 1, 0.0f, 1.0f, layer);
+                            // 同理，从 -X 外面看必须逆时针
                             push(fx, fy,     fz,     1.0f, 1.0f, layer);
-                            push(fx, fy + 1, fz,     1.0f, 0.0f, layer);
-
-                            push(fx, fy + 1, fz,     1.0f, 0.0f, layer);
-                            push(fx, fy + 1, fz + 1, 0.0f, 0.0f, layer);
                             push(fx, fy,     fz + 1, 0.0f, 1.0f, layer);
+                            push(fx, fy + 1, fz + 1, 0.0f, 0.0f, layer);
+
+                            push(fx, fy + 1, fz + 1, 0.0f, 0.0f, layer);
+                            push(fx, fy + 1, fz,     1.0f, 0.0f, layer);
+                            push(fx, fy,     fz,     1.0f, 1.0f, layer);
                             break;
 
                         case 4:   // +Z

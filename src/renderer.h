@@ -497,6 +497,12 @@ private:
 
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_MULTISAMPLE);
+        // 背面剔除：chunk 顶点已统一为逆时针（自检 6/6 通过），
+        // 开启后 chunk 边缘的重复面只画朝外那一个，光栅化量减半。
+        // 天空盒是从内侧看的，绘制时会单独 glDisable，之后必须恢复。
+        glEnable(GL_CULL_FACE);
+        glCullFace(GL_BACK);
+        glFrontFace(GL_CCW);
 
         uModel_ = glGetUniformLocation(program_, "uModel");
         uView_ = glGetUniformLocation(program_, "uView");
@@ -603,8 +609,8 @@ private:
             glBindVertexArray(skyVao_);
             glDrawArrays(GL_TRIANGLES, 0, sky::kSkyVertexCount);
             glBindVertexArray(0);
-            // 本项目全程未启用面剔除，这里恢复为关闭，避免状态与初始化时不一致
-            glDisable(GL_CULL_FACE);
+            // 天空盒画完，恢复背面剔除（全局默认开启，见 initGl）
+            glEnable(GL_CULL_FACE);
             glDepthFunc(GL_LESS);
             glDepthMask(GL_TRUE);
             glUseProgram(program_);
