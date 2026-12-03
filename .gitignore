@@ -43,3 +43,8 @@ output_side.png
 .vs/
 CMakeSettings.json
 CMakeUserPresets.json
+
+t# 诊断日志（t1.txt / t2.txt ...）
+t[0-9].txt
+_o.txt
+pout.txt
