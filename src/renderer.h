@@ -752,7 +752,7 @@ private:
                       (int)(st.fps + 0.5f), st.frame);
         rows.push_back(line);
 
-        std::snprintf(line, sizeof(line), "XYZ %.1f %.1f %.1f",
+        std::snprintf(line, sizeof(line), "XYZ %.3f %.3f %.3f",
                       st.px, st.py, st.pz);
         rows.push_back(line);
 
