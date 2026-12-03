@@ -497,6 +497,43 @@ gctl chunks
 > **`gpuChunks`/`uploaded` 会比 `chunks`/`built` 滞后一帧**，因为每帧限量上传 2 个 chunk。
 > 等一帧即追平，不是 bug。判断方块改动是否生效，应看 `solid` / `built` / `chunks`。
 
+#### `sfx` — 音效播放与音频状态
+
+```powershell
+gctl sfx status=1             # 只查状态，不触发
+gctl sfx name=dig             # 触发一个音效
+gctl sfx name=dig gain=0.5 pitch=1.2
+gctl sfx mute=1               # 静音
+gctl sfx mute=0               # 取消静音
+```
+
+```json
+{"ok":true,"id":1,"started":true,"backend":"WASAPI","rate":48000,
+ "muted":false,"voices":1,"triggered":7,"frames":505920,"played":true}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `started` | 音频设备是否已启动 |
+| `backend` | miniaudio 实际选中的后端名 |
+| `rate` | 设备采样率（可能不是 48000，蓝牙耳机常见 44100/16000） |
+| `muted` | 是否静音 |
+| `voices` | 当前正在混音的 voice 数 |
+| `triggered` | 累计触发次数（含被抢占的） |
+| `frames` | **设备回调累计拉走的帧数** |
+| `played` | 本次是否真的进了混音（静音时为 false） |
+
+**用 `frames` 判活，不要只看 `started`。** `started:true` 只说明
+`ma_device_start` 返回成功，驱动仍可能接受启动却不给回调。
+`frames` 每 10 ms 应该涨 480（@48k），停止增长就是设备卡死或被抢占。
+
+实测：间隔 5.439 秒，`frames` 涨 261600，折算 **48096.8 Hz**，误差 0.2%。
+
+已知音效名：`dig` / `place` / `step` / `jump` / `land`。
+
+> 静音时 `played` 返回 `false` 且 `triggered` 不增加——这样就能区分
+> 「静音了所以没声」和「音频坏了所以没声」，不必靠猜。
+
 #### `quit` — 让游戏自己退出
 
 ```powershell

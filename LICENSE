@@ -39,3 +39,5 @@ Each vendored library keeps a copy of its license in its own directory:
   license text is at the end of each header file
 - SQLite 3.54.1 (amalgamation)        - Public Domain
   src/third_party/sqlite/LICENSE.txt
+- miniaudio 0.11.26 (single header)   - Public Domain (or MIT No Attribution)
+  src/third_party/miniaudio/LICENSE.txt

@@ -260,6 +260,11 @@ struct HudState {
     // 提示
     bool  debugcube = true;
     bool  captured = false;     // 鼠标是否被捕获（false 时提示点击）
+
+    // 音频状态（M 键切换）。只在 HUD 上显示一行，方便确认静音开关生效。
+    bool  audioOn = false;      // 设备是否启动成功
+    bool  audioMuted = false;
+    int   audioVoices = 0;      // 当前正在播的 voice 数，用于确认音效真的在响
 };
 
 // ---------------- 截图请求 / 结果 ----------------
@@ -787,6 +792,16 @@ private:
                       st.renderDistance,
                       (double)st.fogStart, (double)st.fogEnd,
                       (double)st.farPlane);
+        rows.push_back(line);
+
+        // 音频状态。voices 数字会随音效播放跳动，是「确实在发声」的
+        // 可见证据——不用耳朵也能确认链路通。
+        if (st.audioOn) {
+            std::snprintf(line, sizeof(line), "AUDIO %s  VOICES %d",
+                          st.audioMuted ? "MUTED" : "ON", st.audioVoices);
+        } else {
+            std::snprintf(line, sizeof(line), "AUDIO OFF");
+        }
         rows.push_back(line);
 
         // 计算面板尺寸

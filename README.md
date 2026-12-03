@@ -50,6 +50,9 @@ simplegl.exe --frames 300           300 帧后自退
 simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
 simplegl.exe --world my.db          指定存档文件（默认 world.db）
 simplegl.exe --nostore              不读写存档，用于对照测试
+simplegl.exe --noaudio              不启音频设备
+simplegl.exe --mute                 启动即静音（游戏内按 M 切换）
+simplegl.exe --volume 0.5           总音量 0..1（默认 0.8）
 ```
 
 控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
@@ -377,6 +380,8 @@ src/chunkgen.h          单 chunk 地形生成（纯函数，同步/异步两条
 src/world.h             Chunk 容器、脏标记调度
 src/worldloader.h       区块流式加载调度（按玩家位置算 desired set + diff）
 src/storage.h           SQLite 存档（独立 I/O 线程，只存改过的 chunk）
+src/audio.h             音效合成与混音（纯 DSP）
+src/audio_device.cpp    miniaudio 设备封装（唯一接触 miniaudio 的地方）
 src/renderconfig.h      渲染配置：渲染距离（唯一可调源）→ 派生雾距/远平面/加载半径
 src/physics.h           AABB 碰撞与重力（纯函数，不认识 Player）
 src/raycast.h           体素射线拾取 DDA（不认识 Player）
@@ -652,6 +657,87 @@ R=16 时有 26301 块 × 4096 字节 = 103 MB。全存等于把噪声地形复�
 
 `experiments/persistence_selftest.cpp` 走真实链路（真启动存储线程、
 真写库、真读回），三段：写入→重开→未改块不写库。
+
+## 音效
+
+挖、放、脚步、起跳、落地各有独立音效，**全部由代码合成，没有任何音频文件**。
+
+| 文件 | 职责 |
+|---|---|
+| `src/audio.h` | 波形合成 + 混音器（纯 DSP，不碰设备） |
+| `src/audio_device.cpp` | miniaudio 设备封装（唯一接触 miniaudio 的地方） |
+
+### 为什么分成两个文件
+
+`miniaudio.h` 4.16 MB。把它 include 进 `audio.h` 会让每个包含 `audio.h`
+的翻译单元都编译一遍这 4 MB。所以 `MA_IMPLEMENTATION` 只放在
+`audio_device.cpp` 里，`audio.h` 只留声明。
+
+好处是 `audio_selftest` 只包含 `audio.h` 就能测波形，不需要声卡、
+不需要链接任何音频库，约 2 秒编译完。
+
+### 程序化合成
+
+| 音效 | 时长 | 做法 |
+|---|---|---|
+| Dig | 140 ms | 白噪声过低通做碎裂感 + 150 Hz 低频土体 |
+| Place | 100 ms | 更低截止（1.1 kHz）+ 95 Hz，比 dig 钝 |
+| Step | 70 ms | 极短噪声，触发时 gain 给 0.32 |
+| Jump | 160 ms | 240→520 Hz 指数滑音 |
+| Land | 160 ms | 80 Hz 闷响 + 少量灰尘噪声 |
+
+零版权风险、零体积。参数都在代码里，改一个数字就换手感。
+
+两个细节决定了它们不会听起来像电子合成器：
+
+- **包络有 attack**（2–4 ms 线性起音）。直接用 `exp` 起音会从 0 突跳到 1，
+  听感上是「咔」的一声爆音。自检里断言首样本 < 0.02。
+- **音高交替**。连续挖方块时同一个样本反复播会像复读机，
+  所以每次触发在 0.95/1.05 之间交替。
+
+### 混音与限幅
+
+16 个 voice，全忙时抢占「进度最靠后」的那个——快速连点时玩家想听的是
+最新一下，而被抢的那个本来也快播完了。
+
+软限幅分段：`|x| <= 0.8` 原样通过，超过后渐近到 1.0。
+第一版用了 `x/(1+|x|)`，实测把 0.9 峰值压到 0.47，动态范围全丢
+（gain=1.0 与 gain=0.25 的峰值只差 1.4 倍，听起来毫无区别）。
+
+### 采样率换算
+
+clip 自带 `sampleRate`（48000），播放时步进 = `clip.rate / device.rate × pitch`。
+所以设备开成 44100 甚至蓝牙耳机的 16000 都不用重新合成素材。
+
+### 线程模型
+
+```
+主线程  audio::play()     → 加锁写 voice 槽位
+回调线程 mixer.render()   → 取走、混音、写设备缓冲
+```
+
+主线程绝不调用会阻塞的同步接口，游戏逻辑不会被声卡卡住；
+回调线程也绝不碰 World / Player，只处理 float。
+
+### 实测 `[实测]`
+
+| 项目 | 结果 |
+|---|---|
+| 后端 | WASAPI 48000 Hz |
+| 设备回调速率 | 5.439 秒涨 261600 帧 = **48096.8 Hz**，误差 0.2% |
+| 触发 → voice | `voices:0 → 1`，`triggered` 累加 |
+| 静音时 | `played:false` 且 `triggered` 不增加（能区分静音和故障） |
+| exe 体积 | 380 KB → 1.72 MB（miniaudio 编进去） |
+| 首次构建 | audio_device.obj 约 15 秒，之后缓存复用 |
+
+**判断音频是否真的在跑，看 `gctl sfx status=1` 的 `frames` 字段，
+不要只看 `started`。** `started:true` 只说明 `ma_device_start` 返回成功，
+驱动仍可能接受启动却不给回调；`frames` 每 10 ms 应该涨 480。
+
+`experiments/audio_selftest.cpp` 覆盖 69 项：时长/峰值/起音无爆音、
+合成可重现、五个音效两两相关系数 < 0.8、未触发时纯静音、
+播完自动回收、采样率换算、pitch、voice 抢占上限、gain 线性度、
+空素材与越界枚举不崩。
 
 ## 方块材质：纹理数组
 

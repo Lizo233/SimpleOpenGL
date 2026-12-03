@@ -18,6 +18,7 @@
 #include <string>
 
 #include "gctl.h"
+#include "audio.h"
 #include "input.h"
 #include "player.h"
 #include "raycast.h"
@@ -106,6 +107,7 @@ public:
         if (cmd.verb == "fly")         return cmdFly(raw, id);
         if (cmd.verb == "jump")        return cmdJump(id);
         if (cmd.verb == "debugcube")   return cmdDebugCube(raw, id);
+        if (cmd.verb == "sfx")         return cmdSfx(raw, id);
         if (cmd.verb == "hud")         return cmdHud(raw, id);
         if (cmd.verb == "speed")       return cmdSpeed(raw, id);
         if (cmd.verb == "renderdist")  return cmdRenderDist(raw, id);
@@ -448,6 +450,85 @@ private:
     std::string cmdJump(long long id) {
         input_.requestJump();
         return "{\"ok\":true,\"id\":" + std::to_string(id) + "}";
+    }
+
+    // ---------------- sfx：直接触发一个音效 ----------------
+    // 用途：Agent 无法用耳朵验收，但可以用它确认「播放链路通」
+    // （activeVoices 从 0 变 1 再回 0）。也方便单独听某一个音效。
+    //   gctl sfx name=dig
+    //   gctl sfx name=place gain=0.5 pitch=1.2
+    //   gctl sfx mute=1        静音
+    //   gctl sfx mute=0        取消静音
+    //   gctl sfx status=1      只查状态不触发
+    std::string cmdSfx(const std::string& raw, long long id) {
+        double v = 0.0;
+
+        // 静音开关优先：给了 mute 就只改静音，不触发音效
+        if (jsonFindNumber(raw, "mute", v)) {
+            const bool m = (v != 0.0);
+            audio::setMuted(m);
+            return std::string("{\"ok\":true,\"id\":") + std::to_string(id) +
+                   ",\"muted\":" + (m ? "true" : "false") + "}";
+        }
+
+        const bool statusOnly = jsonFindNumber(raw, "status", v) && v != 0.0;
+
+        // 音效名 -> 枚举。名字取自 Sfx 枚举，全小写。
+        static const struct { const char* name; audio::Sfx id; } kNames[] = {
+            {"dig",   audio::Sfx::Dig},
+            {"place", audio::Sfx::Place},
+            {"step",  audio::Sfx::Step},
+            {"jump",  audio::Sfx::Jump},
+            {"land",  audio::Sfx::Land},
+        };
+
+        std::string want;
+        jsonFindString(raw, "name", want);
+        float gain = 1.0f;
+        float pitch = 1.0f;
+        if (jsonFindNumber(raw, "gain", v))  gain  = (float)v;
+        if (jsonFindNumber(raw, "pitch", v)) pitch = (float)v;
+
+        bool played = false;
+        if (!statusOnly && !want.empty()) {
+            bool known = false;
+            for (const auto& e : kNames) {
+                if (want == e.name) { known = true; break; }
+            }
+            if (!known) {
+                return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                       ",\"error\":\"unknown_sfx\",\"name\":\"" + want + "\"" +
+                       ",\"known\":[\"dig\",\"place\",\"step\",\"jump\",\"land\"]}";
+            }
+            for (const auto& e : kNames) {
+                if (want == e.name) {
+                    // 静音时 play() 内部直接返回，不会产生 voice。
+                    // played 必须如实反映「有没有真的进混音」，
+                    // 否则调用方看到 played:true 却听不到声，无从判断是静音还是坏了。
+                    if (!audio::muted() && audio::isStarted()) {
+                        audio::play(e.id, gain, pitch);
+                        played = audio::mixer().activeVoices() > 0;
+                    }
+                    break;
+                }
+            }
+        }
+
+        char buf[420];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"id\":%lld,\"started\":%s,\"backend\":\"%s\","
+                      "\"rate\":%d,\"muted\":%s,\"voices\":%d,\"triggered\":%llu,"
+                      "\"frames\":%llu,\"played\":%s}",
+                      id,
+                      audio::isStarted() ? "true" : "false",
+                      audio::backendName(),
+                      audio::deviceSampleRate(),
+                      audio::muted() ? "true" : "false",
+                      audio::mixer().activeVoices(),
+                      (unsigned long long)audio::mixer().triggered(),
+                      (unsigned long long)audio::framesRendered(),
+                      played ? "true" : "false");
+        return std::string(buf);
     }
 
     // ---------------- speed：速度倍率（等价于按 - / = / 0）----------------

@@ -11,13 +11,13 @@ set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
 
 if not exist build mkdir build
 
-set "INC=/I src /I src\third_party /I src\third_party\glad /I src\third_party\GLFW /I src\third_party\glm /I src\third_party\sqlite"
-set "LIBS=/link /LIBPATH:libs glfw3dll.lib opengl32.lib user32.lib gdi32.lib shell32.lib ws2_32.lib winmm.lib"
+set "INC=/I src /I src\third_party /I src\third_party\glad /I src\third_party\GLFW /I src\third_party\glm /I src\third_party\sqlite /I src\third_party\miniaudio"
+set "LIBS=/link /LIBPATH:libs glfw3dll.lib opengl32.lib user32.lib gdi32.lib shell32.lib ws2_32.lib winmm.lib ole32.lib"
 
-rem ---- SQLite amalgamation（单独编译并缓存）----
-rem sqlite3.c 有 9.5MB，全量编译约 10 秒。它几乎不会变，
-rem 所以只在 obj 不存在、或源码比 obj 新时才重编，避免每次构建都多等 10 秒。
-rem /W0 是因为第三方代码不打算改，让它过 W3 只会刷一堆无关警告。
+rem ---- SQLite amalgamation (compiled and cached separately) ----
+rem sqlite3.c is 9.5MB and takes ~10s to compile. It almost never changes,
+rem so only rebuild when the obj is missing or the source is newer.
+rem /W0 because this is third-party code we do not intend to modify.
 set "SQLITE_SRC=src\third_party\sqlite\sqlite3.c"
 set "SQLITE_OBJ=build\sqlite3.obj"
 set "NEED_SQLITE=0"
@@ -36,11 +36,35 @@ if "%NEED_SQLITE%"=="1" (
   if errorlevel 1 (echo SQLITE_BUILD_FAILED & exit /b 1)
 ) else (
   echo === sqlite3.obj up to date ===
+) 
+
+rem ---- audio device layer (miniaudio, compiled once and cached) ----
+rem miniaudio.h is a 4.16MB single-header with MA_IMPLEMENTATION, taking
+rem ~15s to compile. Like sqlite it almost never changes, so cache the obj.
+rem /W0 for the same reason as above.
+set "AUDIO_SRC=src\audio_device.cpp"
+set "AUDIO_OBJ=build\audio_device.obj"
+set "NEED_AUDIO=0"
+if not exist "%AUDIO_OBJ%" set "NEED_AUDIO=1"
+if exist "%AUDIO_OBJ%" (
+  for %%A in ("%AUDIO_SRC%") do (
+    for %%B in ("%AUDIO_OBJ%") do (
+      if %%~tA GTR %%~tB set "NEED_AUDIO=1"
+    )
+  )
+)
+if "%NEED_AUDIO%"=="1" (
+  echo === building audio_device.obj ===
+  cl /nologo /c /std:c++20 /EHsc /utf-8 /MD /O2 /W0 %INC% ^
+     "%AUDIO_SRC%" /Fo:"%AUDIO_OBJ%"
+  if errorlevel 1 (echo AUDIO_BUILD_FAILED & exit /b 1)
+) else (
+  echo === audio_device.obj up to date ===
 )
 
 echo === building simplegl.exe ===
 cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /W3 %INC% ^
-   src\main.cpp src\third_party\glad\glad.c "%SQLITE_OBJ%" ^
+   src\main.cpp src\third_party\glad\glad.c "%SQLITE_OBJ%" "%AUDIO_OBJ%" ^
    /Fe:simplegl.exe /Fo:build\ %LIBS%
 if errorlevel 1 (echo GAME_BUILD_FAILED & exit /b 1)
 

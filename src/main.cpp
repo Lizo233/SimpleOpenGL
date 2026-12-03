@@ -49,6 +49,7 @@
 #include "hotbar.h"
 #include "storage.h"
 #include "worldloader.h"
+#include "audio.h"        // 只有声明；miniaudio 实现在 audio_device.cpp
 
 // renderer.h 的静态成员定义（本处唯一）
 render::PngWriter render::Renderer::s_pngWriter = nullptr;
@@ -388,12 +389,22 @@ int main(int argc, char** argv) {
     long long autoExitFrames = 0;
     bool useStorage = true;      // --nostore：禁用存档，用于对照测试
     std::string worldDbPath;     // --world <path>：指定存档文件
+    bool useAudio = true;        // --noaudio：不启音频设备，用于对照测试
+    bool audioMuted = false;     // --mute：启动时静音
+    double audioGain = 0.8;      // --volume <0..1>：总音量
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--control") == 0) {
             controlEnabled = true;
         } else if (std::strcmp(argv[i], "--nostore") == 0) {
             useStorage = false;
+        } else if (std::strcmp(argv[i], "--noaudio") == 0) {
+            useAudio = false;
+        } else if (std::strcmp(argv[i], "--mute") == 0) {
+            audioMuted = true;
+        } else if (std::strcmp(argv[i], "--volume") == 0 && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            audioGain = (v < 0.0) ? 0.0 : (v > 1.0 ? 1.0 : v);
         } else if (std::strcmp(argv[i], "--world") == 0 && i + 1 < argc) {
             worldDbPath = argv[++i];
         } else if (std::strcmp(argv[i], "--capture") == 0) {
@@ -422,6 +433,11 @@ int main(int argc, char** argv) {
     // 想验证存档相关行为时用 --world 指定临时库并显式去掉此限制。
     if (captureMode && worldDbPath.empty()) {
         useStorage = false;
+    }
+    // 截图/自检模式也不开音频设备：一是没必要出声，二是无头环境
+    // 没有声卡时会多花几百毫秒在设备枚举失败上。
+    if (captureMode) {
+        useAudio = false;
     }
 
     if (!glfwInit()) {
@@ -525,6 +541,31 @@ int main(int argc, char** argv) {
     } else {
         LOG_INFO << "--nostore：本次运行不读写存档";
     }
+
+    // ---------------- 音频（独立设备回调线程） ----------------
+    // 打开失败不致命：play() 变空操作，游戏照跑，只是没声。
+    // 声卡被独占、蓝牙耳机重连、虚拟机没音频设备都会走到这条路径，
+    // 因此绝不能让它影响主流程。
+    bool audioOk = false;
+    if (useAudio) {
+        audioOk = audio::start();
+        if (audioOk) {
+            audio::setMuted(audioMuted);
+            LOG_INFO << "音频已启动: " << audio::backendName()
+                     << " " << audio::deviceSampleRate() << " Hz"
+                     << (audioMuted ? "（静音）" : "");
+        } else {
+            LOG_WARN << "音频启动失败，本次运行无声音";
+        }
+    } else {
+        LOG_INFO << "--noaudio：本次运行不启音频";
+    }
+
+    // 统一的播放出口：把总音量乘进去，调用点不必各自记着乘。
+    // 静音由 audio_device 内部拦，这里只负责音量。
+    const auto sfx = [audioGain](audio::Sfx id, float gain = 1.0f, float pitch = 1.0f) {
+        audio::play(id, static_cast<float>(audioGain) * gain, pitch);
+    };
 
     // HUD 初始开关（--hud off 可关掉，便于截图时不受遮挡）
     renderer.setHudEnabled(hudOnStartup);
@@ -723,6 +764,11 @@ int main(int argc, char** argv) {
         hs.debugcube = debugcube::enabled();
         hs.captured = inputCtl.captured();
 
+        // 音频状态。activeVoices 每次都要现取，它是「正在发声」的活证据。
+        hs.audioOn = audio::isStarted();
+        hs.audioMuted = audio::muted();
+        hs.audioVoices = audio::mixer().activeVoices();
+
         // 物品栏：拷贝一份快照给渲染线程（不传指针，避免数据竞争）
         hs.hotbarSlots = game::kHotbarSlots;
         hs.hotbarSelected = hotbar.selected;
@@ -855,6 +901,7 @@ int main(int argc, char** argv) {
         ctl.stop();
         gameWorld.shutdown();
         storage.shutdown();
+        audio::stop();
         renderer.shutdown();
         glfwDestroyWindow(window);
         glfwTerminate();
@@ -896,6 +943,14 @@ int main(int argc, char** argv) {
     const double startTime = glfwGetTime();
     long long mainLoopCount = 0;
     double lastInputTime = startTime;
+
+    // 脚步节拍：累计走过的水平距离，每满 1.9 格触发一次。
+    // 放在循环外，跨帧累积才有效（放里面会被清零，永远走不到一步）。
+    float stepPhase = 0.0f;
+    bool  stepAlt   = false;
+    // 挖/放的音高交替：同一样本连播会像复读机，一高一低就有节奏感了。
+    bool  digPitchAlt   = false;
+    bool  placePitchAlt = false;
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
@@ -957,9 +1012,51 @@ int main(int argc, char** argv) {
             pin.jump    = inputCtl.takeJumpRequest();
             pin.fast    = st.fast;
 
+            // 音效触发点必须在 update 之前记下「上一帧是否在地面」，
+            // 因为落地判定发生在 update 内部，事后拿到的已经是新状态。
+            const bool wasOnGround = player.onGround();
+            const float prevVy = player.vy();
+            const glm::vec3 prevPos = player.pos();
+
+            // 起跳音效：跳跃请求被接受（在地面且按了跳）时响
+            if (pin.jump && wasOnGround && !player.flyMode()) {
+                sfx(audio::Sfx::Jump, 0.55f);
+            }
+
             // 每帧都推进：即使无输入也要走重力与落地判定
             player.update(pin, fdt, gameWorld);
             inputCtl.consumeMouse();
+
+            // 落地音效：上一帧在空中、这一帧在地面，且下落速度够大。
+            // 阈值 3.0 格/秒：从半格高的台阶走下来不该响，
+            // 否则连续下坡会像打字机一样咔咔响。
+            if (!wasOnGround && player.onGround() && prevVy < -3.0f) {
+                // 下落越快越响，但夹在 0.3~0.9 之间，避免高处摔落震耳朵
+                const float strength = (std::min)(0.9f, 0.30f + (-prevVy) * 0.012f);
+                sfx(audio::Sfx::Land, strength, 0.92f + (-prevVy) * 0.004f);
+            }
+
+            // 脚步：在地面且有水平位移时按固定间隔触发。
+            // 不用「每帧都响」——240fps 下会变成嗡嗡的噪声。
+            if (player.onGround() && !player.flyMode()) {
+                const float dx = player.pos().x - prevPos.x;
+                const float dz = player.pos().z - prevPos.z;
+                const float moved = std::sqrt(dx * dx + dz * dz);
+                if (moved > 1e-4f) {
+                    stepPhase += moved;
+                    // 每走 1.9 格一步（约等于人走两步的节奏）
+                    if (stepPhase >= 1.9f) {
+                        stepPhase = 0.0f;
+                        // 每步微调音高，否则同一个样本反复播会像机器
+                        stepAlt = !stepAlt;
+                        sfx(audio::Sfx::Step,
+                            st.fast ? 0.5f : 0.32f,
+                            stepAlt ? 1.04f : 0.96f);
+                    }
+                }
+            } else {
+                stepPhase = 0.0f;   // 离地就重置，避免落地瞬间补响一步
+            }
 
             // 区块流式加载：玩家跨 chunk 时才真正计算 diff。
             //
@@ -1007,6 +1104,12 @@ int main(int argc, char** argv) {
                 LOG_INFO << "HUD " << (on ? "显示" : "隐藏");
             }
 
+            // 静音开关（M 键）
+            if (inputCtl.takeMuteToggle()) {
+                const bool m = audio::toggleMuted();
+                LOG_INFO << "音频 " << (m ? "已静音" : "已取消静音");
+            }
+
             // 填充 HUD 数据（与 capture 路径共用同一个 lambda，避免两处漂移）
             fillHud();
 
@@ -1015,6 +1118,12 @@ int main(int argc, char** argv) {
                 const std::string r = handler.doDig();
                 if (r.find("\"ok\":false") != std::string::npos) {
                     LOG_DEBUG << "挖掘失败: " << r;
+                } else {
+                    // 只在真挖到了才响：对着空气点左键不该有声音反馈。
+                    // 音高微随机（0.94~1.06），连续挖同一格不会像复读机。
+                    sfx(audio::Sfx::Dig, 0.62f,
+                        digPitchAlt ? 1.05f : 0.95f);
+                    digPitchAlt = !digPitchAlt;
                 }
             }
             for (int n = inputCtl.takePlaceClicks(); n > 0; --n) {
@@ -1026,6 +1135,10 @@ int main(int argc, char** argv) {
                 const std::string r = handler.doPlace(hotbar.current());
                 if (r.find("\"ok\":false") != std::string::npos) {
                     LOG_DEBUG << "放置失败: " << r;
+                } else {
+                    sfx(audio::Sfx::Place, 0.55f,
+                        placePitchAlt ? 1.04f : 0.97f);
+                    placePitchAlt = !placePitchAlt;
                 }
             }
 
@@ -1089,6 +1202,7 @@ int main(int argc, char** argv) {
     ctl.stop();
     gameWorld.shutdown();
     storage.shutdown();
+    audio::stop();
     renderer.shutdown();
     glfwDestroyWindow(window);
     glfwTerminate();

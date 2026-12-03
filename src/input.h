@@ -153,6 +153,8 @@ private:
                 self->speedReset_ = true;     // 恢复默认速度
             } else if (key == GLFW_KEY_G) {
                 self->hudToggle_ = true;      // 显示 / 隐藏 HUD
+            } else if (key == GLFW_KEY_M) {
+                self->muteToggle_ = true;     // 静音开关
             } else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_9) {
                 // 数字键 1-9 -> 选中物品栏对应格。
                 // GLFW_KEY_1..GLFW_KEY_9 是连续的值，所以键值减基址就是索引。
@@ -295,6 +297,14 @@ public:
     }
     void requestHudToggle() { hudToggle_ = true; }
 
+    // 静音开关（M 键的按下沿）
+    bool takeMuteToggle() {
+        const bool v = muteToggle_;
+        muteToggle_ = false;
+        return v;
+    }
+    void requestMuteToggle() { muteToggle_ = true; }
+
     // 物品栏选中变化（数字键 1-9 / 滚轮）。
     //
     // 两种语义必须分开表达，不能挤进一个 int：
@@ -332,6 +342,7 @@ private:
     bool firstMouse_ = true;
     double lastX_ = 0.0, lastY_ = 0.0;
     bool hudToggle_ = false;
+    bool muteToggle_ = false;
 
     int digClicks_ = 0;
     int placeClicks_ = 0;
