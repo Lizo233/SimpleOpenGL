@@ -48,9 +48,22 @@ simplegl.exe --control              开启控制通道（默认关闭）
 simplegl.exe --control --seconds 60 60 秒后自退
 simplegl.exe --frames 300           300 帧后自退
 simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
+simplegl.exe --world my.db          指定存档文件（默认 world.db）
+simplegl.exe --nostore              不读写存档，用于对照测试
 ```
 
 控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
+
+### 存档
+
+挖掉和放下的方块默认写进 `world.db`（SQLite），退出再进还在。
+玩家位置一并保存，下次从原地出生。
+
+只存**被玩家改过**的 chunk。没动过的块每次按噪声重新生成，
+结果完全一致，存它只是浪费空间——R=16 时全存要 103 MB。
+
+`--capture` / `--side` 是自检路径，会自动关掉存档，除非你显式
+用 `--world` 指定了一个临时库。
 
 ### 防止把自己卡住
 
@@ -360,8 +373,10 @@ WorldLoader  ← 新增调度层：算 desired set、diff、调 World/Renderer
 ```
 src/chunk.h             Chunk 数据模型与坐标换算（纯数据）
 src/chunkmesh.h         顶点生成（纯函数）
-src/world.h             Chunk 容器、单 chunk 地形生成、脏标记调度
+src/chunkgen.h          单 chunk 地形生成（纯函数，同步/异步两条路径共用）
+src/world.h             Chunk 容器、脏标记调度
 src/worldloader.h       区块流式加载调度（按玩家位置算 desired set + diff）
+src/storage.h           SQLite 存档（独立 I/O 线程，只存改过的 chunk）
 src/renderconfig.h      渲染配置：渲染距离（唯一可调源）→ 派生雾距/远平面/加载半径
 src/physics.h           AABB 碰撞与重力（纯函数，不认识 Player）
 src/raycast.h           体素射线拾取 DDA（不认识 Player）
@@ -589,6 +604,55 @@ gctl place                    # 在命中面外侧放方块（可加 block=2 指
 `experiments/raycast_selftest.cpp` 覆盖：轴向命中与法线、斜射不漏格、
 超出 reach、跳过起点、视线方向与渲染器一致。
 
+## 存档
+
+挖掉和放下的方块写进 SQLite（`world.db`），退出再进还在。
+玩家位置一并保存，下次从原地出生。
+
+| 文件 | 职责 |
+|---|---|
+| `src/storage.h` | `ChunkStorage`：独立 I/O 线程，队列交换，不碰 World |
+| `src/chunkgen.h` | 库里没有的 chunk 由存储线程现生成 |
+
+### 只存改过的 chunk
+
+`Chunk` 有 `modified` 标志。地形生成和存档载入都不置位，
+只有 `World::setBlockAt`（玩家挖放路径）置位。
+
+R=16 时有 26301 块 × 4096 字节 = 103 MB。全存等于把噪声地形复制一份，
+而它每次生成结果完全一致。实测挖一个方块后退出，只提交 1 个 chunk，
+库文件 16 KB。
+
+**为什么不用「和生成结果比对」代替标志位**：玩家挖了又放回原位，
+内容与生成结果相同，但这次改动仍需记录——否则以后调地形参数，
+这块会被重新生成成别的东西，而玩家明明定过它。这个区别只有
+写入时才知道，事后比不出来。
+
+### 三条写入时机
+
+| 时机 | 路径 |
+|---|---|
+| chunk 卸载（走远了） | `WorldLoader::onUnload` 回调里先快照再 `removeChunk` |
+| 程序退出 | `saveAllModified()` 遍历所有 `isModified` 的块 |
+| 玩家位置 | 退出时写进 `meta` 表 |
+
+顺序不能反：`onUnload` 必须在 `removeChunk` **之前**，否则数据已丢。
+退出流程是「先落盘 → 停工作线程 → 停渲染器」。
+
+### 实测 `[实测]`
+
+| 场景 | 结果 |
+|---|---|
+| 挖 (0,63,0) 后退出 | `提交 1 个改动过的 chunk，全部完成` |
+| 重启后 getblock | `block=0`，旁边 (0,63,1) 仍是 1 |
+| solid 计数 | 13209288 → 13209287（正好少一个） |
+| 第二次退出 | `提交 0 个`（dirty 已清，不重复写） |
+| 传送到 (40,80,-30) 后重启 | 恢复到 (40,79.99,-30)，日志 `从存档恢复玩家位置` |
+| 库文件大小 | 16 KB（1 个 chunk + meta） |
+
+`experiments/persistence_selftest.cpp` 走真实链路（真启动存储线程、
+真写库、真读回），三段：写入→重开→未改块不写库。
+
 ## 方块材质：纹理数组
 
 方块用 `GL_TEXTURE_2D_ARRAY` 贴图，不再是纯顶点色。
@@ -632,7 +696,9 @@ glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 |---|---|
 | `src/chunk.h` | 数据模型与坐标换算（纯数据，不碰 GL） |
 | `src/chunkmesh.h` | 由 Chunk 生成顶点（纯函数，可单测） |
-| `src/world.h` | Chunk 容器、地形生成、脏标记调度 |
+| `src/chunkgen.h` | 由坐标生成方块数据（纯函数，同步/异步两条路径共用） |
+| `src/world.h` | Chunk 容器、脏标记调度 |
+| `src/storage.h` | SQLite 存档，独立 I/O 线程 |
 
 ### 坐标换算必须用向下取整
 
