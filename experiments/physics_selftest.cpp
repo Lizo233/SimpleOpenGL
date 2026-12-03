@@ -251,6 +251,103 @@ static void testBlockOverlapsBody() {
     std::printf("  5 项边界判定完成\n");
 }
 
+// 11. 落地必须一步吸附到整数面，不能停在半空再慢慢下沉
+//
+// 症状来源：旧实现在撞地时把位置退回「移动前」，而那是 vel*dt 的一个
+// 子步，所以人停在离地面还有一点空隙的地方（实测 0.04）。之后每帧
+// 速度变大、子步变细，空隙逐帧缩小——看起来就是落定后还在缓慢下沉。
+static void testLandingSnap() {
+    std::printf("[test] 落地一步吸附（不下沉）\n");
+    world::World w;
+    makeGround(w, 8);
+
+    physics::Body b;
+    b.pos = glm::vec3(0.0f, 6.0f, 0.0f);
+
+    // 逐帧记录，找出「第一次 onGround 变 true」时的 y 与之后 30 帧的 y。
+    const float dt = 1.0f / 60.0f;
+    bool landed = false;
+    float landY = 0.0f;
+    float minAfter = 1e9f, maxAfter = -1e9f;
+    int framesAfter = 0;
+
+    for (int i = 0; i < 600; ++i) {
+        physics::step(w, b, glm::vec3(0, 0, 0), false, dt, true, 0.0f);
+        if (!landed && b.onGround) {
+            landed = true;
+            landY = b.pos.y;
+        } else if (landed) {
+            if (framesAfter < 30) {
+                minAfter = std::min(minAfter, b.pos.y);
+                maxAfter = std::max(maxAfter, b.pos.y);
+                ++framesAfter;
+            }
+        }
+    }
+
+    std::printf("  首次落地 y=%.6f，之后 30 帧 y 范围 [%.6f, %.6f]\n",
+                landY, minAfter, maxAfter);
+
+    check(landed, "应该落地");
+    // 核心断言：落地那一帧就已经在整数面上
+    check(std::fabs(landY) < 1e-5f, "落地瞬间 y 就是 0（不是 0.04 之类的残余）");
+    // 之后不能有任何漂移
+    check(std::fabs(minAfter - maxAfter) < 1e-6f, "落地后 30 帧 y 完全不动");
+    check(std::fabs(b.pos.y) < 1e-5f, "最终 y 精确为 0");
+}
+
+// 12. 从任意高度、任意帧率落地都应精确吸附
+static void testLandingSnapVarious() {
+    std::printf("[test] 不同高度/帧率都精确吸附\n");
+
+    struct Case { float fromY; float dt; const char* label; };
+    const Case cases[] = {
+        {3.0f,   1.0f / 60.0f,  "y=3  dt=1/60"},
+        {17.3f,  1.0f / 60.0f,  "y=17.3 dt=1/60"},
+        {64.0f,  1.0f / 144.0f, "y=64 dt=1/144"},
+        {50.0f,  1.0f / 30.0f,  "y=50 dt=1/30"},
+        {2.5f,   1.0f / 240.0f, "y=2.5 dt=1/240"},
+    };
+
+    for (const auto& c : cases) {
+        world::World w;
+        makeGround(w, 8);
+        physics::Body b;
+        b.pos = glm::vec3(0.0f, c.fromY, 0.0f);
+
+        const int steps = (int)(c.fromY * 2.0f / c.dt) + 400;
+        for (int i = 0; i < steps; ++i) {
+            physics::step(w, b, glm::vec3(0, 0, 0), false, c.dt, true, 0.0f);
+        }
+
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "%s -> y=%.8f 精确为 0", c.label, b.pos.y);
+        check(std::fabs(b.pos.y) < 1e-5f, buf);
+        if (std::fabs(b.pos.y) >= 1e-5f) {
+            std::printf("      实得 %.8f\n", b.pos.y);
+        }
+    }
+}
+
+// 13. 高处落地不应弹出负零
+static void testNoNegativeZero() {
+    std::printf("[test] 落地不产生 -0.0\n");
+
+    world::World w;
+    makeGround(w, 8);
+    physics::Body b;
+    b.pos = glm::vec3(0.0f, 12.0f, 0.0f);
+
+    for (int i = 0; i < 600; ++i) {
+        physics::step(w, b, glm::vec3(0, 0, 0), false, 1.0f / 60.0f, true, 0.0f);
+    }
+
+    // signbit 能区分 +0 和 -0，数值比较区分不了
+    const bool negZero = std::signbit(b.pos.y);
+    std::printf("  y=%.6f  signbit=%d\n", b.pos.y, negZero ? 1 : 0);
+    check(!negZero, "y 不应是负零（HUD 会显示 -0.000）");
+}
+
 int main() {
     std::printf("=== 物理自检 ===\n\n");
     testFall();
@@ -272,6 +369,12 @@ int main() {
     testStuckEscape();
     std::printf("\n");
     testBlockOverlapsBody();
+    std::printf("\n");
+    testLandingSnap();
+    std::printf("\n");
+    testLandingSnapVarious();
+    std::printf("\n");
+    testNoNegativeZero();
 
     std::printf("\n=== 结果：%s（失败 %d 项）===\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

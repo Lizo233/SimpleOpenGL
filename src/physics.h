@@ -110,6 +110,31 @@ inline bool moveAxis(const world::World& w, Body& body, int axis, float delta) {
             // 已困住：允许这一步（哪怕是重叠的），让玩家能往外挪出去
             return false;
         }
+
+        // 向下落地时不要简单退回 old。
+        //
+        // 退回会让身体停在「离地面还有一点空隙」的位置：本次位移是
+        // vel*dt 的一个子步，空隙最多一个 stepDelta（≈0.04）。之后每帧
+        // 速度变大、子步变细，空隙就一帧一帧地缩小——视觉上像落定后
+        // 还在慢慢往下沉（实测从 0.04 缓降到 0）。
+        //
+        // 方块顶面必然是整数 y，所以直接吸附到 new 的上方那个整数面。
+        // 用 ceil 而不是 floor：从 64.0 下沉 0.04 得 63.96，floor 是 63
+        // （那是方块底面，会把人塞进地里），ceil 才是 64（方块顶面）。
+        if (axis == 1 && delta < 0.0f) {
+            float snapped = std::ceil(body.pos[axis]);
+            // ceil 对负小数的结果是 -0.0（数值等于 0 但符号位为负）。
+            // 归一化成 +0，否则 HUD 上会显示 "-0.000" 这种看着像 bug 的读数。
+            if (snapped == 0.0f) snapped = 0.0f;
+            if (snapped != body.pos[axis]) {
+                body.pos[axis] = snapped;
+                if (!collides(w, body.pos)) {
+                    return true;      // 吸附成功，等价于「被挡住」
+                }
+            }
+            // 吸附位置反而重叠（脚底本就已在方块内），退回 old 走原逻辑
+        }
+
         body.pos[axis] = old;      // 正常情况：回退
         return true;
     }
