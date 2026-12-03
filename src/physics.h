@@ -209,6 +209,24 @@ inline void step(const world::World& w, Body& body, const glm::vec3& horizontalV
             // 否则 vy 会一直累积成很大的负值（实测落地后还读到 -25），
             // 虽然位置被挡住看不出问题，但读数错、且一旦离地会瞬间弹射。
             body.vel.y = 0.0f;
+
+            // 吸附到脚下整数面，否则会停在离地面一点点的地方然后缓慢下沉。
+            //
+            // 实测轨迹（240fps，vy=-40.7）：一帧位移 0.069，从 y=64.0804
+            // 落到 64.0114。这个位置本身不碰撞（脚底 64.0115 > 地面 64.0），
+            // 但 0.02 的探针碰到了，于是 onGround 置位、vy 清零。
+            // 此后每帧只位移 gravity*dt²≈0.0003，一帧帧往下蹭——
+            // 正是用户看到的「停在 0.0X 再慢慢到 0」。
+            //
+            // 这里的 pos.y 一定是「脚底略高于地面」的状态，而地面顶面是整数，
+            // 所以 floor 就是那个面。用 floor 而不是 ceil：若是 ceil 会取到
+            // 65（不碰地面），人被抬到半空。
+            // 间距有上界（探针 0.02 + 一帧位移），不会误吸附到下一层。
+            float ground = std::floor(body.pos.y);
+            if (ground == 0.0f) ground = 0.0f;   // 归一化 -0.0
+            glm::vec3 snapped = body.pos;
+            snapped.y = ground;
+            if (!collides(w, snapped)) body.pos.y = ground;
         }
     }
 }

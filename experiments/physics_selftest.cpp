@@ -348,6 +348,67 @@ static void testNoNegativeZero() {
     check(!negZero, "y 不应是负零（HUD 会显示 -0.000）");
 }
 
+// 14. 真实游戏参数下的落地（240fps + 终端速度）
+//
+// 这条是回归测试的重点：前三个测试用 dt=1/60、落速 -9，落地瞬间一定
+// 会撞到方块，走的是 moveAxis 里的吸附分支。但真实游戏是 240fps、
+// 终端速度 -50，最后一帧只落 0.07~0.2，常常「停在离地面 0.01 的地方
+// 而不碰撞」，靠 0.02 探针发现地面。那条路径不吸附就会缓慢下沉。
+//
+// 实测（修复前）落地位 y=64.0114，之后 5 个不同值：64.01 / 64.0103 /
+// 64.0105 / 64.0111 / 64.0114。修复后恒为 64。
+static void testLandingRealFps() {
+    std::printf("[test] 真实参数落地（240fps + 终端速度）\n");
+
+    struct Case { float dt; float fromY; const char* label; };
+    const Case cases[] = {
+        {1.0f / 240.0f, 90.0f, "240fps 从 y=90"},
+        {1.0f / 240.0f, 64.5f, "240fps 从 y=64.5"},
+        {1.0f / 144.0f, 90.0f, "144fps 从 y=90"},
+        {1.0f / 60.0f,  90.0f, " 60fps 从 y=90"},
+    };
+
+    for (const auto& c : cases) {
+        // 地面方块顶面在 y=64（方块占 63..64）
+        world::World w;
+        for (int x = -4; x < 4; ++x) {
+            for (int z = -4; z < 4; ++z) {
+                w.setBlockAt(x, 63, z, world::kBlockGrass);
+            }
+        }
+
+        physics::Body b;
+        b.pos = glm::vec3(0.0f, c.fromY, 0.0f);
+
+        // 跑到落地，再多跑 60 帧确认不动
+        bool landed = false;
+        float landY = 0.0f;
+        float minAfter = 1e9f, maxAfter = -1e9f;
+        int after = 0;
+        for (int i = 0; i < 60000; ++i) {
+            physics::step(w, b, glm::vec3(0, 0, 0), false, c.dt, true, 0.0f);
+            if (!landed && b.onGround) {
+                landed = true;
+                landY = b.pos.y;
+            } else if (landed && after < 60) {
+                minAfter = std::min(minAfter, b.pos.y);
+                maxAfter = std::max(maxAfter, b.pos.y);
+                ++after;
+            }
+            if (landed && after >= 60) break;
+        }
+
+        std::printf("  %s: 落地位 y=%.6f，之后范围 [%.6f, %.6f]\n",
+                    c.label, landY, minAfter, maxAfter);
+
+        char buf[180];
+        std::snprintf(buf, sizeof(buf), "%s 落地即精确到 64", c.label);
+        check(landed && std::fabs(landY - 64.0f) < 1e-5f, buf);
+        std::snprintf(buf, sizeof(buf), "%s 落地后 60 帧不漂移", c.label);
+        check(std::fabs(minAfter - maxAfter) < 1e-6f, buf);
+    }
+}
+
 int main() {
     std::printf("=== 物理自检 ===\n\n");
     testFall();
@@ -375,6 +436,8 @@ int main() {
     testLandingSnapVarious();
     std::printf("\n");
     testNoNegativeZero();
+    std::printf("\n");
+    testLandingRealFps();
 
     std::printf("\n=== 结果：%s（失败 %d 项）===\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
