@@ -86,6 +86,17 @@ struct Chunk {
     // 由 set() 增量维护，避免每次重建都遍历 4096 格。
     std::atomic<int> solidCount{0};
 
+    // 是否被玩家改过（挖或放）。
+    //
+    // 用途：决定卸载时要不要写进存档。没改过的 chunk 重新生成能得到
+    // 完全一样的结果，存它是浪费——R=16 时 26301 块 × 4096 字节 = 103 MB。
+    //
+    // 为什么必须单独一个标志、不能靠「和生成结果比对」：
+    // 玩家把方块挖了又放回原位，内容与生成结果相同，但这次改动仍然
+    // 需要被记下来（否则以后改了地形生成参数，这块会被重新生成成别的东西，
+    // 而玩家明明「定」过它）。这个区别只有写入时才知道，事后比不出来。
+    std::atomic<bool> modified{false};
+
     Chunk() = default;
     Chunk(const Chunk&) = delete;
     Chunk& operator=(const Chunk&) = delete;
@@ -118,6 +129,16 @@ struct Chunk {
         version.fetch_add(1, std::memory_order_relaxed);
         dirty.store(true, std::memory_order_relaxed);
     }
+
+    // 注意：set() 不动 modified。
+    //
+    // 因为 set() 同时被三条路径使用：地形生成、从存档载入、玩家挖放。
+    // 只有第三条才算「改动」。让 set() 自己判断不出来（它不知道调用方是谁），
+    // 所以由调用方在真正是玩家改动时显式置位——见 World::setBlockAt。
+    //
+    // 反过来「让 set() 一律置位、生成后重置」也能work，但那样一旦有人
+    // 忘了重置，整个世界的 chunk 都会被写进存档，症状是硬盘突然暴涨，
+    // 很难联想到原因。显式置位不会犯这种错。
 };
 
 } // namespace world

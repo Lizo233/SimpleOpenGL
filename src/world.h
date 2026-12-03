@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "chunk.h"
+#include "chunkgen.h"
 #include "chunkmesh.h"
 #include "terrain.h"
 
@@ -60,46 +61,11 @@ public:
     World& operator=(const World&) = delete;
 
     // ---------------- 单 chunk 地形生成 ----------------
-    // 噪声地形：每列的地表高度由 terrain::heightAt 按世界坐标算出，
-    // 从基岩层 cfg.bedrockY 一路填到地表（h 本身是空气，h-1 是草方块）。
-    // 只填充这个 chunk 自己范围内的方块，不涉及邻居（符合「Chunk 只管 Chunk」）。
-    //
-    // 高度必须按「世界坐标」算而不是「chunk 内坐标」：相邻 chunk 的边缘列
-    // 只有用同一个世界坐标才能得到同一个高度，否则接缝处会错开一格。
-    //
-    // 性能：高度计算提到 ly 循环外，每列只算一次（每 chunk 256 次），
-    // 而不是每个方块算一次（4096 次）。
+    // 实现在 chunkgen.h（纯函数、不碰 GL / 不加锁），
+    // 因为存储线程也要用它（库里没有这一块时现生成）。
+    // 这里保留一个同名转发，让原有调用点（自检等）不用改。
     void generateChunkTerrain(Chunk& chunk, const terrain::Config& cfg) {
-        const int baseX = chunk.pos.x * kChunkSize;
-        const int baseY = chunk.pos.y * kChunkSize;
-        const int baseZ = chunk.pos.z * kChunkSize;
-
-        // 整个 chunk 都在基岩层之下或地表之上：直接跳过，不必逐列判断
-        if (baseY + kChunkSize <= cfg.bedrockY) return;
-
-        for (int lx = 0; lx < kChunkSize; ++lx) {
-            const int wx = baseX + lx;
-            for (int lz = 0; lz < kChunkSize; ++lz) {
-                const int wz = baseZ + lz;
-
-                // 该列实心区间 [lo, hi)，来自 terrain 的唯一来源
-                int lo = 0, hi = 0;
-                terrain::columnRange(wx, wz, cfg, lo, hi);
-
-                // 转成 chunk 内的 ly 区间，并裁剪到这个 chunk 的竖直范围
-                int ly0 = lo - baseY;
-                int ly1 = hi - baseY;          // 开区间
-                if (ly0 < 0) ly0 = 0;
-                if (ly1 > kChunkSize) ly1 = kChunkSize;
-
-                for (int ly = ly0; ly < ly1; ++ly) {
-                    const int wy = baseY + ly;
-                    // 最顶层是草，其余是地下材质（当前为泥土）
-                    chunk.set(lx, ly, lz,
-                              (wy == hi - 1) ? kBlockGrass : cfg.undergroundBlock);
-                }
-            }
-        }
+        world::generateChunkTerrain(chunk, cfg);
     }
 
     // 确保某 chunk 存在；不存在则创建并生成地形（幂等）。
@@ -141,12 +107,106 @@ public:
         return it->second->get(lx, ly, lz);
     }
 
+    // ---------------- 从存档/存储线程装回一块 ----------------
+    // 与 ensureChunk 的区别：
+    //   ensureChunk      —— 现跑噪声生成（同步、慢）
+    //   installChunk     —— 照抄外部已经算好的 4096 字节（快）
+    //
+    // 数据来源可能是数据库，也可能是存储线程按噪声生成的，
+    // World 不关心区别——它只负责把数据装进来并正确标脏邻居。
+    //
+    // 返回是否本次新建（已存在则覆盖内容，返回 false）。
+    bool installChunk(const ChunkPos& p, const uint8_t* blocks,
+                      bool markModified = false) {
+        if (!blocks) return false;
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+
+        auto it = chunks_.find(p);
+        if (it != chunks_.end()) {
+            // 已存在：覆盖内容。用于「走回来时数据已经在了」的竞态，
+            // 以及自检里重复安装。
+            Chunk& c = *it->second;
+            std::memcpy(c.blocks, blocks, kChunkVolume);
+            int solid = 0;
+            for (int i = 0; i < kChunkVolume; ++i) {
+                if (c.blocks[i] != kBlockAir) ++solid;
+            }
+            c.solidCount.store(solid, std::memory_order_relaxed);
+            c.version.fetch_add(1, std::memory_order_relaxed);
+            c.dirty.store(true, std::memory_order_relaxed);
+            if (markModified) c.modified.store(true, std::memory_order_relaxed);
+            markNeighborChunksDirtyLocked(p);
+            return false;
+        }
+
+        auto c = std::make_shared<Chunk>();
+        c->pos = p;
+        std::memcpy(c->blocks, blocks, kChunkVolume);
+
+        // solidCount 必须算准：workerMain 用它判断「空 chunk 跳过绘制」，
+        // 算错会让实心 chunk 被当空、整块地面消失。
+        int solid = 0;
+        for (int i = 0; i < kChunkVolume; ++i) {
+            if (c->blocks[i] != kBlockAir) ++solid;
+        }
+        c->solidCount.store(solid, std::memory_order_relaxed);
+        c->dirty.store(true, std::memory_order_relaxed);
+        c->modified.store(markModified, std::memory_order_relaxed);
+
+        chunks_.emplace(p, c);
+        ++generated_;
+        markNeighborChunksDirtyLocked(p);
+        return true;
+    }
+
+    // 取某 chunk 的方块快照（供卸载时写存档）。
+    // 返回 false 表示该 chunk 不存在。
+    bool snapshotChunk(const ChunkPos& p, uint8_t* out) const {
+        if (!out) return false;
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(p);
+        if (it == chunks_.end()) return false;
+        std::memcpy(out, it->second->blocks, kChunkVolume);
+        return true;
+    }
+
+    // 某 chunk 是否被玩家改过（决定卸载时要不要写存档）
+    bool isModified(const ChunkPos& p) const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(p);
+        if (it == chunks_.end()) return false;
+        return it->second->modified.load(std::memory_order_relaxed);
+    }
+
+    // 直接创建一个空 chunk（不生成地形）。
+    // 供「还没拿到数据、但需要占位」的场景与自检使用。
+    std::shared_ptr<Chunk> createEmpty(const ChunkPos& p, bool* created = nullptr) {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(p);
+        if (it != chunks_.end()) {
+            if (created) *created = false;
+            return it->second;
+        }
+        auto c = std::make_shared<Chunk>();
+        c->pos = p;
+        auto sp = c;
+        chunks_.emplace(p, sp);
+        if (created) *created = true;
+        ++generated_;
+        markNeighborChunksDirtyLocked(p);
+        return sp;
+    }
+
     // 卸载某 chunk。先标 removed，再从 map 移除。
     // 工作线程持有 shared_ptr，所以对象不会立即析构；它算完网格后
     // 检查 removed 标志并丢弃结果，避免为已卸载 chunk 上传 GPU 资源。
     //
     // 卸载后相邻 chunk 的边缘面必须重新生成（那边外面变成空气了），
     // 所以要把 6 个邻居标脏——否则会露出空洞。
+    //
+    // 注意：本函数不负责写存档。写存档由调用方（main 的卸载回调）
+    // 在调用本函数「之前」用 snapshotChunk 取快照再做——因为本函数
+    // 返回后数据就没了。
     bool removeChunk(const ChunkPos& p) {
         std::lock_guard<std::mutex> lk(chunkMutex_);
         auto it = chunks_.find(p);
@@ -218,13 +278,22 @@ public:
     //
     // 若改的是 chunk 边缘方块，相邻 chunk 的网格会受影响（那边贴着这个方块的
     // 面该不该生成变了），必须一并标脏，否则会出现残留面或空洞。
+    //
+    // 这里会把 chunk 标成 modified——因为本函数只被「玩家动作」路径调用
+    // （挖/放/命令），地形生成走 generateChunkTerrain，从存档载入走
+    // installChunk，都不会经过这里。这一点必须保持：若将来有别的路径
+    // 也要批量写方块，应该直接操作 Chunk::set 而不是调本函数。
     bool setBlockAt(int wx, int wy, int wz, uint8_t id) {
         std::lock_guard<std::mutex> lk(chunkMutex_);
         const ChunkPos cp = chunkOf(wx, wy, wz);
         Chunk* c = getOrCreateLocked(cp);
         int lx, ly, lz;
         localOf(wx, wy, wz, lx, ly, lz);
+        const uint8_t before = c->get(lx, ly, lz);
         c->set(lx, ly, lz, id);
+        if (c->get(lx, ly, lz) != before) {
+            c->modified.store(true, std::memory_order_relaxed);
+        }
 
         // 边缘方块：标脏相邻 chunk（只需 6 个面方向，棱角不共享面）
         markNeighborsDirtyLocked(cp, lx, ly, lz);

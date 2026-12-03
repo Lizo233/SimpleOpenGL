@@ -37,3 +37,5 @@ Each vendored library keeps a copy of its license in its own directory:
   src/third_party/KHR/LICENSE.txt
 - stb_image.h / stb_image_write.h     - MIT / public domain (nothings/stb)
   license text is at the end of each header file
+- SQLite 3.54.1 (amalgamation)        - Public Domain
+  src/third_party/sqlite/LICENSE.txt

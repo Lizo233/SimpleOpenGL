@@ -47,6 +47,7 @@
 #include "terrain.h"
 #include "world.h"
 #include "hotbar.h"
+#include "storage.h"
 #include "worldloader.h"
 
 // renderer.h 的静态成员定义（本处唯一）
@@ -385,10 +386,16 @@ int main(int argc, char** argv) {
     bool hudExplicit = false;    // 命令行是否显式指定了 --hud
     double autoExitSeconds = 0.0;
     long long autoExitFrames = 0;
+    bool useStorage = true;      // --nostore：禁用存档，用于对照测试
+    std::string worldDbPath;     // --world <path>：指定存档文件
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--control") == 0) {
             controlEnabled = true;
+        } else if (std::strcmp(argv[i], "--nostore") == 0) {
+            useStorage = false;
+        } else if (std::strcmp(argv[i], "--world") == 0 && i + 1 < argc) {
+            worldDbPath = argv[++i];
         } else if (std::strcmp(argv[i], "--capture") == 0) {
             captureMode = true;
         } else if (std::strcmp(argv[i], "--side") == 0) {
@@ -408,6 +415,13 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             autoExitFrames = std::atoll(argv[++i]);
         }
+    }
+
+    // 截图模式是自检路径，不该污染真实存档：
+    // 它会把相机瞬移到远处、可能触发卸载写盘。
+    // 想验证存档相关行为时用 --world 指定临时库并显式去掉此限制。
+    if (captureMode && worldDbPath.empty()) {
+        useStorage = false;
     }
 
     if (!glfwInit()) {
@@ -493,6 +507,25 @@ int main(int argc, char** argv) {
     loader.setConfig(renderCfg);
     renderer.setRenderConfig(renderCfg);
 
+    // ---------------- 存档（独立 I/O 线程） ----------------
+    // 存储线程负责「取数据 / 存数据」，主线程只负责算范围。
+    // 打开失败不致命：request* 变空操作，游戏照跑，只是不落盘。
+    world::ChunkStorage storage;
+    bool storageOk = false;
+    if (useStorage) {
+        world::StorageConfig scfg;
+        scfg.dbPath = worldDbPath.empty() ? std::string("world.db") : worldDbPath;
+        scfg.terrain = terrainCfg;
+        storageOk = storage.open(scfg);
+        if (storageOk) {
+            LOG_INFO << "存档已打开: " << scfg.dbPath;
+        } else {
+            LOG_WARN << "存档打开失败（" << scfg.dbPath << "），本次运行不落盘";
+        }
+    } else {
+        LOG_INFO << "--nostore：本次运行不读写存档";
+    }
+
     // HUD 初始开关（--hud off 可关掉，便于截图时不受遮挡）
     renderer.setHudEnabled(hudOnStartup);
     if (hudExplicit) {
@@ -517,12 +550,8 @@ int main(int argc, char** argv) {
     inputCtl.attach(window);
 
     // ---------------- 玩家 ----------------
-    // 出生在地形表面上：按 (0,0) 列的实际高度放置，否则可能卡在地里或悬空。
+    // 位置稍后从存档恢复；这里只建对象，真正定位在存储初始化之后。
     game::Player player;
-    {
-        const int spawnH = terrain::heightAt(0, 0, terrainCfg);
-        player.spawn(0.0f, (float)spawnH, 0.0f);
-    }
 
     // ---------------- 物品栏 ----------------
     // 纯状态机，不依赖 World/Player/GL。数字键与滚轮改 selected，
@@ -530,15 +559,95 @@ int main(int argc, char** argv) {
     // 因为后面 fillHud 和放置逻辑都要用到它。
     game::Hotbar hotbar;
 
+    // ---------------- 存储桥 ----------------
+    // 把存储线程算好的数据搬进 World。
+    // 这是唯一一处「存储线程 → World」的入口：存储线程自己绝不碰 World，
+    // World 也绝不碰 SQLite，两边只通过 ChunkStorage 的队列交换字节。
+    //
+    // 必须做版本校验吗？不需要。installChunk 是幂等的：同一块重复安装
+    // 只会覆盖成相同内容（内容来自同一个存储线程的同一份数据）。
+    auto pumpStorage = [&]() {
+        world::ChunkStorage::LoadResult r;
+        while (storage.takeResult(r)) {
+            // 数据回来时玩家可能已经走远、这块已被卸载
+            // （WorldLoader 在卸载时会 pending_.erase，所以这里可能
+            //  收到一个「当前范围外」的结果）。丢弃即可，
+            //  下次进入范围会重新请求。
+            if (!loader.isPending(r.pos)) continue;
+            loader.install(r.pos, r.blocks, gameWorld, false);
+            renderer.requestLoad(r.pos);   // 清除「已卸载」标记
+        }
+    };
+
+    // ---------------- 玩家位置：从存档恢复 ----------------
+    // 没有存档或读不到时退回出生点。读的是上一次退出时写下的值。
+    {
+        bool restored = false;
+        if (storageOk) {
+            std::string v;
+            if (storage.getMeta("player_pos", v)) {
+                float px = 0.0f, py = 0.0f, pz = 0.0f;
+                if (std::sscanf(v.c_str(), "%f,%f,%f", &px, &py, &pz) == 3) {
+                    player.spawn(px, py, pz);
+                    restored = true;
+                    LOG_INFO << "从存档恢复玩家位置: (" << px << ", " << py << ", " << pz << ")";
+                }
+            }
+        }
+        if (!restored) {
+            const int spawnH = terrain::heightAt(0, 0, terrainCfg);
+            player.spawn(0.0f, (float)spawnH, 0.0f);
+            LOG_INFO << "使用默认出生点: (0, " << spawnH << ", 0)";
+        }
+    }
+
     // 出生点周围加载。加载受每帧预算限制，这里循环到加载完成为止
     // （启动时一次性铺满，避免第一帧画面空白）。
+    //
+    // 有存储线程时走异步路径：update 只发请求，数据由存储线程
+    // 查库或现生成后回填，所以这里必须同时泵结果队列。
+    // guard 上限从 10000 提到 200000：异步路径下每一轮只能推进
+    // 一批请求，R=16 有 26301 块，10000 轮不够（实测会截断）。
     {
         const world::ChunkPos pc =
             game::WorldLoader::chunkAt(player.pos().x, player.pos().y, player.pos().z);
-        for (int guard = 0; guard < 10000; ++guard) {
-            loader.update(pc, gameWorld, terrainCfg);
+        const auto reqLoad = [&storage](const world::ChunkPos& p) {
+            storage.requestLoad(p);
+        };
+        for (int guard = 0; guard < 200000; ++guard) {
+            loader.update(pc, gameWorld, terrainCfg,
+                          [&renderer](const world::ChunkPos& p) {
+                              renderer.requestUnload(p);
+                          },
+                          [&renderer](const world::ChunkPos& p) {
+                              renderer.requestLoad(p);
+                          },
+                          storageOk ? reqLoad
+                                    : std::function<void(const world::ChunkPos&)>{});
+            pumpStorage();
             if (loader.stats().pendingLoad == 0) break;
+            // 诊断：每 2000 轮报一次进度，卡住时能看出卡在哪一环
+            if (guard % 2000 == 0) {
+                const auto s = storage.stats();
+                std::printf("[init] 轮 %d  已装 %zu  pendingLoad %d  "
+                            "loadReq %lld  dbHit %lld  gen %lld  queue %d\n",
+                            guard, gameWorld.chunkCount(),
+                            loader.stats().pendingLoad,
+                            s.loadRequests, s.dbHits, s.generated, s.queueDepth);
+                // 把卡住的坐标打出来：它们在 pending 里但 World 里没有，
+                // 说明结果被 pumpStorage 丢掉了（isPending 判定为 false）
+                const auto stuck = loader.pendingPositions();
+                std::printf("[init] pending 坐标 %zu 个:", stuck.size());
+                for (size_t k = 0; k < stuck.size() && k < 20; ++k) {
+                    std::printf(" (%d,%d,%d)%s", stuck[k].x, stuck[k].y, stuck[k].z,
+                                gameWorld.contains(stuck[k]) ? "[已存在]" : "");
+                }
+                std::printf("\n");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if (storageOk) storage.flush(30000);
+        pumpStorage();
     }
     std::printf("[world] 初始加载 %zu 个 chunk，%d 个实心方块（空 chunk %d 个）\n",
                 gameWorld.chunkCount(), gameWorld.solidCount(),
@@ -681,6 +790,7 @@ int main(int argc, char** argv) {
             glfwPollEvents();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             renderer.setView(player.view());   // 同一个类型，无需转换
+            pumpStorage();                     // 初始加载后可能还有零星结果
             fillHud();
             waited = i;
 
@@ -744,6 +854,7 @@ int main(int argc, char** argv) {
 
         ctl.stop();
         gameWorld.shutdown();
+        storage.shutdown();
         renderer.shutdown();
         glfwDestroyWindow(window);
         glfwTerminate();
@@ -752,6 +863,34 @@ int main(int argc, char** argv) {
         logger::Logger::instance().close_file();
         return pass ? 0 : 5;
     }
+
+    // ---------------- 退出前落盘 ----------------
+    // 还在内存里的 chunk 不会走「卸载」路径，所以它们从来没被存过。
+    // 不在这里补存的话，玩家退出前最后挖/放的方块会丢——
+    // 下次进来这块按噪声重新生成，改动就没了。
+    //
+    // 只存 modified 的块。未改动的块重新生成结果完全一致。
+    auto saveAllModified = [&]() {
+        if (!storageOk) return;
+        const std::vector<world::ChunkPos> loaded = gameWorld.loadedPositions();
+        uint8_t buf[world::kChunkVolume];
+        int n = 0;
+        for (const auto& p : loaded) {
+            if (!gameWorld.isModified(p)) continue;
+            if (!gameWorld.snapshotChunk(p, buf)) continue;
+            storage.requestSave(p, buf);
+            ++n;
+        }
+        // 玩家位置也存一份，下次直接从原地出生
+        const auto pp = player.pos();
+        char pos[96];
+        std::snprintf(pos, sizeof(pos), "%.4f,%.4f,%.4f", pp.x, pp.y, pp.z);
+        storage.setMeta("player_pos", pos);
+
+        const bool ok = storage.flush(30000);
+        LOG_INFO << "退出落盘: 提交 " << n << " 个改动过的 chunk，"
+                 << (ok ? "全部完成" : "超时未完成");
+    };
 
     // ---------------- 主循环：只泵消息 + 分发命令 ----------------
     const double startTime = glfwGetTime();
@@ -823,17 +962,40 @@ int main(int argc, char** argv) {
             inputCtl.consumeMouse();
 
             // 区块流式加载：玩家跨 chunk 时才真正计算 diff。
-            // 卸载时通知渲染线程释放 GPU 资源；加载时清除「已卸载」标记，
+            //
+            // 卸载回调里要「先取快照写存档，再让 World 删掉」——
+            // WorldLoader 保证了这个顺序（它先调 onUnload 再 removeChunk）。
+            // 只写被玩家改过的块：没动过的块重新生成结果完全一致，
+            // 存了纯属浪费空间（R=16 全存要 103 MB）。
+            //
+            // 加载时通知渲染线程清除「已卸载」标记，
             // 否则重新加载的 chunk 其唯一一次上传会被丢弃，地面会消失。
+            const auto onChunkUnload = [&](const world::ChunkPos& p) {
+                if (storageOk && gameWorld.isModified(p)) {
+                    uint8_t buf[world::kChunkVolume];
+                    if (gameWorld.snapshotChunk(p, buf)) {
+                        storage.requestSave(p, buf);
+                    }
+                }
+                renderer.requestUnload(p);
+            };
+            const auto onChunkLoad = [&renderer](const world::ChunkPos& p) {
+                renderer.requestLoad(p);
+            };
+            const auto onChunkRequest = [&storage](const world::ChunkPos& p) {
+                storage.requestLoad(p);
+            };
+
             loader.update(game::WorldLoader::chunkAt(player.pos().x, player.pos().y,
                                                      player.pos().z),
                           gameWorld, terrainCfg,
-                          [&renderer](const world::ChunkPos& p) {
-                              renderer.requestUnload(p);
-                          },
-                          [&renderer](const world::ChunkPos& p) {
-                              renderer.requestLoad(p);
-                          });
+                          onChunkUnload, onChunkLoad,
+                          storageOk ? onChunkRequest
+                                    : std::function<void(const world::ChunkPos&)>{});
+
+            // 把存储线程算好的数据装进 World（必须在 loader.update 之后：
+            // update 里刚发出去的新请求，结果至少要下一轮才会到）
+            pumpStorage();
 
             // 把玩家视角同步给渲染器（renderer 只读，不做物理）。
             // ViewParams 定义在 viewparams.h，两边共用同一份契约，无需字段转换。
@@ -918,11 +1080,15 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    // ---------------- 收尾：先停工作线程，再停渲染器 ----------------
-    // 顺序不能反：工作线程可能正往渲染器的上传队列投递数据，
-    // 若先销毁渲染器，工作线程会访问已析构对象。
+    // ---------------- 收尾：先落盘，再停工作线程，最后停渲染器 ----------------
+    // 顺序不能反：
+    //   1. saveAllModified 要读 World，必须在 gameWorld.shutdown 之前
+    //   2. 工作线程可能正往渲染器的上传队列投递数据，
+    //      若先销毁渲染器，工作线程会访问已析构对象
+    saveAllModified();
     ctl.stop();
     gameWorld.shutdown();
+    storage.shutdown();
     renderer.shutdown();
     glfwDestroyWindow(window);
     glfwTerminate();

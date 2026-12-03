@@ -14,6 +14,24 @@ shots/
 log/
 *.log
 
+# 世界存档（运行时生成，不入库）
+world.db
+world.db-shm
+world.db-wal
+*.db
+*.db-shm
+*.db-wal
+
+# 临时诊断输出
+a.txt
+b.txt
+d.txt
+e1.txt
+e2.txt
+run_out.txt
+run_err.txt
+*_err.txt
+
 # 自校验输出
 output.png
 output_side.png

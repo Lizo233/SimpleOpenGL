@@ -7,6 +7,7 @@
 //             GL 资源（Renderer 的事）
 //             玩家位置（Player 的事，由调用方传进来）
 //             渲染距离怎么算雾距（RenderConfig 的事）
+//             数据从哪来（存储线程的事，见 storage.h）
 //
 // 加载形状（用户指定）：圆柱形
 //   水平：圆形 dx²+dz² <= R²   —— 视距在各方向等距，比方形省约 33%
@@ -14,8 +15,10 @@
 //
 // 迟滞带：卸载半径比加载大 1，避免玩家在 chunk 边界来回走时反复装卸。
 //
-// 每帧加载预算：改渲染距离时会需要一次性新建大量 chunk，
-// 分帧完成避免主线程冻结。正常行走一次只需十几个，一帧内就够。
+// 加载流程（异步，与存储线程配合）：
+//   1. update() 扫出「该有但没有」的坐标，通过 onRequestLoad 请求数据
+//   2. 数据到齐后调用方调 install(p, world)，把数据装进 World
+//   3. pending_ 记录「已请求但还没装进来」的坐标，防止重复请求
 #pragma once
 
 #include <algorithm>
@@ -23,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <unordered_set>
 #include <vector>
 
 #include "chunk.h"
@@ -44,6 +48,9 @@ struct LoaderStats {
     int lastToUnload = 0;          // 上次实际卸载数
     int pendingLoad = 0;           // 仍待加载（限流分帧时 > 0）
 };
+
+// ChunkPos 的哈希（world.h 里已有一份，这里复用）
+using ChunkPosSet = std::unordered_set<world::ChunkPos, world::ChunkPosHash>;
 
 // ---------------- WorldLoader ----------------
 class WorldLoader {
@@ -92,18 +99,35 @@ public:
         scanIndex_ = 0;
     }
 
-    // 每帧调用。
-    //   onUnload：通知外部（通常是 Renderer）释放该 chunk 的 GPU 资源
-    //   onLoad  ：通知外部该 chunk 重新加载了（需清除「已卸载」标记）
+    // 每帧调用（主线程）。
+    //   onUnload      ：通知外部（通常是 Renderer）释放该 chunk 的 GPU 资源
+    //   onLoad        ：通知外部该 chunk 重新加载了（需清除「已卸载」标记）
+    //   onRequestLoad ：请求数据（通常是 storage.requestLoad）。
+    //                   为空时退回同步路径（world.ensureChunk 现生成），
+    //                   供自检和「没有存储线程」的场景使用。
     void update(const world::ChunkPos& playerChunk, world::World& world,
                 const terrain::Config& cfg,
                 const std::function<void(const world::ChunkPos&)>& onUnload = {},
-                const std::function<void(const world::ChunkPos&)>& onLoad = {}) {
+                const std::function<void(const world::ChunkPos&)>& onLoad = {},
+                const std::function<void(const world::ChunkPos&)>& onRequestLoad = {}) {
         // 玩家没换 chunk、也不需要重新同步、且没有未完成的加载：直接返回。
-        // 注意 pendingLoad 必须一起判：分帧加载时 center 不变，
-        // 若这里提前返回，扫描游标就永远停在半路，chunk 数会卡住。
-        const bool pending = scanIndex_ < scanList_.size();
-        if (!needResync_ && hasCenter_ && playerChunk == center_ && !pending) return;
+        //
+        // 「未完成」有三个来源：
+        //   needResync_                   —— 首次 / 渲染距离变了
+        //   scanIndex_ < scanList_.size() —— 扫描列表还没走完（分帧加载中）
+        //   !pending_.empty()             —— 请求已发出、数据还没回来
+        //
+        // 这里不能直接 return 就走，必须先把 stats_ 刷新一遍：
+        // 异步路径下 install() 会擦掉 pending_，但 stats_ 只在 update()
+        // 里重算。若这次正好「没活儿干」，stats_ 就永远停在旧值，
+        // 调用方看到 pendingLoad > 0 会一直以为还在加载而空转。
+        // （实测：启动时 26301 块全部装完，pendingLoad 卡在 20 不退。）
+        const bool hasWork = needResync_ || !hasCenter_ || playerChunk != center_ ||
+                             scanIndex_ < scanList_.size() || !pending_.empty();
+        if (!hasWork) {
+            stats_.pendingLoad = 0;
+            return;
+        }
 
         // 注意：centerChanged 必须在更新 center_ 之前算，否则恒为 false
         const bool centerChanged = !hasCenter_ || playerChunk != center_;
@@ -121,10 +145,11 @@ public:
             int n = 0;
             for (const auto& p : loaded) {
                 if (outOfUnloadRange(p, center_, R)) {
-                    if (world.removeChunk(p)) {
-                        ++n;
-                        if (onUnload) onUnload(p);
-                    }
+                    // 顺序很重要：先在 onUnload 里取快照写存档，
+                    // 再 removeChunk 把数据丢掉。反了就存不到东西。
+                    if (onUnload) onUnload(p);
+                    if (world.removeChunk(p)) ++n;
+                    pending_.erase(p);   // 卸载后允许重新请求
                 }
             }
             stats_.lastToUnload = n;
@@ -141,10 +166,7 @@ public:
         // 顺序要求（用户指定）：按距离由近到远生成，R=0 → R=1 → R=2 …
         // 也就是玩家脚下的 chunk 最先出现，然后一圈圈向外扩散。
         //
-        // 原来的写法是 dy/dz/dx 三层循环，顺序是「先竖直到顶、再逐层」，
-        // 加上同层从角落 (-R,-R) 开始，看起来像随机顺序。
-        //
-        // 现在按三维距离平方 dx²+dy²+dz² 排序。为什么用距离平方而不是
+        // 按三维距离平方 dx²+dy²+dz² 排序。为什么用距离平方而不是
         // 单纯的「层」：竖直方向也是 |dy| ≤ R 的圆柱，
         // 用真实三维距离才能保证「离玩家近的真的先生成」。
         // 距离相同的用坐标做次级排序，保证顺序确定、可复现（便于自检）。
@@ -186,13 +208,31 @@ public:
                              });
         }
 
-        // 从断点继续消费预算（ensureChunk 幂等，重复访问已存在的 chunk 不会重建）
+        // 从断点继续消费预算
         while (budget > 0 && scanIndex_ < scanList_.size()) {
             const world::ChunkPos p = scanList_[scanIndex_++];
-            bool created = false;
-            world.ensureChunk(p, cfg, &created);
-            if (onLoad) onLoad(p);
-            if (created) { ++n; --budget; }
+
+            // 已经有了：跳过（ensureChunk 幂等，但异步路径下不该重复请求）
+            if (world.contains(p)) {
+                pending_.erase(p);
+                continue;
+            }
+            // 已请求过、数据还没到：跳过，不重复请求
+            if (pending_.count(p)) continue;
+
+            if (onRequestLoad) {
+                // 异步路径：请求数据，等存储线程回报
+                onRequestLoad(p);
+                pending_.insert(p);
+                ++n;
+                --budget;
+            } else {
+                // 同步路径（自检 / 无存储线程）：现生成
+                bool created = false;
+                world.ensureChunk(p, cfg, &created);
+                if (onLoad) onLoad(p);
+                if (created) { ++n; --budget; }
+            }
         }
 
         stats_.lastToLoad = n;
@@ -201,7 +241,25 @@ public:
         // ---- 3. 更新统计 ----
         stats_.currentChunks = (int)world.chunkCount();
         stats_.currentEmpty = world.emptyChunkCount();
-        stats_.pendingLoad = (int)(scanList_.size() - scanIndex_);
+        stats_.pendingLoad = (int)(scanList_.size() - scanIndex_) + (int)pending_.size();
+    }
+
+    // 数据到齐后由调用方调：把一块数据装进 World 并解除 pending。
+    // 返回 true 表示本次真的装了（false = 已经被别的路径装过了）。
+    bool install(const world::ChunkPos& p, const uint8_t* blocks,
+                 world::World& world, bool modified = false) {
+        const bool created = world.installChunk(p, blocks, modified);
+        pending_.erase(p);
+        return created;
+    }
+
+    // 某坐标是否还在等数据（供诊断）
+    bool isPending(const world::ChunkPos& p) const { return pending_.count(p) != 0; }
+    size_t pendingCount() const { return pending_.size(); }
+
+    // 诊断用：当前所有「已请求、数据未到」的坐标
+    std::vector<world::ChunkPos> pendingPositions() const {
+        return std::vector<world::ChunkPos>(pending_.begin(), pending_.end());
     }
 
     const LoaderStats& stats() const { return stats_; }
@@ -224,6 +282,9 @@ private:
     // 分帧加载用的扫描游标
     std::vector<world::ChunkPos> scanList_;
     size_t scanIndex_ = 0;
+
+    // 已请求、数据未到的坐标（防重复请求）
+    ChunkPosSet pending_;
 };
 
 } // namespace game
