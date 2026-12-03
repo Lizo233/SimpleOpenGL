@@ -22,9 +22,18 @@ SOFTWARE.
 
 ---
 
-Third-party components bundled in this repository retain their own licenses:
+Third-party components bundled in this repository retain their own licenses.
+Each vendored library keeps a copy of its license in its own directory:
 
-- GLAD (generated loader)        - MIT / public domain
-- GLFW 3.4 headers and binaries  - zlib/libpng license
-- GLM                            - MIT (or The Happy Bunny License)
-- stb_image.h / stb_image_write.h - MIT / public domain (nothings/stb)
+- ASIO (standalone, header-only)      - Boost Software License 1.0
+  src/third_party/LICENSE_1_0.txt  (asio.hpp and asio/ live in the same directory)
+- GLAD (generated loader)             - MIT
+  src/third_party/glad/LICENSE.txt
+- GLFW 3.4 headers and binaries       - zlib/libpng license
+  src/third_party/GLFW/LICENSE.md
+- GLM 1.0.3                           - MIT (or The Happy Bunny License)
+  src/third_party/glm/copying.txt
+- Khronos KHR platform header         - MIT
+  src/third_party/KHR/LICENSE.txt
+- stb_image.h / stb_image_write.h     - MIT / public domain (nothings/stb)
+  license text is at the end of each header file
