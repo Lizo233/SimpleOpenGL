@@ -43,6 +43,7 @@ public:
         glfwSetCursorPosCallback(window, &Controller::onCursor);
         glfwSetMouseButtonCallback(window, &Controller::onMouseButton);
         glfwSetWindowFocusCallback(window, &Controller::onFocus);
+        glfwSetScrollCallback(window, &Controller::onScroll);
 
         // 启动时一律不捕获鼠标、不抢焦点。
         // 之前按「有焦点就捕获」会让程序一启动就把光标锁进窗口、强行把鼠标拽过去，
@@ -152,6 +153,10 @@ private:
                 self->speedReset_ = true;     // 恢复默认速度
             } else if (key == GLFW_KEY_G) {
                 self->hudToggle_ = true;      // 显示 / 隐藏 HUD
+            } else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_9) {
+                // 数字键 1-9 -> 选中物品栏对应格。
+                // GLFW_KEY_1..GLFW_KEY_9 是连续的值，所以键值减基址就是索引。
+                self->hotbarSelect_ = key - GLFW_KEY_1;
             } else if (key == GLFW_KEY_ESCAPE) {
                 if (self->captured_) {
                     self->setCapture(false);    // 先释放鼠标
@@ -198,6 +203,16 @@ private:
             self->captured_ = false;
         }
         self->firstMouse_ = true;
+    }
+
+    // 滚轮 -> 物品栏滚动。只在鼠标被捕获时生效，
+    // 否则用户想用滚轮滚窗口/别的界面时会被物品栏吃掉。
+    static void onScroll(GLFWwindow* w, double, double yoffset) {
+        auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
+        if (!self || !self->captured_) return;
+        if (yoffset == 0.0) return;
+        // 向上滚（yoffset > 0）选中前一格，向下滚选中后一格
+        self->scrollDelta_ += (yoffset > 0.0) ? -1 : +1;
     }
 
     static void onMouseButton(GLFWwindow* w, int button, int action, int) {
@@ -280,6 +295,36 @@ public:
     }
     void requestHudToggle() { hudToggle_ = true; }
 
+    // 物品栏选中变化（数字键 1-9 / 滚轮）。
+    //
+    // 两种语义必须分开表达，不能挤进一个 int：
+    //   - 数字键 = 「选中第 N 格」（绝对定位）
+    //   - 滚轮   = 「相对滚动 d 格」（增量）
+    // 如果混用一个返回值，调用方无法区分「选中第 3 格」和「滚动 3 格」。
+    struct HotbarInput {
+        int  select = -1;   // >=0 表示数字键选中该槽位；-1 表示无
+        int  scroll = 0;    // 非 0 表示滚轮累计增量（可能 >1 或 <0）
+        bool any() const { return select >= 0 || scroll != 0; }
+    };
+
+    // 取走本帧的物品栏输入。数字键优先于滚轮（同一帧两者都有时丢弃滚轮，
+    // 因为「明确指定」比「相对滚动」更符合意图）。
+    HotbarInput takeHotbarInput() {
+        HotbarInput out;
+        if (hotbarSelect_ >= 0) {
+            out.select = hotbarSelect_;
+            hotbarSelect_ = -1;
+            scrollDelta_ = 0;          // 数字键已覆盖，丢弃滚轮累积
+        } else if (scrollDelta_ != 0) {
+            out.scroll = scrollDelta_;
+            scrollDelta_ = 0;
+        }
+        return out;
+    }
+    // 供 Agent 模拟
+    void requestHotbarSelect(int i) { hotbarSelect_ = i; }
+    void requestHotbarScroll(int d) { scrollDelta_ += d; }
+
 private:
     GLFWwindow* window_ = nullptr;
 
@@ -294,6 +339,9 @@ private:
     bool jumpRequest_ = false;
     int  speedDelta_ = 0;        // -1 减半 / +1 加倍 / 0 无操作
     bool speedReset_ = false;    // 恢复默认速度
+
+    int hotbarSelect_ = -1;      // 数字键选中的槽位；-1 = 无
+    int scrollDelta_ = 0;        // 滚轮累计增量
 
     float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
     float virtualDx_ = 0.0f, virtualDy_ = 0.0f;

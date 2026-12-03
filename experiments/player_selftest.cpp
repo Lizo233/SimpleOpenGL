@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include "player.h"
+#include "hotbar.h"
 
 static int g_fail = 0;
 
@@ -458,6 +459,76 @@ static void testPlace() {
     }
 }
 
+// 8b. 放置用的方块 ID 是否真的生效
+//
+// 这条是物品栏的核心：选了泥土就必须放泥土，而不是永远放草。
+// 光有 UI 不算数——UI 只改 selected，真正写进世界的是 place() 的 blockId 参数。
+// 这里从 Hotbar 取 ID 一路走到 World 的方块值，验证整条链路一致。
+static void testPlaceHonorsBlockId() {
+    std::printf("[test] 放置方块 ID（物品栏 -> World）\n");
+
+    // 两格地面：草在上、泥土在下，用来确认我们读到的是「新放的」而不是原有的
+    for (uint8_t want : { (uint8_t)world::kBlockDirt, (uint8_t)world::kBlockGrass }) {
+        world::World w; makeGround(w, 32);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+
+        game::PlayerInput look; look.lookDy = 166.0f;   // 约 -20 度，看远处地面
+        p.update(look, 0.0f, w);
+
+        const game::ActOutcome out = p.place(w, want);
+        std::printf("  place(blockId=%d) -> result=%s target=(%d,%d,%d)\n",
+                    (int)want, game::actResultName(out.result), out.bx, out.by, out.bz);
+        check(out.result == game::ActResult::Ok, "放置应成功");
+        check(out.newBlock == want, "返回的 newBlock 等于传入的 blockId");
+
+        // 关键断言：世界里的实际值必须是我们要的那种方块
+        const uint8_t got = w.blockAt(out.bx, out.by, out.bz);
+        std::printf("  世界实际值 = %d（期望 %d）\n", (int)got, (int)want);
+        check(got == want, "World 里写入的方块 ID 与请求一致");
+    }
+
+    // 端到端：Hotbar 选第 2 格（泥土）-> 取 current() -> place -> World 是泥土
+    {
+        world::World w; makeGround(w, 32);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput look; look.lookDy = 166.0f;
+        p.update(look, 0.0f, w);
+
+        game::Hotbar h;
+        h.select(1);                       // 按数字键 2
+        check(h.current() == world::kBlockDirt, "Hotbar 第 2 格是泥土");
+
+        const game::ActOutcome out = p.place(w, h.current());
+        check(out.result == game::ActResult::Ok, "端到端放置成功");
+        const uint8_t got = w.blockAt(out.bx, out.by, out.bz);
+        std::printf("  端到端：选中格=%d -> 世界值=%d（期望泥土=2）\n",
+                    (int)h.current(), (int)got);
+        check(got == world::kBlockDirt, "端到端：右键放出的确实是选中的泥土");
+    }
+
+    // 空格子：currentEmpty 为真，调用方应跳过。这里验证「跳过」是有意义的——
+    // 若真拿 kBlockAir 去 place，世界不会产生任何实心方块。
+    {
+        world::World w; makeGround(w, 32);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput look; look.lookDy = 166.0f;
+        p.update(look, 0.0f, w);
+
+        game::Hotbar h;
+        h.select(4);
+        check(h.currentEmpty(), "第 5 格为空，调用方应跳过放置");
+
+        const world::World::Counts before = w.counts();
+        const game::ActOutcome out = p.place(w, h.current());   // 故意传空气
+        const world::World::Counts after = w.counts();
+        std::printf("  传空气放置 -> result=%s，实心方块 %d -> %d\n",
+                    game::actResultName(out.result),
+                    (int)before.solidBlocks, (int)after.solidBlocks);
+        // 写空气不会增加实心方块数（这就是为什么空格必须跳过，而不是「放个空气」）
+        check(after.solidBlocks == before.solidBlocks, "传空气不增加实心方块");
+    }
+}
+
 // 9. 依赖边界：Player 的视口快照不含物理细节
 static void testViewContract() {
     std::printf("[test] 视口快照契约\n");
@@ -490,6 +561,7 @@ int main() {
     testPick();         std::printf("\n");
     testDig();          std::printf("\n");
     testPlace();        std::printf("\n");
+    testPlaceHonorsBlockId(); std::printf("\n");
     testViewContract();
 
     std::printf("\n=== 结果：%s（失败 %d 项）===\n",

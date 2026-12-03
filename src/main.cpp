@@ -46,6 +46,7 @@
 #include "sky.h"
 #include "terrain.h"
 #include "world.h"
+#include "hotbar.h"
 #include "worldloader.h"
 
 // renderer.h 的静态成员定义（本处唯一）
@@ -523,6 +524,12 @@ int main(int argc, char** argv) {
         player.spawn(0.0f, (float)spawnH, 0.0f);
     }
 
+    // ---------------- 物品栏 ----------------
+    // 纯状态机，不依赖 World/Player/GL。数字键与滚轮改 selected，
+    // 放置方块时读 current()。定义在 player 之后、loader 之前，
+    // 因为后面 fillHud 和放置逻辑都要用到它。
+    game::Hotbar hotbar;
+
     // 出生点周围加载。加载受每帧预算限制，这里循环到加载完成为止
     // （启动时一次性铺满，避免第一帧画面空白）。
     {
@@ -606,6 +613,13 @@ int main(int argc, char** argv) {
 
         hs.debugcube = debugcube::enabled();
         hs.captured = inputCtl.captured();
+
+        // 物品栏：拷贝一份快照给渲染线程（不传指针，避免数据竞争）
+        hs.hotbarSlots = game::kHotbarSlots;
+        hs.hotbarSelected = hotbar.selected;
+        for (int i = 0; i < game::kHotbarSlots && i < 9; ++i) {
+            hs.hotbarBlocks[i] = hotbar.slots[i];
+        }
 
         // 显示开关不在 HudState 里（独立成员），这里不必再读回写回。
         renderer.setHudState(hs);
@@ -842,10 +856,26 @@ int main(int argc, char** argv) {
                 }
             }
             for (int n = inputCtl.takePlaceClicks(); n > 0; --n) {
-                const std::string r = handler.doPlace();
+                // 放的是物品栏当前选中的方块；空槽直接跳过（不放东西）
+                if (hotbar.currentEmpty()) {
+                    LOG_DEBUG << "物品栏第 " << (hotbar.selected + 1) << " 格为空，不放置";
+                    continue;
+                }
+                const std::string r = handler.doPlace(hotbar.current());
                 if (r.find("\"ok\":false") != std::string::npos) {
                     LOG_DEBUG << "放置失败: " << r;
                 }
+            }
+
+            // 物品栏选择：数字键（绝对定位）优先于滚轮（相对滚动）
+            if (const input::Controller::HotbarInput hb = inputCtl.takeHotbarInput(); hb.any()) {
+                if (hb.select >= 0) {
+                    hotbar.select(hb.select);
+                } else {
+                    hotbar.scroll(hb.scroll);
+                }
+                LOG_DEBUG << "物品栏选中第 " << (hotbar.selected + 1)
+                          << " 格，方块 ID " << (int)hotbar.current();
             }
 
             if (inputCtl.quitRequested()) {

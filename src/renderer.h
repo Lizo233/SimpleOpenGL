@@ -250,6 +250,13 @@ struct HudState {
     int   renderDistance = 0;
     float fogStart = 0.0f, fogEnd = 0.0f, farPlane = 0.0f;
 
+    // 物品栏（快捷栏）。slots 里存方块 ID，selected 是当前选中格索引。
+    // 这里刻意存「数据副本」而不是指针：HUD 渲染在渲染线程，
+    // 主线程随时可能改 Hotbar，直接传指针会有数据竞争。
+    int     hotbarSlots = 0;                       // 实际格数（0 = 不画）
+    int     hotbarSelected = 0;
+    uint8_t hotbarBlocks[9] = {};                  // 方块 ID，长度与 kHotbarSlots 一致
+
     // 提示
     bool  debugcube = true;
     bool  captured = false;     // 鼠标是否被捕获（false 时提示点击）
@@ -805,6 +812,11 @@ private:
             ty += lineH;
         }
 
+        // ---- 物品栏：屏幕底部居中，9 格 ----
+        if (st.hotbarSlots > 0) {
+            drawHotbar(b, st, fbw, fbh, scale);
+        }
+
         // ---- 中央准星：十字 + 中心点 ----
         {
             const float cx = fbw * 0.5f;
@@ -826,7 +838,66 @@ private:
             b.textShadow(tx, tyy, tip, scale, hud::kTextMain);
         }
 
-        hudRenderer_.draw(b, fbw, fbh);
+        hudRenderer_.draw(b, fbw, fbh, atlasTex_);
+    }
+
+    // ---------------- 物品栏绘制（渲染线程调用） ----------------
+    // 布局：屏幕底部居中，每格 slot 像素见方，格间距 gap。
+    // 选中格用更亮的底 + 白色粗描边，与未选中格拉开对比。
+    void drawHotbar(hud::Builder& b, const HudState& st, int fbw, int fbh, int scale) {
+        const int n = st.hotbarSlots;
+        if (n <= 0 || n > 9) return;
+
+        const int slot = 40 * scale;          // 格子边长
+        const int gap  = 2 * scale;           // 格间距
+        const int pad  = 3 * scale;           // 格子内图标四周留白
+        const int barW = n * slot + (n - 1) * gap;
+        const int barH = slot;
+
+        // 底部留出提示行的高度，避免和「CLICK TO CAPTURE」重叠
+        const float x0 = (fbw - barW) * 0.5f;
+        const float y0 = fbh - (float)(barH + 26 * scale);
+
+        for (int i = 0; i < n; ++i) {
+            const float sx = x0 + i * (slot + gap);
+
+            // 格子底
+            const bool sel = (i == st.hotbarSelected);
+            b.rect(sx, y0, (float)slot, (float)slot,
+                   sel ? hud::kSlotBg : hud::kPanelBg);
+
+            // 图标：用方块真实贴图。空格（kBlockAir）不画图标，只留底色。
+            const uint8_t blk = st.hotbarBlocks[i];
+            if (blk != world::kBlockAir) {
+                // 图标取「侧面」贴图，因为侧面对方块最有辨识度：
+                // 草方块侧面有草+土两层，一眼能和泥土区分开。
+                const int layer = world::layerForFace(blk, 2);   // 2 = +X 侧面
+                b.texRect(sx + pad, y0 + pad,
+                          (float)(slot - pad * 2), (float)(slot - pad * 2),
+                          0.0f, 0.0f, 1.0f, 1.0f,
+                          (float)layer, hud::kWhite);
+            }
+
+            // 描边：选中格用白色粗边，其余用暗边
+            if (sel) {
+                b.border(sx, y0, (float)slot, (float)slot,
+                         (float)(2 * scale), hud::kSlotSelect);
+            } else {
+                b.border(sx, y0, (float)slot, (float)slot,
+                         (float)scale, hud::kPanelEdge);
+            }
+
+            // 左上角标序号（1-9），让数字键和格子对应关系一目了然。
+            // 先铺一小块深色底：有图标的格子（草/土）背景是亮色贴图，
+            // 直接叠数字会糊成一团看不清（实测第 1、2 格就是这样）。
+            const int numW = hud::textWidth("1", scale);
+            const int numH = hud::kGlyphH * scale;
+            b.rect(sx + scale, y0 + scale,
+                   (float)(numW + 2 * scale), (float)(numH + 2 * scale),
+                   hud::kNumPlate);
+            char num[2] = { (char)('1' + i), 0 };
+            b.textShadow(sx + 2 * scale, y0 + 2 * scale, num, scale, hud::kWhite);
+        }
     }
 
 public:

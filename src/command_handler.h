@@ -119,7 +119,12 @@ public:
     // ---------------- 供主循环驱动：鼠标点击 ----------------
     // 返回给调用方的响应 JSON 仅用于日志，不参与控制通道回包
     std::string doDig() { return cmdDig(0); }
-    std::string doPlace() { return cmdPlace("", 0); }
+    // 注意：doPlace 必须带方块 ID（真机放置读物品栏选中格），
+    // 不再提供零参重载——否则调用点漏传参数会静默退回草方块。
+    // 直接指定方块 ID（真机右键用，方块来自物品栏当前选中格）。
+    std::string doPlace(uint8_t blockId) {
+        return placeJson(player_.place(world_, blockId), 0);
+    }
 
     // ---------------- 供主循环查询的状态 ----------------
     // 主循环每帧调用，处理完命令后取走标志
@@ -354,6 +359,7 @@ private:
     }
 
     // ---------------- place：在命中面外侧放方块 ----------------
+    // 不带参数时放草方块（gctl 的默认行为保持不变）。
     std::string cmdPlace(const std::string& raw, long long id) {
         double want = (double)world::kBlockGrass;
         jsonFindNumber(raw, "block", want);
