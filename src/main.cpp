@@ -47,6 +47,8 @@
 #include "terrain.h"
 #include "world.h"
 #include "hotbar.h"
+#include "menu.h"         // 菜单状态机（纯逻辑，不碰 GL）
+#include "worlds.h"       // 存档目录扫描
 #include "storage.h"
 #include "worldloader.h"
 #include "audio.h"        // 只有声明；miniaudio 实现在 audio_device.cpp
@@ -446,6 +448,7 @@ int main(int argc, char** argv) {
     bool captureMode = false;
     bool captureSide = false;    // 侧面视角：看地形剖面，验证地下是实心的
     bool showcaseMode = false;   // 方块展示：相机前摆一排全部方块，验贴图
+    int  menuTestScreen = 0;     // --menu：截图时显示哪个菜单界面（0=不显示）
     bool hudOnStartup = true;    // HUD 默认开启
     bool hudExplicit = false;    // 命令行是否显式指定了 --hud
     double autoExitSeconds = 0.0;
@@ -521,8 +524,16 @@ int main(int argc, char** argv) {
             // 而不是靠逐个 gctl setblock 再跑过去看。
             captureMode = true;
             showcaseMode = true;
-        } else if (std::strcmp(argv[i], "--cube") == 0 && i + 1 < argc) {
-            // --cube on|off：调试立方体显示开关（等价 gctl debugcube on|off）
+        } else if (std::strcmp(argv[i], "--menu") == 0 && i + 1 < argc) {
+            // --menu pause|settings|worlds：截图时直接显示某个菜单界面。
+            // 菜单是交互界面，不这样做就没法自动出图核对排版；
+            // 参数值为空或不认识时按 pause 处理。
+            captureMode = true;
+            const char* a = argv[++i];
+            if (std::strcmp(a, "settings") == 0)     menuTestScreen = 3;
+            else if (std::strcmp(a, "worlds") == 0) menuTestScreen = 2;
+            else                                    menuTestScreen = 1;
+        } else if (std::strcmp(argv[i], "--cube") == 0 && i + 1 < argc) {            // --cube on|off：调试立方体显示开关（等价 gctl debugcube on|off）
             const char* a = argv[++i];
             debugcube::setEnabled(std::strcmp(a, "off") != 0 && std::strcmp(a, "0") != 0);
         } else if (std::strcmp(argv[i], "--hud") == 0 && i + 1 < argc) {
@@ -609,6 +620,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // ---------------- 输入控制器 ----------------
+    // 提到渲染线程启动之后、选存档之前：选存档界面本身就要用键盘选，
+    // 而它发生在打开存档（gameWorld / storage 初始化）之前。
+    input::Controller inputCtl;
+    inputCtl.attach(window);
+    if (rawMouse) {
+        if (inputCtl.enableRawMouseMotion()) {
+            LOG_INFO << "原始鼠标输入已启用（GLFW_RAW_MOTION）";
+        } else {
+            LOG_WARN << "本机不支持原始鼠标输入，继续用普通模式";
+        }
+    }
+
     // ---------------- 世界（Chunk 系统） ----------------
     world::World gameWorld;
 
@@ -645,6 +669,82 @@ int main(int argc, char** argv) {
     game::WorldLoader loader;
     loader.setConfig(renderCfg);
     renderer.setRenderConfig(renderCfg);
+
+    // ---------------- 启动时选存档 ----------------
+    // 只在「有多个存档且用户没显式指定 --world」时才拦一道。
+    // 条件是：
+    //   useStorage（不是 --nostore / --capture）
+    //   worldDbPath 为空（没显式 --world）
+    //   找到的 .db 不少于 2 个（1 个就直接进，0 个就新建）
+    // 这样日常开发和自检路径完全不受影响。
+    {
+        const bool wantPicker = useStorage && worldDbPath.empty() && !captureMode;
+        if (wantPicker) {
+            const auto found = game::scanWorlds(".");
+            if (found.size() >= 2) {
+                game::MenuState picker;
+                picker.open(game::MenuScreen::WorldSelect);
+                std::vector<std::string> names;
+                for (const auto& w : found) names.push_back(w.name);
+                picker.setWorlds(names);
+
+                LOG_INFO << "找到 " << found.size() << " 个存档，请选择";
+
+                // 阻塞式选档循环：此时 gameWorld / storage 都还没建，
+                // 不能跑正常主循环，只能自己转一个「只画菜单」的小循环。
+                bool chosen = false;
+                while (!glfwWindowShouldClose(window) && !chosen) {
+                    glfwPollEvents();
+
+                    auto mi = inputCtl.takeMenuInput();
+
+                    // ESC 在选档界面表示「取消 -> 用默认 world.db」，
+                    // 不是退出程序：用户只是想跳过选择。
+                    if (mi.toggle) {
+                        LOG_INFO << "跳过选择，使用 world.db";
+                        chosen = true;
+                        break;
+                    }
+                    if (mi.up)   picker.moveUp();
+                    if (mi.down) picker.moveDown();
+                    if (mi.confirm) {
+                        const int c = picker.cursor();
+                        if (c >= 0 && c < (int)found.size()) {
+                            worldDbPath = found[c].name;
+                            LOG_INFO << "选择存档: " << worldDbPath;
+                            chosen = true;
+                        }
+                    }
+
+                    // 把菜单数据交给渲染线程
+                    render::MenuOverlay mo;
+                    mo.screen = 2;
+                    mo.cursor = picker.cursor();
+                    mo.scroll = picker.scroll();
+                    const int n = (int)found.size();
+                    mo.worldCount = (n > 8) ? 8 : n;
+                    for (int i = 0; i < mo.worldCount; ++i) {
+                        std::snprintf(mo.worldNames[i],
+                                      sizeof(mo.worldNames[i]), "%s",
+                                      found[i].name.c_str());
+                        std::snprintf(mo.worldInfo[i],
+                                      sizeof(mo.worldInfo[i]), "%s  %s",
+                                      game::formatBytes(found[i].bytes).c_str(),
+                                      game::formatUnixTime(found[i].modifiedUnix).c_str());
+                    }
+                    renderer.setMenuOverlay(mo);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                }
+                // 选完后把菜单关掉，避免残影
+                render::MenuOverlay moOff;
+                renderer.setMenuOverlay(moOff);
+            } else if (found.size() == 1) {
+                // 只有一个存档：直接用，不打扰
+                worldDbPath = found[0].name;
+                LOG_INFO << "唯一存档，自动选择: " << worldDbPath;
+            }
+        }
+    }
 
     // ---------------- 存档（独立 I/O 线程） ----------------
     // 存储线程负责「取数据 / 存数据」，主线程只负责算范围。
@@ -709,17 +809,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---------------- 输入控制器 ----------------
-    input::Controller inputCtl;
-    inputCtl.attach(window);
-    if (rawMouse) {
-        if (inputCtl.enableRawMouseMotion()) {
-            LOG_INFO << "原始鼠标输入已启用（GLFW_RAW_MOUSE_MOTION）";
-        } else {
-            LOG_WARN << "本机不支持原始鼠标输入，继续用普通模式";
-        }
-    }
-
     // ---------------- 玩家 ----------------
     // 位置稍后从存档恢复；这里只建对象，真正定位在存储初始化之后。
     game::Player player;
@@ -729,6 +818,57 @@ int main(int argc, char** argv) {
     // 放置方块时读 current()。定义在 player 之后、loader 之前，
     // 因为后面 fillHud 和放置逻辑都要用到它。
     game::Hotbar hotbar;
+
+    // ---------------- 菜单 ----------------
+    // MenuState 是纯逻辑层（menu.h），不碰 GL / World / Renderer。
+    // 它只记「现在哪个界面、光标在哪、各项值多少」，
+    // 真正的效果由主循环取走 SettingChange 后应用。
+    game::MenuState menu;
+    // 当前生效的设置值，供 menu 初始化与「取改动」时对照
+    float settings[game::kSettingCount] = {
+        (float)renderCfg.renderDistance,
+        (float)fpsCap,
+        game::kLookSensitivity,
+        (float)audioGain,
+        audioMuted ? 1.0f : 0.0f,
+        hudOnStartup ? 1.0f : 0.0f,
+        (vsyncInterval > 0) ? 1.0f : 0.0f,
+        0.0f, 0.0f,
+    };
+    menu.setValues(settings, game::kSettingCount);
+
+    // 菜单打开时释放鼠标；关掉时重新捕获。
+    // 死亡循环风险：setCapture(false) 会触发 firstMouse_ 重置，
+    // 只在状态真的变了的时候才调用。
+    auto syncMenuCapture = [&]() {
+        const bool open = menu.isOpen();
+        inputCtl.setMenuOpen(open);
+        if (open) {
+            if (inputCtl.captured()) inputCtl.setCapture(false);
+        } else {
+            if (!inputCtl.captured()) inputCtl.setCapture(true);
+        }
+    };
+
+    // 把菜单状态写成交给渲染线程的快照。
+    // 走 renderer.setMenuOverlay 而不是挤进 HudState：菜单是独立的一层，
+    // 和 HUD 数据分开存，fillHud 与菜单互不覆盖。
+    auto publishMenu = [&]() {
+        render::MenuOverlay mo;
+        switch (menu.screen()) {
+        case game::MenuScreen::Pause:       mo.screen = 1; break;
+        case game::MenuScreen::WorldSelect: mo.screen = 2; break;
+        case game::MenuScreen::Settings:    mo.screen = 3; break;
+        default:                            mo.screen = 0; break;
+        }
+        mo.cursor = menu.cursor();
+        mo.scroll = menu.scroll();
+        mo.itemCount = game::kSettingCount;
+        for (int i = 0; i < game::kSettingCount && i < 9; ++i) {
+            mo.values[i] = menu.value(i);
+        }
+        renderer.setMenuOverlay(mo);
+    };
 
     // ---------------- 存储桥 ----------------
     // 把存储线程算好的数据搬进 World。
@@ -837,6 +977,28 @@ int main(int argc, char** argv) {
     // 把命令分发与实现从 main 里抽出来，main 只负责编排
     game::CommandHandler handler(gameWorld, renderer, player, inputCtl, window,
                                  renderCfg, loader);
+
+    // 让 gctl state 能报出菜单状态。菜单归主循环管，CommandHandler 不该
+    // 反向依赖它，所以这里注入一个只读回调。
+    // 有了这个字段，"ESC 是否真的打开了菜单"就能被脚本客观判定，
+    // 而不是靠看截图猜。
+    handler.setMenuQuery([&menu]() {
+        const char* name = "none";
+        switch (menu.screen()) {
+        case game::MenuScreen::Pause:       name = "pause"; break;
+        case game::MenuScreen::WorldSelect: name = "worlds"; break;
+        case game::MenuScreen::Settings:    name = "settings"; break;
+        default: break;
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "\"menu\":{\"open\":%s,\"screen\":\"%s\",\"cursor\":%d,"
+                      "\"scroll\":%d,\"blocksGameplay\":%s}",
+                      menu.isOpen() ? "true" : "false", name,
+                      menu.cursor(), menu.scroll(),
+                      menu.blocksGameplay() ? "true" : "false");
+        return std::string(buf);
+    });
 
     // ---------------- HUD 状态填充 ----------------
     // 取数在这里做——只有主线程认识 Player / World / RenderConfig，
@@ -1026,6 +1188,46 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
+        // --menu：把菜单铺上去再截图，用于核对排版。
+        // 必须在「世界已加载完」之后做（上面那个循环结束），
+        // 否则菜单底下是空的，看不出暗化效果对不对。
+        if (menuTestScreen > 0) {
+            render::MenuOverlay mo;
+            mo.screen = menuTestScreen;
+            mo.cursor = (menuTestScreen == 3) ? 2 : 1;   // 设置停在「鼠标灵敏度」，看得出高亮
+            mo.itemCount = game::kSettingCount;
+            for (int i = 0; i < game::kSettingCount; ++i) mo.values[i] = settings[i];
+            if (menuTestScreen == 2) {
+                // 造几条假数据，验「名字 + 大小 + 时间」的排版
+                const auto real = game::scanWorlds(".");
+                mo.worldCount = (int)real.size();
+                if (mo.worldCount > 8) mo.worldCount = 8;
+                if (mo.worldCount == 0) mo.worldCount = 1;
+                for (int i = 0; i < mo.worldCount; ++i) {
+                    if (i < (int)real.size()) {
+                        std::snprintf(mo.worldNames[i], sizeof(mo.worldNames[i]),
+                                      "%s", real[i].name.c_str());
+                        std::snprintf(mo.worldInfo[i], sizeof(mo.worldInfo[i]),
+                                      "%s  %s",
+                                      game::formatBytes(real[i].bytes).c_str(),
+                                      game::formatUnixTime(real[i].modifiedUnix).c_str());
+                    } else {
+                        std::snprintf(mo.worldNames[i], sizeof(mo.worldNames[i]),
+                                      "world.db");
+                        std::snprintf(mo.worldInfo[i], sizeof(mo.worldInfo[i]),
+                                      "16.0 KB  2026-12-04 16:30");
+                    }
+                }
+            }
+            renderer.setMenuOverlay(mo);
+            for (int i = 0; i < 15; ++i) {
+                glfwPollEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            std::printf("[menu] 截图界面 = %d（1=暂停 2=选存档 3=设置）\n",
+                        menuTestScreen);
+        }
+
         const char* outPath = captureSide ? "output_side.png" : "output.png";
         renderer.requestCapture(outPath, 1);
         render::CaptureResult capRes;
@@ -1046,7 +1248,13 @@ int main(int argc, char** argv) {
             // 读回 PNG 与内存像素逐字节比对，证明编码无损
             pass = verifyPngRoundTrip(outPath, capRes.pixels, capRes.width, capRes.height);
             if (pass) {
-                if (captureSide) {
+                if (menuTestScreen > 0) {
+                    // --menu 截图：菜单把整幅画面压暗了 45%，草地占比必然低于
+                    // 35%，场景判据在这种图上没有意义。只保留 PNG 往返校验
+                    // （证明编码无损），画面是否正常由人眼看图判定。
+                    std::printf("[menu] 界面 %d 已截图；场景判据在菜单遮罩下不适用，跳过\n",
+                                menuTestScreen);
+                } else if (captureSide) {
                     // 侧视模式的目的就是验证地下实心：
                     // 截图只作人工观察，判定用直接查方块数据（决定性）。
                     selfCheckSideProfile(capRes.pixels, capRes.width, capRes.height);
@@ -1158,6 +1366,147 @@ int main(int argc, char** argv) {
         if (autoExitFrames > 0 && renderer.frame() >= autoExitFrames) {
             std::printf("[autoexit] 已渲染 %lld 帧，主动退出\n", renderer.frame());
             glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
+
+        // 处理控制通道命令
+        //
+        // 必须放在菜单处理**之前**：菜单打开时下面会 continue 跳过游戏逻辑，
+        // 若把分发放在那之后，菜单一开控制通道就整体失联
+        // （实测：ESC 之后所有 gctl 命令返回 timeout）。
+        // 控制通道是调试/验收接口，任何时候都得能用。
+        if (controlEnabled) {
+            handler.setMainLoopCount(mainLoopCount);
+            gctl::FrameBatch batch = ctl.beginFrame();
+            for (const auto& cmd : batch.commands) {
+                std::string result = handler.handle(cmd);
+                // 空串表示延迟回包（如 capture 要等渲染线程）
+                if (!result.empty()) ctl.complete(cmd.id, result);
+            }
+
+            // 命令可能请求退出或 tap 自动抬起
+            if (handler.takeQuitRequested()) {
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+            if (handler.takeTapReleasePending()) {
+                inputCtl.clearVirtualKeys();
+            }
+        }
+
+        // ---------------- 菜单输入 ----------------
+        // 菜单按键与游戏输入分开取：菜单开着时只处理菜单，
+        // 游戏输入（移动/跳跃/挖放）本轮整段跳过，角色不会边看菜单边走。
+        {
+            auto mi = inputCtl.takeMenuInput();
+
+            // ESC：开/关暂停菜单。在设置界面按 ESC 是回上一级（暂停菜单），
+            // 不是直接关菜单——否则改完设置想退出会连菜单一起关掉。
+            // 用循环消费次数：一次注入 N 次要真的处理 N 次（测试用）。
+            while (mi.toggle-- > 0) {
+                if (!menu.isOpen()) {
+                    menu.open(game::MenuScreen::Pause);
+                } else if (menu.screen() == game::MenuScreen::Settings) {
+                    menu.open(game::MenuScreen::Pause);
+                } else {
+                    menu.close();
+                }
+                syncMenuCapture();
+            }
+
+            if (menu.isOpen()) {
+                for (int i = 0; i < mi.up; ++i)   menu.moveUp();
+                for (int i = 0; i < mi.down; ++i) menu.moveDown();
+
+                if (menu.screen() == game::MenuScreen::Settings) {
+                    // 左右改值，回车执行动作项
+                    const int dir = (mi.right > 0) ? +1 : ((mi.left > 0) ? -1 : 0);
+                    const int times = (mi.right > 0) ? mi.right : mi.left;
+                    for (int i = 0; i < times; ++i) {
+                        if (menu.adjust(dir)) menu.pushCurrentAsChange();
+                    }
+                    for (int i = 0; i < mi.confirm; ++i) {
+                        const int act = menu.activate();
+                        if (act == 0) {
+                            // 回到主菜单（暂停菜单）
+                            menu.open(game::MenuScreen::Pause);
+                        } else if (act == 1) {
+                            menu.close();
+                        }
+                        syncMenuCapture();
+                    }
+                } else if (menu.screen() == game::MenuScreen::Pause) {
+                    for (int i = 0; i < mi.confirm; ++i) {
+                        const int act = menu.activatePause();
+                        if (act == 1) {
+                            menu.open(game::MenuScreen::Settings);
+                        } else if (act == 2) {
+                            LOG_INFO << "菜单：保存并退出";
+                            glfwSetWindowShouldClose(window, GLFW_TRUE);
+                        } else if (act == 0) {
+                            menu.close();
+                        }
+                        syncMenuCapture();
+                    }
+                }
+            }
+
+            // 应用设置改动。菜单只记「改了什么」，真正生效在这里，
+            // 这样 menu.h 不必认识 Renderer / WorldLoader / audio。
+            game::SettingChange ch;
+            while (menu.takeChange(ch)) {
+                const int i = ch.index;
+                const float v = ch.value;
+                if (i == 0) {
+                    // 渲染距离：必须走 setRenderDistance 才会重算雾距与远平面
+                    renderCfg.setRenderDistance((int)(v + 0.5f));
+                    renderer.setRenderConfig(renderCfg);
+                    loader.setConfig(renderCfg);
+                    LOG_INFO << "设置：渲染距离 -> " << renderCfg.renderDistance;
+                } else if (i == 1) {
+                    fpsCap = (double)v;
+                    renderer.setFpsCap(fpsCap);
+                    LOG_INFO << "设置：帧率上限 -> " << (int)fpsCap;
+                } else if (i == 2) {
+                    player.setLookSensitivity(v);
+                    LOG_INFO << "设置：鼠标灵敏度 -> " << player.lookSensitivity();
+                } else if (i == 3) {
+                    audioGain = v;
+                    LOG_INFO << "设置：总音量 -> " << v;
+                } else if (i == 4) {
+                    audioMuted = (v >= 0.5f);
+                    audio::setMuted(audioMuted);
+                    LOG_INFO << "设置：" << (audioMuted ? "已静音" : "取消静音");
+                } else if (i == 5) {
+                    renderer.setHudEnabled(v >= 0.5f);
+                    LOG_INFO << "设置：HUD -> " << ((v >= 0.5f) ? "显示" : "隐藏");
+                } else if (i == 6) {
+                    vsyncInterval = (v >= 0.5f) ? 1 : 0;
+                    renderer.setSwapInterval(vsyncInterval);
+                    LOG_INFO << "设置：垂直同步 -> " << (vsyncInterval ? "开" : "关");
+                }
+                // 动作项（7/8）在 activate() 里处理，不会走到这里
+            }
+
+            publishMenu();
+        }
+
+        // 菜单打开时整段跳过游戏输入：不推进物理、不挖、不放、不捕获鼠标。
+        // 注意仍要 pump 一次把累计的鼠标增量清掉，否则关菜单瞬间视角会弹。
+        if (menu.blocksGameplay()) {
+            inputCtl.consumeMouse();
+            inputCtl.takeDigClicks();
+            inputCtl.takePlaceClicks();
+            inputCtl.takeJumpRequest();
+            inputCtl.takeFlyToggle();
+            inputCtl.takeSpeedDelta();
+            inputCtl.takeSpeedReset();
+            inputCtl.takeHotbarInput();
+
+            fillHud();
+            markPhysics = msSince();
+            markChunk = markPhysics;
+            markHud = markChunk;
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            continue;
         }
 
         // ---------------- 键鼠输入 -> 玩家 ----------------
@@ -1388,23 +1737,7 @@ int main(int argc, char** argv) {
         }
 
         // 处理控制通道命令
-        if (controlEnabled) {
-            handler.setMainLoopCount(mainLoopCount);
-            gctl::FrameBatch batch = ctl.beginFrame();
-            for (const auto& cmd : batch.commands) {
-                std::string result = handler.handle(cmd);
-                // 空串表示延迟回包（如 capture 要等渲染线程）
-                if (!result.empty()) ctl.complete(cmd.id, result);
-            }
-
-            // 命令可能请求退出或 tap 自动抬起
-            if (handler.takeQuitRequested()) {
-                glfwSetWindowShouldClose(window, GLFW_TRUE);
-            }
-            if (handler.takeTapReleasePending()) {
-                inputCtl.clearVirtualKeys();
-            }
-        }
+        // （已上移到菜单处理之前，见那里的说明）
 
         // ---- 逐帧记录（--record）：给你自己跑的时候用 ----
         //

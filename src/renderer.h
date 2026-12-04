@@ -268,6 +268,19 @@ struct HudState {
     int   audioVoices = 0;      // 当前正在播的 voice 数，用于确认音效真的在响
 };
 
+// 菜单覆盖层快照。与 HudState 分开持有：
+// 菜单是独立一层，fillHud 与菜单各自 set，不会互相覆盖。
+struct MenuOverlay {
+    int   screen = 0;          // 0=无 1=暂停 2=选存档 3=设置
+    int   cursor = 0;
+    int   scroll = 0;
+    int   itemCount = 0;
+    float values[9] = {};
+    int   worldCount = 0;
+    char  worldNames[8][32] = {};
+    char  worldInfo[8][48] = {};
+};
+
 // ---------------- 截图请求 / 结果 ----------------
 struct CaptureRequest {
     std::string path;
@@ -770,6 +783,8 @@ private:
         // HUD 最后画：它是覆盖层，必须盖在所有 3D 内容之上
         const auto tHudStart = std::chrono::steady_clock::now();
         drawHud(fbw, fbh);
+        // 菜单再盖在 HUD 之上：暂停/设置界面要把 HUD 也压暗
+        drawMenu(fbw, fbh);
         const auto tHudEnd = std::chrono::steady_clock::now();
 
         // 截图必须在 SwapBuffers 之前回读，否则读到已交换的后备缓冲
@@ -970,6 +985,169 @@ private:
         hudRenderer_.draw(b, fbw, fbh, atlasTex_);
     }
 
+    // ---------------- 菜单绘制（渲染线程调用） ----------------
+    // 三种界面共用一套「暗化背景 + 居中面板 + 逐项列表」的骨架。
+    // 数据来自 HudState 的 menu* 字段（主线程填的快照），这里不碰 game::MenuState。
+    void drawMenu(int fbw, int fbh) {
+        MenuOverlay st;
+        {
+            std::lock_guard<std::mutex> lk(menuMutex_);
+            st = menuOverlay_;
+        }
+        if (st.screen == 0) return;
+
+        hud::Builder b;
+        const int scale = (fbh >= 900) ? 2 : 1;
+        const int lineH = (hud::kGlyphH + 6) * scale;
+        const int pad   = 12 * scale;
+
+        // ---- 全屏暗化 ----
+        // 菜单必须把游戏画面压暗，否则文字会跟地形糊在一起。
+        b.rect(0.0f, 0.0f, (float)fbw, (float)fbh,
+               hud::Color(0.0f, 0.0f, 0.0f, 0.55f));
+
+        // ---- 面板尺寸：按最长一行文字算 ----
+        std::vector<std::string> lines;
+        std::string title;
+        int cursorLine = -1;     // lines 里哪一行是该高亮的（-1 = 无）
+
+        if (st.screen == 1) {
+            // 暂停菜单
+            title = "PAUSED";
+            static const char* kPause[] = { "Resume", "Settings", "Save and Quit" };
+            for (int i = 0; i < 3; ++i) {
+                lines.push_back(kPause[i]);
+                if (i == st.cursor) cursorLine = (int)lines.size() - 1;
+            }
+        } else if (st.screen == 2) {
+            // 选存档
+            title = "SELECT WORLD";
+            if (st.worldCount <= 0) {
+                lines.push_back("(no save found, will create world.db)");
+            } else {
+                for (int i = 0; i < st.worldCount && i < 8; ++i) {
+                    std::string s = st.worldNames[i];
+                    if (st.worldInfo[i][0]) {
+                        s += "   ";
+                        s += st.worldInfo[i];
+                    }
+                    lines.push_back(s);
+                    if (i == st.cursor) cursorLine = (int)lines.size() - 1;
+                }
+            }
+        } else {
+            // 设置
+            title = "SETTINGS";
+            // 项数与 game::kSettingCount 一致；这里只按 st.itemCount 走，
+            // 避免渲染层反过来依赖 menu.h 的常量。
+            for (int i = 0; i < st.itemCount && i < 9; ++i) {
+                const char* nm = settingName(i);
+                const int kind = settingKind(i);
+                char buf[128];
+                if (kind == 3) {                       // Action
+                    std::snprintf(buf, sizeof(buf), "%s", nm);
+                } else if (kind == 2) {                // Toggle
+                    std::snprintf(buf, sizeof(buf), "%s   %s", nm,
+                                  st.values[i] >= 0.5f ? "[ ON  ]" : "[ OFF ]");
+                } else if (kind == 0) {                // Int
+                    std::snprintf(buf, sizeof(buf), "%s   < %d >", nm,
+                                  (int)(st.values[i] + 0.5f));
+                } else {                               // Float
+                    std::snprintf(buf, sizeof(buf), "%s   < %.2f >", nm,
+                                  (double)st.values[i]);
+                }
+                lines.push_back(buf);
+                if (i == st.cursor) cursorLine = (int)lines.size() - 1;
+            }
+        }
+
+        // 滚动窗口：只显示 menuScroll 起的 kMenuVisibleRows 行
+        int first = st.scroll;
+        if (first < 0) first = 0;
+        int last = first + kMenuVisibleRows;
+        if (last > (int)lines.size()) last = (int)lines.size();
+
+        // 面板宽按可见行 + 标题里最长的算
+        int maxW = hud::textWidth(title.c_str(), scale);
+        for (int i = first; i < last; ++i) {
+            const int w = hud::textWidth(lines[i].c_str(), scale);
+            if (w > maxW) maxW = w;
+        }
+        const int panelW = maxW + pad * 2;
+        const int visibleRows = last - first;
+        const int panelH = (visibleRows + 2) * lineH + pad * 2;
+        const float px = (fbw - panelW) * 0.5f;
+        const float py = (fbh - panelH) * 0.5f;
+
+        b.rect(px, py, (float)panelW, (float)panelH,
+               hud::Color(0.05f, 0.07f, 0.10f, 0.92f));
+        b.border(px, py, (float)panelW, (float)panelH,
+                 (float)(2 * scale), hud::kPanelEdge);
+
+        // 标题
+        const int titleW = hud::textWidth(title.c_str(), scale);
+        b.textShadow(px + (panelW - titleW) * 0.5f, py + (float)pad,
+                     title.c_str(), scale, hud::kTextMain);
+
+        // 逐行
+        float ty = py + (float)(pad + lineH * 2);
+        for (int i = first; i < last; ++i) {
+            const bool sel = (i == cursorLine);
+            if (sel) {
+                // 选中行：整行底色 + 左侧竖条，比改文字颜色更容易看见
+                b.rect(px + (float)(6 * scale), ty - (float)(2 * scale),
+                       (float)(panelW - 12 * scale), (float)lineH,
+                       hud::Color(1.0f, 1.0f, 1.0f, 0.13f));
+                b.rect(px + (float)(6 * scale), ty - (float)(2 * scale),
+                       (float)(3 * scale), (float)lineH,
+                       hud::kTextGood);
+            }
+            const hud::Color c = sel ? hud::kTextMain : hud::kTextDim;
+            b.textShadow(px + (float)(pad + 4 * scale), ty, lines[i].c_str(), scale, c);
+            ty += (float)lineH;
+        }
+
+        // 滚动提示：上下还有内容时在面板边缘标箭头
+        if (first > 0) {
+            b.textShadow(px + (float)panelW - (float)(14 * scale),
+                         py + (float)pad, "^^", scale, hud::kTextWarn);
+        }
+        if (last < (int)lines.size()) {
+            b.textShadow(px + (float)panelW - (float)(14 * scale),
+                         py + (float)panelH - (float)(lineH),
+                         "vv", scale, hud::kTextWarn);
+        }
+
+        // 底部操作提示
+        const char* hint = (st.screen == 3)
+            ? "UP/DOWN select   LEFT/RIGHT adjust   ENTER act   ESC back"
+            : "UP/DOWN select   ENTER confirm   ESC close";
+        const int hw = hud::textWidth(hint, scale);
+        b.textShadow((fbw - hw) * 0.5f,
+                     py + (float)panelH + (float)(8 * scale),
+                     hint, scale, hud::kTextDim);
+
+        hudRenderer_.draw(b, fbw, fbh, atlasTex_);
+    }
+
+    static constexpr int kMenuVisibleRows = 8;
+
+    // 设置项名字/类型。与 game::menu.h 的 kSettingDefs 一一对应，
+    // 但这里不复用那张表：渲染层不该依赖逻辑层的头，
+    // 而且它只需要「名字 + 类型」两项，值走 HudState 快照。
+    static const char* settingName(int i) {
+        static const char* kNames[9] = {
+            "Render Distance", "FPS Cap", "Mouse Sensitivity", "Volume", "Mute",
+            "Show HUD", "VSync", "Back to Menu", "Close Menu",
+        };
+        return (i >= 0 && i < 9) ? kNames[i] : "";
+    }
+    // 0=Int 1=Float 2=Toggle 3=Action
+    static int settingKind(int i) {
+        static const int kKinds[9] = { 0, 0, 1, 1, 2, 2, 2, 3, 3 };
+        return (i >= 0 && i < 9) ? kKinds[i] : 3;
+    }
+
     // ---------------- 物品栏绘制（渲染线程调用） ----------------
     // 布局：屏幕底部居中，每格 slot 像素见方，格间距 gap。
     // 选中格用更亮的底 + 白色粗描边，与未选中格拉开对比。
@@ -1030,6 +1208,16 @@ private:
     }
 
 public:
+    // ---------------- 菜单覆盖层（主线程写，渲染线程读） ----------------
+    void setMenuOverlay(const MenuOverlay& m) {
+        std::lock_guard<std::mutex> lk(menuMutex_);
+        menuOverlay_ = m;
+    }
+    bool menuVisible() const {
+        std::lock_guard<std::mutex> lk(menuMutex_);
+        return menuOverlay_.screen != 0;
+    }
+
     // ---------------- HUD ----------------
     // 主线程调用：把要显示的数据交给渲染线程。渲染器只画，不取数。
     void setHudState(const HudState& s) {
@@ -1546,6 +1734,11 @@ private:
     hud::Renderer hudRenderer_;
     mutable std::mutex hudMutex_;
     HudState hudState_;
+
+    // 菜单快照单独一把锁：菜单与 HUD 由不同代码路径写，
+    // 共用一把锁会让「菜单开着的每帧」也多一次 HUD 拷贝。
+    mutable std::mutex menuMutex_;
+    MenuOverlay menuOverlay_;
     // 显示开关：独立于 hudState_，setHudState 不会覆盖它。
     // 用 atomic 而不是放进 mutex，是因为它只需要单次读/写，没有复合操作。
     std::atomic<bool> hudVisible_{true};

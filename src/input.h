@@ -196,11 +196,21 @@ private:
                 // GLFW_KEY_1..GLFW_KEY_9 是连续的值，所以键值减基址就是索引。
                 self->hotbarSelect_ = key - GLFW_KEY_1;
             } else if (key == GLFW_KEY_ESCAPE) {
-                if (self->captured_) {
-                    self->setCapture(false);    // 先释放鼠标
-                } else {
-                    self->quitRequested_ = true; // 再按一次退出
-                }
+                // ESC 改为打开/关闭菜单，不再直接退出。
+                // 菜单是模态的：打开时释放鼠标、屏蔽所有游戏输入，
+                // 关掉菜单后再重新捕获鼠标。
+                ++self->menuToggle_;
+                self->setCapture(false);
+            } else if (key == GLFW_KEY_UP) {
+                ++self->menuUp_;         // 菜单里上移
+            } else if (key == GLFW_KEY_DOWN) {
+                ++self->menuDown_;       // 菜单里下移
+            } else if (key == GLFW_KEY_LEFT) {
+                ++self->menuLeft_;       // 设置项减
+            } else if (key == GLFW_KEY_RIGHT) {
+                ++self->menuRight_;      // 设置项加
+            } else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) {
+                ++self->menuConfirm_;    // 执行当前项
             }
         }
     }
@@ -276,8 +286,12 @@ private:
 
         // 未捕获时左键点击画面 -> 重新捕获（常见 FPS 交互），
         // 这一次点击只用于捕获，不再当作挖掘指令。
+        //
+        // 菜单打开时不这么做：菜单里点左键是想选中菜单项，
+        // 如果这里把鼠标重新捕获住，光标就消失、菜单也没法点了。
         if (!self->captured_) {
-            if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
+            if (!self->menuOpen_ && button == GLFW_MOUSE_BUTTON_LEFT
+                && action == GLFW_PRESS) {
                 self->setCapture(true);
             }
             return;
@@ -332,6 +346,49 @@ public:
         speedDelta_ = 0;
         return v;
     }
+
+    // ---------------- 菜单输入 ----------------
+    // 菜单的按键与游戏分开取用：菜单打开时主循环只读这几个，
+    // 不读上面的移动/跳跃/挖放，两边不会互相干扰。
+    struct MenuInput {
+        // 上下左右用「次数」而不是 bool：同一帧内连按两次（键盘重复、
+        // 或 gctl 一次注入多次）如果折叠成 bool，两次就只算一次。
+        // 实测 menu key=down count=2 只移动一格，就是这里折叠掉的。
+        int  toggle = 0;     // ESC：开/关菜单
+        int  up = 0;
+        int  down = 0;
+        int  left = 0;
+        int  right = 0;
+        int  confirm = 0;    // 回车
+        bool any() const {
+            return toggle || up || down || left || right || confirm;
+        }
+    };
+
+    /// 由主循环设置：菜单是否打开。
+    /// 唯一作用是拦住「未捕获时点左键自动重新捕获」，
+    /// 否则菜单里一点鼠标光标就被抓走了。
+    void setMenuOpen(bool v) { menuOpen_ = v; }
+
+    MenuInput takeMenuInput() {
+        MenuInput m;
+        m.toggle  = menuToggle_;  menuToggle_ = false;
+        m.up      = menuUp_;      menuUp_ = false;
+        m.down    = menuDown_;    menuDown_ = false;
+        m.left    = menuLeft_;    menuLeft_ = false;
+        m.right   = menuRight_;   menuRight_ = false;
+        m.confirm = menuConfirm_; menuConfirm_ = false;
+        return m;
+    }
+
+    // 供 gctl 模拟菜单按键（自动化测试用）。累加而不是置位：
+    // 一次注入 count=N 会在同一帧内加 N 次，主循环逐个消费。
+    void requestMenuToggle()  { ++menuToggle_; }
+    void requestMenuUp()      { ++menuUp_; }
+    void requestMenuDown()    { ++menuDown_; }
+    void requestMenuLeft()    { ++menuLeft_; }
+    void requestMenuRight()   { ++menuRight_; }
+    void requestMenuConfirm() { ++menuConfirm_; }
     // 恢复默认速度请求（0 键）
     bool takeSpeedReset() {
         const bool v = speedReset_;
@@ -406,6 +463,18 @@ private:
 
     int hotbarSelect_ = -1;      // 数字键选中的槽位；-1 = 无
     int scrollDelta_ = 0;        // 滚轮累计增量
+
+    // 菜单按键（按下沿）。用计数而非 bool：同一帧内连按两次不能折叠成一次。
+    int menuToggle_  = 0;
+    int menuUp_      = 0;
+    int menuDown_    = 0;
+    int menuLeft_    = 0;
+    int menuRight_   = 0;
+    int menuConfirm_ = 0;
+
+    // 菜单是否打开。只影响「点击画面自动重新捕获」这一条：
+    // 菜单开着时点左键不应该把鼠标捕获走。
+    bool menuOpen_ = false;
 
     float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
     float virtualDx_ = 0.0f, virtualDy_ = 0.0f;

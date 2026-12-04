@@ -279,11 +279,24 @@ public:
         return out;
     }
 
+    // 鼠标灵敏度（度/像素）。默认取常量 kLookSensitivity，
+    // 菜单里可以改；改成成员是为了运行时生效，不再需要重编译。
+    float lookSens_ = kLookSensitivity;
+
+public:
+    void setLookSensitivity(float v) {
+        // 下界 0.01：再低会变成「甩半天不动」，上界 1.0 已接近一像素一度
+        if (v < 0.01f) v = 0.01f;
+        if (v > 1.00f) v = 1.00f;
+        lookSens_ = v;
+    }
+    float lookSensitivity() const { return lookSens_; }
+
 private:
     // 视角更新：鼠标增量 -> yaw/pitch，含夹紧与归一
     void updateLook(float lookDx, float lookDy) {
-        yaw_ += lookDx * kLookSensitivity;
-        pitch_ -= lookDy * kLookSensitivity;
+        yaw_ += lookDx * lookSens_;
+        pitch_ -= lookDy * lookSens_;
 
         if (pitch_ > kPitchLimit)  pitch_ = kPitchLimit;
         if (pitch_ < -kPitchLimit) pitch_ = -kPitchLimit;
@@ -294,8 +307,7 @@ private:
 
     glm::vec3 pos_{ 0.0f, 0.0f, 0.0f };   // 脚底中心
     glm::vec3 vel_{ 0.0f, 0.0f, 0.0f };
-    float yaw_ = 0.0f;
-    float pitch_ = 0.0f;
+    float yaw_ = 0.0f;    float pitch_ = 0.0f;
     float roll_ = 0.0f;
     bool onGround_ = false;
     bool flyMode_ = false;

@@ -57,6 +57,7 @@ simplegl.exe --volume 0.5           总音量 0..1（默认 0.8）
 simplegl.exe --fps 240              渲染帧率上限（默认 120）
 simplegl.exe --novsync              关垂直同步
 simplegl.exe --rawmouse             原始鼠标输入（WM_INPUT，不经桌面光标）
+simplegl.exe --menu settings        截图时直接显示某个菜单界面（pause/settings/worlds）
 ```
 
 控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
@@ -434,6 +435,8 @@ src/debugcube.h         调试立方体：六色参照物的几何与摆放位�
 src/renderer.h          渲染线程（只管 Graphics）
 src/sky.h               天空盒
 src/input.h             键鼠输入采集
+src/menu.h              菜单状态机（纯逻辑：光标/滚动/设置项取值范围，不碰 GL）
+src/worlds.h            存档目录扫描（文件名 + 大小 + 修改时间）
 src/command_handler.h   控制命令的分发与协议转换
 src/gctl.h / gctl_cli.cpp  控制通道服务端 / Agent 客户端
 src/main.cpp            主线程编排
@@ -1015,7 +1018,9 @@ inline constexpr float kFovYDegrees  = 70.0f;
 | **鼠标移动** | 转视角（灵敏度 0.12 度/像素，俯仰夹紧 ±89°） |
 | **Tab** | 切换鼠标捕获（释放后才能拖窗口标题栏） |
 | **左键**（未捕获时） | 重新捕获鼠标 |
-| **ESC** | 未捕获时按一次退出；捕获时先释放鼠标 |
+| **ESC** | 打开 / 关闭暂停菜单（设置也在这里） |
+| **↑↓ ←→ Enter** | 在菜单里选择与调值 |
+| **1-9 / 滚轮** | 选物品栏格子 |
 
 移动速度默认 **3.0 单位/秒**，可用 `gctl movespeed speed=5` 调整。
 
@@ -1039,6 +1044,26 @@ gctl clearinput                     # 清空所有虚拟按键
 | Ctrl+W | z: 10 → 0.766 | 9.23 单位，3 倍速符合 |
 | 鼠标 100px | yaw: 0° → 12.0° | 100×0.12，精确 |
 | 鼠标 50px | pitch: 0° → −6.0° | 50×0.12，精确 |
+
+## 菜单
+
+启动时若有**两个以上存档**且没显式 `--world`，会先出一个选档界面；
+只有一个就直接进，没有就新建 `world.db`。日常开发和自检路径不受影响。
+
+游戏里按 **Esc** 打开暂停菜单：Resume / Settings / Save and Quit。
+设置项包含渲染距离、帧率上限、鼠标灵敏度、总音量、静音、HUD、垂直同步，
+**改完立刻生效**（改渲染距离会重算雾距与远平面）。
+
+菜单是模态的：打开时释放鼠标、整段跳过游戏输入。
+实测菜单关闭时按住 W 一秒移动 3.094 格，打开后再按两秒位置不变。
+
+分层：`src/menu.h` 是纯状态机（光标、滚动窗口、取值范围），
+不碰 GL 也不碰 World，因此能写自检；`src/renderer.h` 的 `drawMenu()`
+只按快照画；主循环取走 `SettingChange` 才真正应用。
+这样「改了什么」和「怎么生效」是两件事，设置项增减不必改渲染代码。
+
+Agent 侧用 `gctl menu key=esc|up|down|left|right|enter [count=N]` 驱动，
+`gctl state` 会返回 `menu:{open,screen,cursor,scroll,blocksGameplay}`。
 
 ## Agent 操控（不需要任何引号）
 

@@ -564,6 +564,46 @@ gctl quit
 
 走正常清理路径（停工作线程 → 停渲染线程 → 销毁窗口），无残留进程。
 
+#### `menu` — 模拟菜单按键
+
+```powershell
+gctl menu key=esc                  # 开 / 关暂停菜单
+gctl menu key=down                 # 光标下移
+gctl menu key=down count=3         # 连按 3 次（同一帧内累加）
+gctl menu key=right count=5        # 设置项增值 5 次
+gctl menu key=enter                # 确认
+```
+
+`key` 可取 `esc` / `up` / `down` / `left` / `right` / `enter`，`count` 取 1..50。
+
+为什么需要它：菜单是键盘交互，Agent 没法真按键，但必须能客观验证
+「Esc 真的打开了菜单」「菜单开着时角色真的不动」这类行为。
+`gctl input key=...` 模拟不了这些键——虚拟按键只写 `input::State`
+的布尔字段，不触发 GLFW 键盘回调；菜单走的是回调。
+
+配套读数是 `gctl state` 里的 `menu` 字段：
+
+```json
+"menu":{"open":true,"screen":"settings","cursor":2,"scroll":0,"blocksGameplay":true}
+```
+
+`screen` 取值 `none` / `pause` / `worlds` / `settings`。
+`blocksGameplay` 为 `true` 时主循环整段跳过游戏输入。
+
+实测（`--world test.db --control`，用 `menu key=...` 驱动）：
+
+| 步骤 | menu.open | screen | cursor |
+|---|---|---|---|
+| 初始 | false | none | 0 |
+| `menu key=esc` | **true** | pause | 0 |
+| `menu key=down count=2` | true | pause | **2** |
+| `menu key=enter` | true | **settings** | 0 |
+| `menu key=esc` | true | pause | 0 |
+| `menu key=esc` | **false** | none | 0 |
+
+移动屏蔽实测：菜单关闭时按住 W 一秒，`z` 从 0 变到 -3.094；
+打开菜单后再按住 W 两秒，`z` 仍是 -3.094（完全不动）。
+
 ---
 
 ## 六、典型用法

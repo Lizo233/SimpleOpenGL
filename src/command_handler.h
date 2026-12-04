@@ -15,6 +15,7 @@
 #include <GLFW/glfw3.h>
 
 #include <cstdio>
+#include <functional>
 #include <string>
 
 #include "gctl.h"
@@ -113,6 +114,7 @@ public:
         if (cmd.verb == "speed")       return cmdSpeed(raw, id);
         if (cmd.verb == "renderdist")  return cmdRenderDist(raw, id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
+        if (cmd.verb == "menu")        return cmdMenu(raw, id);
         if (cmd.verb == "quit")        return cmdQuit(id);
 
         return "{\"ok\":false,\"id\":" + std::to_string(id) +
@@ -134,6 +136,11 @@ public:
     bool takeQuitRequested() { const bool v = quitRequested_; quitRequested_ = false; return v; }
     bool takeTapReleasePending() { const bool v = tapReleasePending_; tapReleasePending_ = false; return v; }
     void setMainLoopCount(long long n) { mainLoopCount_ = n; }
+
+    // 菜单状态由主循环持有（MenuState 在 main 里），CommandHandler 不引它。
+    // 注入一个只读回调，state 命令就能报出菜单开没开——
+    // 这是验证「ESC 真的打开了菜单」的唯一客观依据，不能靠看截图猜。
+    void setMenuQuery(std::function<std::string()> fn) { menuQuery_ = std::move(fn); }
 
 private:
     // ---------------- set：设相机位姿 ----------------
@@ -178,7 +185,8 @@ private:
                       input_.captured() ? 1 : 0);
 
         return "{\"ok\":true,\"id\":" + std::to_string(id) + "," +
-               std::string(perf) + "," + playerJson(player_) + "}";
+               std::string(perf) + "," + playerJson(player_) +
+               (menuQuery_ ? ("," + menuQuery_()) : std::string()) + "}";
     }
 
     // ---------------- capture：请求截图（延迟回包） ----------------
@@ -504,6 +512,57 @@ private:
         return "{\"ok\":true,\"id\":" + std::to_string(id) + "}";
     }
 
+    // ---------------- menu：模拟菜单按键 ----------------
+    // 用途：菜单是键盘交互，Agent 没法按键，但必须验证「ESC 真的能开菜单」
+    // 「菜单打开时角色真的不动」这类行为。这里把按键注进 Controller 的
+    // 待处理标志，主循环下一轮就会像真人按键一样处理它。
+    //   gctl menu key=esc          开/关菜单（等价按一下 ESC）
+    //   gctl menu key=up / down    上下移动光标
+    //   gctl menu key=left / right 调设置值
+    //   gctl menu key=enter        确认
+    //   gctl menu key=down count=3 连按 3 次
+    std::string cmdMenu(const std::string& raw, long long id) {
+        std::string key;
+        if (!jsonFindString(raw, "key", key)) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"missing_key\",\"usage\":\"menu key=esc|up|down|left|right|enter [count=N]\"}";
+        }
+        double cntV = 1.0;
+        const int count = jsonFindNumber(raw, "count", cntV) ? (int)(cntV + 0.5) : 1;
+        if (count < 1 || count > 50) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"count_out_of_range\",\"max\":50}";
+        }
+
+        const char* canon = nullptr;
+        for (int k = 0; k < count; ++k) {
+            if (key == "esc") {
+                input_.requestMenuToggle();
+                canon = "esc";
+            } else if (key == "up") {
+                input_.requestMenuUp();
+                canon = "up";
+            } else if (key == "down") {
+                input_.requestMenuDown();
+                canon = "down";
+            } else if (key == "left") {
+                input_.requestMenuLeft();
+                canon = "left";
+            } else if (key == "right") {
+                input_.requestMenuRight();
+                canon = "right";
+            } else if (key == "enter") {
+                input_.requestMenuConfirm();
+                canon = "enter";
+            } else {
+                return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                       ",\"error\":\"unknown_key\",\"key\":\"" + key + "\"}";
+            }
+        }
+        return std::string("{\"ok\":true,\"id\":") + std::to_string(id) +
+               ",\"key\":\"" + canon + "\",\"count\":" + std::to_string(count) + "}";
+    }
+
     // ---------------- sfx：直接触发一个音效 ----------------
     // 用途：Agent 无法用耳朵验收，但可以用它确认「播放链路通」
     // （activeVoices 从 0 变 1 再回 0）。也方便单独听某一个音效。
@@ -710,6 +769,8 @@ private:
     long long mainLoopCount_ = 0;
     bool quitRequested_ = false;
     bool tapReleasePending_ = false;
+    // 菜单状态只读回调（由 main 注入），state 命令用它报 menu 字段
+    std::function<std::string()> menuQuery_;
 };
 
 } // namespace game

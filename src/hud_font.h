@@ -76,6 +76,11 @@ inline const uint8_t* glyphRows(char c) {
     static const uint8_t kQuest[7] = {0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04};
     static const uint8_t kHash[7]  = {0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A};
     static const uint8_t kGt[7]    = {0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08};
+    // 下面三个是菜单排版需要的：<箭头的反向、方括号。
+    // 没有它们时菜单会显示成「? 16 >」，看不出这是可调项。
+    static const uint8_t kLt[7]    = {0x01, 0x02, 0x04, 0x08, 0x04, 0x02, 0x01};
+    static const uint8_t kLBracket[7] = {0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E};
+    static const uint8_t kRBracket[7] = {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E};
 
     if (c >= '0' && c <= '9') return kDigits[c - '0'];
     if (c >= 'A' && c <= 'Z') return kLetters[c - 'A'];
@@ -94,6 +99,9 @@ inline const uint8_t* glyphRows(char c) {
         case ')': return kRPar;
         case '#': return kHash;
         case '>': return kGt;
+        case '<': return kLt;
+        case '[': return kLBracket;
+        case ']': return kRBracket;
         default:  return kQuest;
     }
 }
