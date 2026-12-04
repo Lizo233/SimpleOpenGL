@@ -66,3 +66,5 @@ fps.csv
 fps_*.csv
 _r[0-9]*.txt
 _[a-z0-9]*.txt
+experiments/glfw3.dll
+experiments/*.exe
