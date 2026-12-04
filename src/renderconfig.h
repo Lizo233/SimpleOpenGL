@@ -32,16 +32,17 @@ inline constexpr int kMinRenderDistance = 2;
 inline constexpr int kMaxRenderDistance = 32;
 
 // 默认渲染距离（chunk 数）
-// R=32 → 加载半径 512 格、雾 500~508 格、远平面 768 格。
-// 实测代价：208585 个 chunk（R=16 的 8.0 倍）、5259 万实心方块、
-// 空 chunk 193784 个占 92.9%（竖直 ±32 层里地形只占约 5 层），
-// 初始加载约 32 秒，之后 120fps 稳定。
+// R=16 → 加载半径 256 格、雾 244~252 格、远平面 384 格。
 //
-// 92.9% 的空 chunk 是最明显的浪费，竖直范围按地形实际高度裁剪能砍掉绝大部分，
-// 但那会动 WorldLoader 的范围判定，单独做。
-//
-// 想回到小视距用 --dist 16，无需重编译。
-inline constexpr int kDefaultRenderDistance = 32;
+// 曾试过默认 32，实测不可接受，已回退：
+//   1) 初始加载循环是阻塞的（主循环在它之后才进），R=32 实测卡 54 秒。
+//      R=16 约 4 秒，尚可忍受。
+//   2) 上传预算 2 chunk/帧，R=32 有 20785 个实心 chunk，光上传就要 86 秒，
+//      这期间帧率被持续拖累。
+//   3) 92.9% 的 chunk 是空的（竖直 ±32 层里地形只占约 5 层）。
+// 想让 R=32 可用，得先做：非阻塞初始加载 + 竖直范围按地形裁剪 + 上传预算自适应。
+// 现在想临时试大视距仍可用 --dist 32（会自动重算雾距与远平面）。
+inline constexpr int kDefaultRenderDistance = 16;
 
 // 雾终点 / 雾起点相对加载半径的偏移（格）
 inline constexpr float kFogEndInset   = 4.0f;
