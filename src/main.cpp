@@ -455,12 +455,29 @@ int main(int argc, char** argv) {
     bool useAudio = true;        // --noaudio：不启音频设备，用于对照测试
     bool audioMuted = false;     // --mute：启动时静音
     double audioGain = 0.8;      // --volume <0..1>：总音量
+    bool vsyncOff = false;       // --novsync：关垂直同步，测真实渲染上限
+    int  vsyncInterval = 1;      // 也可用 --swap N 指定
+    int  renderDistOverride = 0; // --dist N：临时覆盖渲染距离（诊断用）
+    bool profEnabled = false;    // --prof：输出分段帧耗时
+    bool cullOff = false;        // --nocull：关视锥剔除（A/B 对照用）
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--control") == 0) {
             controlEnabled = true;
         } else if (std::strcmp(argv[i], "--nostore") == 0) {
             useStorage = false;
+        } else if (std::strcmp(argv[i], "--nocull") == 0) {
+            cullOff = true;
+        } else if (std::strcmp(argv[i], "--prof") == 0) {
+            profEnabled = true;
+        } else if (std::strcmp(argv[i], "--dist") == 0 && i + 1 < argc) {
+            renderDistOverride = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--novsync") == 0) {
+            vsyncOff = true;
+            vsyncInterval = 0;
+        } else if (std::strcmp(argv[i], "--swap") == 0 && i + 1 < argc) {
+            vsyncInterval = std::atoi(argv[++i]);
+            vsyncOff = (vsyncInterval == 0);
         } else if (std::strcmp(argv[i], "--noaudio") == 0) {
             useAudio = false;
         } else if (std::strcmp(argv[i], "--mute") == 0) {
@@ -558,6 +575,9 @@ int main(int argc, char** argv) {
         renderer.setAtlas(std::move(atlas));
     }
 
+    renderer.setSwapInterval(vsyncInterval);
+    renderer.setProfiling(profEnabled);
+    renderer.setCulling(!cullOff);
     if (!renderer.start(window, kWidth, kHeight)) {
         std::fprintf(stderr, "渲染线程启动失败\n");
         glfwDestroyWindow(window);
@@ -586,6 +606,7 @@ int main(int argc, char** argv) {
 
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
+    if (renderDistOverride > 0) renderCfg.renderDistance = renderDistOverride;
 
     // 告诉渲染配置「地形实际占几层 chunk」：
     // 最高实心块 = 最高地表 - 1，最低实心块 = 基岩层。

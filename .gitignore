@@ -48,3 +48,15 @@ t# 诊断日志（t1.txt / t2.txt ...）
 t[0-9].txt
 _o.txt
 pout.txt
+
+# 诊断临时输出
+_c1.txt
+_c2.txt
+_fps.txt
+_p.txt
+_n.txt
+_y.txt
+experiments/_fs.txt
+experiments/_o.txt
+experiments/_h.txt
+output_cull_*.png

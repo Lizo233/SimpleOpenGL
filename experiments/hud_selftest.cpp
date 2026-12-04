@@ -8,6 +8,7 @@
 // 不测 GPU 部分（着色器、VBO）——那部分只有真机跑起来才知道，
 // 靠 --capture 截图肉眼确认（见提交说明）。
 #include <cstdio>
+#include <cstring>
 #include <cmath>
 #include <set>
 #include <string>
@@ -111,20 +112,42 @@ static void testBuilder() {
         check(n == 24, "描边应为 4 矩形 = 24 顶点");
     }
 
-    // 文字顶点数 = 亮像素数 × 6
+    // 文字顶点数 = 字符数 × 6（每字符一个 quad，采样字形图集）
+    //
+    // 这里曾是「亮像素数 × 6」——那是逐像素画矩形时代的性质。
+    // 改成字形图集后，顶点数只与字符数有关，与字形复杂程度无关。
+    // 这条新性质更有价值：它保证 HUD 的 CPU 开销是「字数」量级，
+    // 而不是「笔画数」量级（旧的 '8' 比 '1' 贵好几倍）。
     {
         hud::Builder b;
         b.text(0, 0, "1", 1, hud::kTextMain);
-        const size_t n = b.vertices().size() / hud::kFloatsPerVertex;
-        // '1' 的 7 行点亮像素数
-        const uint8_t* rows = hud::glyphRows('1');
-        int lit = 0;
-        for (int i = 0; i < hud::kGlyphH; ++i) {
-            for (int x = 0; x < hud::kGlyphW; ++x)
-                if (rows[i] & (1u << (hud::kGlyphW - 1 - x))) ++lit;
-        }
-        std::printf("  '1' 亮像素 %d -> %zu 顶点（期望 %d）\n", lit, n, lit * 6);
-        check(n == (size_t)(lit * 6), "文字顶点数 = 亮像素 × 6");
+        const size_t n1 = b.vertices().size() / hud::kFloatsPerVertex;
+        std::printf("  '1' 1 字符 -> %zu 顶点（期望 6）\n", n1);
+        check(n1 == 6, "单字符应为 1 个 quad = 6 顶点");
+
+        hud::Builder b8;
+        b8.text(0, 0, "8", 1, hud::kTextMain);
+        const size_t n8 = b8.vertices().size() / hud::kFloatsPerVertex;
+        std::printf("  '8' 1 字符 -> %zu 顶点（期望 6，与 '1' 相同）\n", n8);
+        check(n8 == n1, "顶点数应与字形复杂度无关（'8' == '1'）");
+
+        hud::Builder b5;
+        b5.text(0, 0, "HELLO", 1, hud::kTextMain);
+        const size_t n5 = b5.vertices().size() / hud::kFloatsPerVertex;
+        std::printf("  \"HELLO\" 5 字符 -> %zu 顶点（期望 30）\n", n5);
+        check(n5 == 30, "5 字符应为 30 顶点");
+
+        // 整行状态文本的规模：旧实现实测 39330 顶点/帧，新实现应低两个数量级
+        hud::Builder bl;
+        const char* line = "FPS 240  FRAME 1136";
+        bl.text(0, 0, line, 2, hud::kTextMain);
+        const size_t nl = bl.vertices().size() / hud::kFloatsPerVertex;
+        // 从 strlen 推导，不手数字符个数——我第一次手数成 20，实际是 19
+        const size_t expect = std::strlen(line) * 6;
+        std::printf("  %zu 字符 scale=2 -> %zu 顶点（期望 %zu）\n",
+                    std::strlen(line), nl, expect);
+        check(nl == expect, "顶点数应严格等于 字符数×6");
+        check(nl < 200, "整行文本顶点数应远小于旧实现的数千");
     }
 
     // 顶点坐标应落在文字框内

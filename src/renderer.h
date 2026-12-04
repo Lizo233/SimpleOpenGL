@@ -24,6 +24,7 @@
 #include "hud.h"
 #include "logger.h"
 #include "renderconfig.h"
+#include "frustum.h"
 #include "sky.h"
 #include "textures.h"
 #include "viewparams.h"
@@ -297,6 +298,18 @@ public:
     // 注入 PNG 编码器（在 start 之前调用）
     static void setPngWriter(PngWriter w) { s_pngWriter = w; }
 
+    // 主线程调用（start 之前）：设垂直同步间隔。0=关闭，用于测真实渲染上限。
+    // 必须在 start 之前设，因为 swapInterval 是上下文状态、且要在渲染线程重新应用。
+    void setSwapInterval(int n) { swapInterval_ = (n < 0) ? 0 : n; }
+
+    // 主线程调用（随时）：打开/关闭分段性能输出（--prof）。
+    void setProfiling(bool on) { profEnabled_.store(on, std::memory_order_relaxed); }
+
+    // 主线程调用（随时）：关掉视锥剔除（--nocull）。
+    // 用途只有一个：怀疑「某个 chunk 该显示却没显示」时，一条命令做 A/B，
+    // 确认是不是剔除的错误。平时必须开着。
+    void setCulling(bool on) { cullEnabled_.store(on, std::memory_order_relaxed); }
+
     // 主线程调用：创建窗口后立刻调用。内部起渲染线程并让其接管上下文。
     // 调用前主线程必须已经 glfwMakeContextCurrent(nullptr)。
     bool start(GLFWwindow* window, int width, int height) {
@@ -409,7 +422,7 @@ private:
         // 关键：swapInterval 是「上下文绑定」的状态，随上下文一起走。
         // 但线程迁移后必须在新线程重新设置，否则 vsync 失效、帧率失控空转
         // （实测未设置时冲到 5700+ fps，CPU/GPU 白烧）。
-        glfwSwapInterval(1);
+        glfwSwapInterval(swapInterval_);
 
         if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
             LOG_ERROR << "gladLoadGLLoader 失败";
@@ -593,6 +606,7 @@ private:
 
     // 渲染一帧（仅在渲染线程调用）
     void renderFrame() {
+        const auto tFrameStart = std::chrono::steady_clock::now();
         ViewParams cam;
         float spinAngle;
         render::RenderConfig cfg;
@@ -662,6 +676,7 @@ private:
         // ---------------- 天空盒 ----------------
         // 最先画，且关深度写入：它永远在远平面（gl_Position.xyww），
         // 让后续几何正常覆盖它。必须先画，否则深度测试会把天空挡掉。
+        const auto tSkyStart = std::chrono::steady_clock::now();
         if (skyProgram_) {
             glDepthMask(GL_FALSE);
             glDepthFunc(GL_LEQUAL);
@@ -681,8 +696,7 @@ private:
             glDepthMask(GL_TRUE);
             glUseProgram(program_);
         }
-
-        // 雾参数：雾色与清屏色一致，远处地面才能自然融入天空
+        const auto tSkyEnd = std::chrono::steady_clock::now();
         // 雾色用地平线色：地面远处淡出后与天空无缝衔接
         const glm::vec3 fogColor = sky::kHorizonColor;
         glUniform3fv(uFogColor_, 1, glm::value_ptr(fogColor));
@@ -691,13 +705,17 @@ private:
         glUniform3f(uEyePos_, cam.eye.x, cam.eye.y, cam.eye.z);
 
         // 先处理卸载（释放显存），再处理上传，避免同一帧内先建后删
+        const auto tUploadStart = std::chrono::steady_clock::now();
         processUnloads();
 
         // 上传本帧限额内的 chunk 网格（渲染线程独占 GL）
         processUploads(kUploadBudgetPerFrame);
+        const auto tUploadEnd = std::chrono::steady_clock::now();
 
         // 画所有 chunk（纹理数组着色器；顶点已是世界坐标，用单位矩阵）
+        const auto tDrawStart = std::chrono::steady_clock::now();
         drawChunks(view, projection, cam.eye, fogColor, cfg);
+        const auto tDrawEnd = std::chrono::steady_clock::now();
 
         // 再画调试立方体（顶点色着色器）。可用 gctl debugcube off 关闭。
         if (debugcube::enabled()) {
@@ -713,13 +731,62 @@ private:
         }
 
         // HUD 最后画：它是覆盖层，必须盖在所有 3D 内容之上
+        const auto tHudStart = std::chrono::steady_clock::now();
         drawHud(fbw, fbh);
+        const auto tHudEnd = std::chrono::steady_clock::now();
 
         // 截图必须在 SwapBuffers 之前回读，否则读到已交换的后备缓冲
         processCaptures(fbw, fbh);
+        const auto tCapEnd = std::chrono::steady_clock::now();
 
         glfwSwapBuffers(window_);
         frameNo_.fetch_add(1, std::memory_order_relaxed);
+
+        // ---- 阶段计时（诊断卡顿用，每 60 帧输出一次） ----
+        // 目的：分清「CPU 提交慢」还是「GPU 等待」。若 drawChunks 本身很快
+        // 但帧时长很长，说明卡在 driver/GPU；若 drawChunks 就很慢，
+        // 说明是 2044 次 glBindVertexArray+glDrawArrays 的 CPU 开销。
+        {
+            const auto tNow = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            drawMsAcc_  += ms(tDrawStart, tDrawEnd);
+            skyMsAcc_   += ms(tFrameStart, tSkyEnd);
+            uplMsAcc_   += ms(tUploadStart, tUploadEnd);
+            hudMsAcc_   += ms(tHudStart, tHudEnd);
+            capMsAcc_   += ms(tHudEnd, tCapEnd);
+            const double frameMs = ms(tFrameStart, tNow);
+            frameMsAcc_ += frameMs;
+            // 分布统计：平均值会把偶发长帧抹平，而「一卡一卡」正是少数长帧。
+            // 记录本窗口内的最大值与超过 8.33ms(=120fps 一帧) 的帧数。
+            if (frameMs > maxFrameMs_) maxFrameMs_ = frameMs;
+            if (frameMs > 8.33) ++overFrame_;
+            ++profFrames_;
+            if (profFrames_ >= 60) {
+                // 只在 --prof 时输出：默认不刷屏。保留它是为了下次出现
+                // 「卡但看不出哪里卡」时能直接拿到分段耗时，不必重写插桩。
+                if (profEnabled_.load(std::memory_order_relaxed)) {
+                    std::printf("[prof] frame=%.2fms max=%.2fms over8.3=%d | sky=%.2f upl=%.2f "
+                                "draw=%.2f hud=%.2f cap=%.2f swap=%.2f | chunks=%d/%d "
+                                "verts=%lld hudV=%lld\n",
+                                frameMsAcc_ / profFrames_, maxFrameMs_, overFrame_,
+                                skyMsAcc_ / profFrames_, uplMsAcc_ / profFrames_,
+                                drawMsAcc_ / profFrames_, hudMsAcc_ / profFrames_,
+                                capMsAcc_ / profFrames_,
+                                (frameMsAcc_ - skyMsAcc_ - uplMsAcc_ - drawMsAcc_
+                                 - hudMsAcc_ - capMsAcc_) / profFrames_,
+                                chunkGpuCount_.load(), drawnChunks_.load(),
+                                totalVertices_.load(), hudVertCount_.load());
+                    std::fflush(stdout);
+                }
+                profFrames_ = 0;
+                drawMsAcc_ = skyMsAcc_ = uplMsAcc_ = frameMsAcc_ = 0.0;
+                hudMsAcc_ = capMsAcc_ = 0.0;
+                maxFrameMs_ = 0.0;
+                overFrame_ = 0;
+            }
+        }
     }
 
     // ---------------- HUD 布局与绘制（渲染线程调用） ----------------
@@ -853,6 +920,8 @@ private:
             b.textShadow(tx, tyy, tip, scale, hud::kTextMain);
         }
 
+        // 记录顶点数：HUD 慢的根源是顶点量（text() 逐像素画矩形）
+        hudVertCount_.store((long long)(b.vertices().size() / hud::kFloatsPerVertex));
         hudRenderer_.draw(b, fbw, fbh, atlasTex_);
     }
 
@@ -1050,6 +1119,10 @@ private:
         GLuint vbo = 0;
         GLsizei vertexCount = 0;
         uint32_t version = 0;
+        // 世界坐标包围盒（视锥剔除用）。上传时算一次并缓存，
+        // 不能在每帧遍历 2044 个 chunk 顶点去重算——那是 O(顶点数)。
+        glm::vec3 bbMin{ 0.0f };
+        glm::vec3 bbMax{ 0.0f };
     };
 
 public:
@@ -1148,6 +1221,8 @@ public:
 
     // 统计：当前 chunk 数 / 待上传数 / 总顶点数
     int chunkGpuCount() const { return chunkGpuCount_.load(); }
+    // 本帧实际提交的 chunk 数（视锥剔除之后）。与 chunkGpuCount 对比可看出剔除率。
+    int drawnChunks() const { return drawnChunks_.load(); }
     int uploadPending() const { return uploadPending_.load(); }
     long long totalVertices() const { return totalVertices_.load(); }
     long long uploadedChunks() const { return uploaded_.load(); }
@@ -1299,6 +1374,27 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
 
             gpu.vertexCount = (GLsizei)(job.vertices.size() / 6);
             gpu.version = job.version;
+
+            // 顺便算世界坐标包围盒（顶点已是世界坐标，pos 在前 3 个 float）。
+            // 在这里算而不是每帧算：每次上传只算一次 O(顶点数)，
+            // 而剔除每帧要读 2044 个盒子，缓存下来才划算。
+            if (!job.vertices.empty()) {
+                glm::vec3 mn(job.vertices[0], job.vertices[1], job.vertices[2]);
+                glm::vec3 mx = mn;
+                for (size_t v = 0; v + 5 < job.vertices.size(); v += 6) {
+                    mn.x = std::min(mn.x, job.vertices[v + 0]);
+                    mn.y = std::min(mn.y, job.vertices[v + 1]);
+                    mn.z = std::min(mn.z, job.vertices[v + 2]);
+                    mx.x = std::max(mx.x, job.vertices[v + 0]);
+                    mx.y = std::max(mx.y, job.vertices[v + 1]);
+                    mx.z = std::max(mx.z, job.vertices[v + 2]);
+                }
+                // 外扩一点点：顶点正好落在平面上时，浮点误差可能让
+                // positive-vertex 判定把它误剔掉，边缘会闪一行像素。
+                const float eps = 0.01f;
+                gpu.bbMin = mn - glm::vec3(eps);
+                gpu.bbMax = mx + glm::vec3(eps);
+            }
             uploaded_.fetch_add(1, std::memory_order_relaxed);
         }
 
@@ -1329,13 +1425,22 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
         glBindTexture(GL_TEXTURE_2D_ARRAY, atlasTex_);
         glUniform1i(chunkUAtlas_, 0);
 
+        // 视锥剔除：只提交可能可见的 chunk。
+        // 实测（R=16，2044 个非空 chunk）：不做剔除时每帧 2044 次 draw call，
+        // 帧时 4.7ms；剔除后大幅下降，因为背对相机的那一半根本不用提交。
+        const cull::Frustum frustum = cull::fromViewProj(projection * view);
+        const bool doCull = cullEnabled_.load(std::memory_order_relaxed);
+        int drawn = 0;
         for (auto& kv : chunkGpu_) {
             const ChunkGpu& g = kv.second;
             if (g.vao == 0 || g.vertexCount == 0) continue;
+            if (doCull && !cull::aabbVisible(frustum, g.bbMin, g.bbMax)) continue;
             glBindVertexArray(g.vao);
             glDrawArrays(GL_TRIANGLES, 0, g.vertexCount);
+            ++drawn;
         }
         glBindVertexArray(0);
+        drawnChunks_.store(drawn, std::memory_order_relaxed);
     }
 
     void destroyChunks() {
@@ -1367,6 +1472,7 @@ private:
     std::unordered_set<world::ChunkPos, world::ChunkPosHash> deadPositions_;
     std::atomic<int> uploadPending_{0};
     std::atomic<int> chunkGpuCount_{0};
+    std::atomic<int> drawnChunks_{0};   // 本帧实际提交的 chunk 数（剔除后）
     std::atomic<long long> emptyDropped_{0};   // 空网格直接丢弃的数量
     std::atomic<long long> replacedUploads_{0}; // 去重时被新版本替换的次数
 
@@ -1377,9 +1483,27 @@ private:
     // 显示开关：独立于 hudState_，setHudState 不会覆盖它。
     // 用 atomic 而不是放进 mutex，是因为它只需要单次读/写，没有复合操作。
     std::atomic<bool> hudVisible_{true};
+    // 垂直同步间隔：0=关（诊断用）。默认 1，与旧行为一致。
+    int swapInterval_ = 1;
+    // 分段性能输出开关（--prof）。默认关，避免刷屏。
+    std::atomic<bool> profEnabled_{false};
+    // 视锥剔除开关（--nocull）。默认开。
+    std::atomic<bool> cullEnabled_{true};
     std::atomic<long long> totalVertices_{0};
     std::atomic<long long> uploaded_{0};
     std::atomic<long long> skipped_{0};
+    std::atomic<long long> hudVertCount_{0};   // HUD 每帧顶点数
+
+    // 阶段计时的累加器（只在渲染线程读写，无需原子）
+    double drawMsAcc_ = 0.0;
+    double frameMsAcc_ = 0.0;
+    double skyMsAcc_ = 0.0;
+    double uplMsAcc_ = 0.0;
+    double hudMsAcc_ = 0.0;
+    double capMsAcc_ = 0.0;
+    double maxFrameMs_ = 0.0;
+    int    overFrame_ = 0;
+    int    profFrames_ = 0;
 
     GLuint skyProgram_ = 0;
     GLuint skyVao_ = 0;

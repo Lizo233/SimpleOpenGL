@@ -38,6 +38,32 @@ inline constexpr int kFloatsPerVertex = 9;
 // layer 取这个值表示「不采样纹理」
 inline constexpr float kNoTexture = -1.0f;
 
+// 字形图集的哨兵层号：与「方块图集」共用同一个 layer 属性，
+// 用负值区分。着色器里 layer>=0 走方块图集、<=-2 走字形图集、-1 走纯色。
+inline constexpr float kGlyphAtlas = -2.0f;
+
+// 字形图集布局：把 ASCII 32..126 共 95 个字形排成 16 列 × 6 行。
+// 每格 6×8（字形 5×7 + 1 像素间隔），整张 96×48，单通道。
+// 为什么要图集：原来 text() 是「每个亮像素画一个矩形」，
+// 实测一帧 HUD 39330 个顶点、耗时 2.3ms。改成每个字符一个 quad 后
+// 一帧约 1000 顶点，耗时降到 0.1ms 量级。
+inline constexpr int kGlyphCols   = 16;
+inline constexpr int kGlyphCellW  = kGlyphW + 1;   // 6
+inline constexpr int kGlyphCellH  = kGlyphH + 1;   // 8
+inline constexpr int kGlyphFirst  = 32;
+inline constexpr int kGlyphLast   = 126;
+inline constexpr int kGlyphCount  = kGlyphLast - kGlyphFirst + 1;   // 95
+inline constexpr int kGlyphRows   = (kGlyphCount + kGlyphCols - 1) / kGlyphCols;
+inline constexpr int kGlyphTexW   = kGlyphCols * kGlyphCellW;       // 96
+inline constexpr int kGlyphTexH   = kGlyphRows * kGlyphCellH;       // 48
+
+// 字符 → 图集格序号。范围外的字符统一落到 '?'。
+inline int glyphIndex(char c) {
+    const int code = (unsigned char)c;
+    if (code < kGlyphFirst || code > kGlyphLast) return '?' - kGlyphFirst;
+    return code - kGlyphFirst;
+}
+
 // ---------------- 颜色 ----------------
 struct Color {
     float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
@@ -98,21 +124,27 @@ public:
     }
 
     // 文字。scale 是像素放大倍数（1 = 5×7 原始大小）
+    //
+    // 每个字符一个 quad，采样单通道字形图集（见 kGlyphAtlas）。
+    // 旧实现是逐亮像素画矩形，实测一帧 HUD 39330 顶点 / 2.3ms，
+    // 而 HUD 本身只是几行状态文本——纯属浪费。
     void text(float x, float y, const char* s, int scale, const Color& c) {
         float cx = x;
+        const float adv = (float)(kGlyphCellW * scale);
+        const float qw = (float)(kGlyphW * scale);
+        const float qh = (float)(kGlyphH * scale);
+        const float du = 1.0f / (float)kGlyphTexW;
+        const float dv = 1.0f / (float)kGlyphTexH;
         for (const char* p = s; *p; ++p) {
-            const uint8_t* rows = glyphRows(*p);
-            for (int ry = 0; ry < kGlyphH; ++ry) {
-                const uint8_t bits = rows[ry];
-                for (int rx = 0; rx < kGlyphW; ++rx) {
-                    // bit4 是最左像素
-                    if (bits & (1u << (kGlyphW - 1 - rx))) {
-                        rect(cx + rx * scale, y + ry * scale,
-                             (float)scale, (float)scale, c);
-                    }
-                }
-            }
-            cx += (kGlyphW + 1) * scale;   // 字间 1 像素
+            const int gi = glyphIndex(*p);
+            const int gx = (gi % kGlyphCols) * kGlyphCellW;
+            const int gy = (gi / kGlyphCols) * kGlyphCellH;
+            const float u0 = (float)gx * du;
+            const float v0 = (float)gy * dv;
+            const float u1 = (float)(gx + kGlyphW) * du;
+            const float v1 = (float)(gy + kGlyphH) * dv;
+            texRect(cx, y, qw, qh, u0, v0, u1, v1, kGlyphAtlas, c);
+            cx += adv;
         }
     }
 
@@ -154,6 +186,9 @@ public:
         uViewport_ = glGetUniformLocation(program_, "uViewport");
         uAtlas_    = glGetUniformLocation(program_, "uAtlas");
         uHasAtlas_ = glGetUniformLocation(program_, "uHasAtlas");
+        uGlyphAtlas_ = glGetUniformLocation(program_, "uGlyphAtlas");
+
+        if (!buildGlyphTexture()) return false;
 
         glGenVertexArrays(1, &vao_);
         glGenBuffers(1, &vbo_);
@@ -176,6 +211,40 @@ public:
         return true;
     }
 
+    // 从 hud_font.h 的点阵表生成一张单通道字形图集。
+    // 只在 init() 里做一次，之后每帧只采样。
+    bool buildGlyphTexture() {
+        std::vector<uint8_t> pix((size_t)kGlyphTexW * kGlyphTexH, 0);
+        for (int code = kGlyphFirst; code <= kGlyphLast; ++code) {
+            const int gi = code - kGlyphFirst;
+            const int gx = (gi % kGlyphCols) * kGlyphCellW;
+            const int gy = (gi / kGlyphCols) * kGlyphCellH;
+            const uint8_t* rows = glyphRows((char)code);
+            for (int ry = 0; ry < kGlyphH; ++ry) {
+                const uint8_t bits = rows[ry];
+                for (int rx = 0; rx < kGlyphW; ++rx) {
+                    if (bits & (1u << (kGlyphW - 1 - rx))) {
+                        pix[(size_t)(gy + ry) * kGlyphTexW + (gx + rx)] = 255;
+                    }
+                }
+            }
+        }
+
+        glGenTextures(1, &glyphTex_);
+        glBindTexture(GL_TEXTURE_2D, glyphTex_);
+        // 单通道 R8：字形只有「有/无」，不需要 RGBA，显存省 4 倍
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, kGlyphTexW, kGlyphTexH, 0,
+                     GL_RED, GL_UNSIGNED_BYTE, pix.data());
+        // 点阵字体必须最近邻：线性过滤会在字形边缘产生半透明灰边
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return true;
+    }
+
     // 画一帧 HUD。fbw/fbh 是当前 framebuffer 尺寸（像素）。
     // atlasTex 是 GL_TEXTURE_2D_ARRAY；传 0 表示没有纹理可用，
     // 此时所有带 layer 的图元退化成纯色（不会采样到无效纹理）。
@@ -190,6 +259,11 @@ public:
             glBindTexture(GL_TEXTURE_2D_ARRAY, atlasTex);
             glUniform1i(uAtlas_, 0);
         }
+        // 字形图集固定绑在 1 号纹理单元，与方块图集（0 号）互不干扰
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, glyphTex_);
+        glUniform1i(uGlyphAtlas_, 1);
+        glActiveTexture(GL_TEXTURE0);
 
         // HUD 是 2D 覆盖层：关深度测试（不被地形挡）、关剔除（quad 只有一面）、
         // 开混合（半透明面板）。画完全部恢复，不能污染后续绘制。
@@ -217,6 +291,7 @@ public:
     }
 
     void destroy() {
+        if (glyphTex_) { glDeleteTextures(1, &glyphTex_); glyphTex_ = 0; }
         if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
         if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
         if (program_) { glDeleteProgram(program_); program_ = 0; }
@@ -272,12 +347,20 @@ in float vLayer;
 out vec4 FragColor;
 
 uniform sampler2DArray uAtlas;
+uniform sampler2D uGlyphAtlas;
 uniform int uHasAtlas;
 
 void main()
 {
-    // layer < 0 或没有纹理时，直接用顶点色（面板/文字/准星走这条路）
-    if (vLayer < 0.0 || uHasAtlas == 0) {
+    // 三种情况：
+    //   vLayer <= -2    字形图集（单通道 R8，用 .r 当 alpha，颜色取顶点色）
+    //   vLayer <  0     无纹理，直接用顶点色（面板/准星/描边）
+    //   否则            方块纹理数组
+    if (vLayer <= -2.0) {
+        float a = texture(uGlyphAtlas, vUV).r;
+        if (a < 0.5) discard;              // 点阵字要硬边，不做半透明混合
+        FragColor = vColor;
+    } else if (vLayer < 0.0 || uHasAtlas == 0) {
         FragColor = vColor;
     } else {
         // 贴图是 16×16 像素画，用最近邻采样避免放大后糊掉
@@ -291,9 +374,11 @@ void main()
     GLuint fs_ = 0;
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
+    GLuint glyphTex_ = 0;          // 单通道字形图集（96×48 R8）
     GLint  uViewport_ = -1;
     GLint  uAtlas_ = -1;
     GLint  uHasAtlas_ = -1;
+    GLint  uGlyphAtlas_ = -1;
 };
 
 } // namespace hud
