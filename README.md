@@ -21,7 +21,7 @@
 ```
 主线程                          渲染线程
 ├─ glfwPollEvents / 窗口消息     ├─ 独占 GL 上下文
-├─ 控制通道命令分发              ├─ 全速渲染（限速 240fps）
+├─ 控制通道命令分发              ├─ 全速渲染（限速 120fps）
 └─ 零 gl* 调用                  ├─ 截图（glReadPixels）
                                 └─ glfwSwapBuffers
 ```
@@ -53,6 +53,9 @@ simplegl.exe --nostore              不读写存档，用于对照测试
 simplegl.exe --noaudio              不启音频设备
 simplegl.exe --mute                 启动即静音（游戏内按 M 切换）
 simplegl.exe --volume 0.5           总音量 0..1（默认 0.8）
+simplegl.exe --fps 240              渲染帧率上限（默认 120）
+simplegl.exe --novsync              关垂直同步
+simplegl.exe --rawmouse             原始鼠标输入（WM_INPUT，不经桌面光标）
 ```
 
 控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。

@@ -472,6 +472,7 @@ int main(int argc, char** argv) {
     bool autoWalk = false;           // --autowalk：一直按住前进
     std::string recordPath;          // --record <path>：逐帧落 CSV，供离线归因
     bool rawMouse = false;           // --rawmouse：用 GLFW_RAW_MOUSE_MOTION
+    double fpsCap = 120.0;           // --fps N：渲染帧率上限
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--control") == 0) {
@@ -492,6 +493,8 @@ int main(int argc, char** argv) {
             profEnabled = true;
         } else if (std::strcmp(argv[i], "--dist") == 0 && i + 1 < argc) {
             renderDistOverride = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
+            fpsCap = std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--novsync") == 0) {
             vsyncOff = true;
             vsyncInterval = 0;
@@ -596,6 +599,7 @@ int main(int argc, char** argv) {
     }
 
     renderer.setSwapInterval(vsyncInterval);
+    renderer.setFpsCap(fpsCap);
     renderer.setProfiling(profEnabled);
     renderer.setCulling(!cullOff);
     if (!renderer.start(window, kWidth, kHeight)) {

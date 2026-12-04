@@ -1085,12 +1085,16 @@ private:
     static PngWriter s_pngWriter;
 
 public:
-    // 帧率上限（默认 240，与显示器刷新率无关，行为确定）
+    // 帧率上限（默认 120，与显示器刷新率无关，行为确定）
     void setFpsCap(double cap) { if (cap > 1.0) fpsCap_ = cap; }
 
 private:
     GLFWwindow* window_ = nullptr;
-    double fpsCap_ = 240.0;
+    // 60 fps 约 16.7ms/帧，120 fps 约 8.33ms/帧。原先定 240 fps（4.17ms），
+    // 对这台机器意味着一整帧的预算只有 4ms——主循环任何一次 5ms 的抖动
+    // 都会直接掉一帧。而 240 与 120 在视觉上几乎无法分辨，把预算翻倍
+    // 换来的裕度远比多出来的 120 帧有用。需要时可 --fps 覆盖。
+    double fpsCap_ = 120.0;
     int width_ = 0;
     int height_ = 0;
 
