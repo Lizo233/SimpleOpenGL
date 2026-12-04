@@ -1,6 +1,23 @@
 @echo off
-REM Run the game with per-frame recording. Everything you do is logged to fps.csv.
+REM Run the game with per-frame recording. Everything you do is logged to a CSV.
+REM
+REM Usage:
+REM   run_record.bat                  -> fps_normal.csv  (GLFW 普通鼠标模式)
+REM   run_record.bat --rawmouse       -> fps_raw.csv     (原始输入 WM_INPUT)
+REM
+REM Every other argument is passed through to the game.
 cd /d "%~dp0"
-simplegl.exe --record fps.csv %*
+
+set "OUT=fps_normal.csv"
+echo %* | find /i "--rawmouse" >nul
+if not errorlevel 1 set "OUT=fps_raw.csv"
+
+echo === Mode: %OUT% ===
+simplegl.exe --record %OUT% %*
 echo.
-echo === Done. Data is in: %~dp0fps.csv ===
+echo === Done. Data is in: %~dp0%OUT% ===
+echo.
+echo To analyze it, run:
+echo   powershell -ExecutionPolicy Bypass -File analyze_record.ps1 -Path %OUT%
+echo.
+pause

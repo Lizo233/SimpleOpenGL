@@ -63,5 +63,6 @@ output_cull_*.png
 
 # 逐帧记录（--record 产物，本地诊断用）
 fps.csv
+fps_*.csv
 _r[0-9]*.txt
 _[a-z0-9]*.txt
