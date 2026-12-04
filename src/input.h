@@ -11,6 +11,7 @@
 #include <GLFW/glfw3.h>
 
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -91,12 +92,13 @@ public:
     void consumeMouse() { virtualDx_ = 0.0f; virtualDy_ = 0.0f; }
 
     // 取走本帧的鼠标事件统计并清零（--record 每帧调一次）
-    struct MouseStats { long long events; float pixels; float maxDx; };
+    struct MouseStats { long long events; float pixels; float maxDx; double cbMs; };
     MouseStats takeMouseStats() {
-        MouseStats s{ mouseEvents_, mousePixels_, mouseMaxDx_ };
+        MouseStats s{ mouseEvents_, mousePixels_, mouseMaxDx_, mouseCbMs_ };
         mouseEvents_ = 0;
         mousePixels_ = 0.0f;
         mouseMaxDx_ = 0.0f;
+        mouseCbMs_ = 0.0;
         return s;
     }
 
@@ -134,7 +136,31 @@ public:
         captured_ = on;
         glfwSetInputMode(window_, GLFW_CURSOR,
                          on ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+
+        // --rawmouse：试试原始输入。
+        //
+        // 非 raw 模式下，GLFW 每收到一次 WM_MOUSEMOVE 都要 SetCursorPos
+        // 把光标拽回窗口中心（否则光标会跑出窗口），那是同步系统调用。
+        // 高轮询率鼠标每 1ms 报一次事件，就等于每次付一次系统调用——
+        // 实测每个事件固定 2.1ms，积压只增不减。
+        //
+        // raw 模式走 WM_INPUT，不经桌面光标，也就没有重定心这一步。
+        //
+        // 默认关闭：先用 --rawmouse 做 A/B，拿到数据再决定是否设为默认。
+        if (on && rawSupported_) {
+            glfwSetInputMode(window_, GLFW_RAW_MOUSE_MOTION,
+                             rawEnabled_ ? GLFW_TRUE : GLFW_FALSE);
+        }
         firstMouse_ = true;   // 切换后重置，避免跳变
+    }
+
+    // --rawmouse：查询并启用原始鼠标输入（须在 setCapture 之前调）
+    // 返回 false 表示驱动/平台不支持，调用方应打日志说明。
+    bool enableRawMouseMotion() {
+        if (!window_) return false;
+        rawSupported_ = glfwRawMouseMotionSupported() == GLFW_TRUE;
+        rawEnabled_ = rawSupported_;
+        return rawSupported_;
     }
 
     void toggleCapture() { setCapture(!captured_); }
@@ -188,6 +214,11 @@ private:
         // 光标位置会被反复重置，产生巨大的 dx/dy 跳变，把视角瞬间推到 ±89° 极限。
         if (glfwGetWindowAttrib(w, GLFW_FOCUSED) == 0) return;
 
+        // 计时：这一段是「我们自己的回调」的成本。
+        // 帧时里 pollMs 占了大头，但 pollMs 包含 GLFW/Win32 的内部处理，
+        // 不拆开就分不清该改我们的代码还是该换输入模式。
+        const auto tCbStart = std::chrono::steady_clock::now();
+
         if (self->firstMouse_) {
             self->lastX_ = x;
             self->lastY_ = y;
@@ -200,7 +231,11 @@ private:
         self->lastY_ = y;
 
         // 单帧增量过大视为异常跳变（如光标被系统重置），丢弃这一帧
-        if (std::fabs(dx) > 200.0 || std::fabs(dy) > 200.0) return;
+        if (std::fabs(dx) > 200.0 || std::fabs(dy) > 200.0) {
+            self->mouseCbMs_ += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tCbStart).count();
+            return;
+        }
 
         self->pendingDx_ += (float)dx;
         self->pendingDy_ += (float)dy;
@@ -209,6 +244,9 @@ private:
         ++self->mouseEvents_;
         self->mousePixels_ += (float)(std::fabs(dx) + std::fabs(dy));
         if (std::fabs(dx) > self->mouseMaxDx_) self->mouseMaxDx_ = (float)std::fabs(dx);
+
+        self->mouseCbMs_ += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tCbStart).count();
     }
 
     // 失焦时自动释放鼠标捕获，重新聚焦时不自动捕获（由用户点左键或 Tab）
@@ -376,11 +414,18 @@ private:
     long long mouseEvents_ = 0;
     float mousePixels_ = 0.0f;
     float mouseMaxDx_ = 0.0f;
+    // 我们自己 onCursor 回调内耗费的总毫秒。与 pollMs 一比就能知道
+    // 那 2.1ms/事件是花在我们代码里，还是花在 GLFW/Win32 内部。
+    double mouseCbMs_ = 0.0;
 
     bool vForward_ = false, vBack_ = false, vLeft_ = false, vRight_ = false;
     bool vUp_ = false, vDown_ = false, vFast_ = false;
 
     bool quitRequested_ = false;
+
+    // 原始鼠标输入（--rawmouse）
+    bool rawSupported_ = false;
+    bool rawEnabled_ = false;
 };
 
 } // namespace input

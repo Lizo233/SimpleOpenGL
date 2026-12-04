@@ -471,6 +471,7 @@ int main(int argc, char** argv) {
     float autoTurnDegPerSec = 0.0f;  // --autoturn N：相机自动转，N 度/秒
     bool autoWalk = false;           // --autowalk：一直按住前进
     std::string recordPath;          // --record <path>：逐帧落 CSV，供离线归因
+    bool rawMouse = false;           // --rawmouse：用 GLFW_RAW_MOUSE_MOTION
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--control") == 0) {
@@ -483,6 +484,8 @@ int main(int argc, char** argv) {
             autoWalk = true;
         } else if (std::strcmp(argv[i], "--record") == 0 && i + 1 < argc) {
             recordPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--rawmouse") == 0) {
+            rawMouse = true;
         } else if (std::strcmp(argv[i], "--nocull") == 0) {
             cullOff = true;
         } else if (std::strcmp(argv[i], "--prof") == 0) {
@@ -702,6 +705,13 @@ int main(int argc, char** argv) {
     // ---------------- 输入控制器 ----------------
     input::Controller inputCtl;
     inputCtl.attach(window);
+    if (rawMouse) {
+        if (inputCtl.enableRawMouseMotion()) {
+            LOG_INFO << "原始鼠标输入已启用（GLFW_RAW_MOUSE_MOTION）";
+        } else {
+            LOG_WARN << "本机不支持原始鼠标输入，继续用普通模式";
+        }
+    }
 
     // ---------------- 玩家 ----------------
     // 位置稍后从存档恢复；这里只建对象，真正定位在存储初始化之后。
@@ -1094,7 +1104,7 @@ int main(int argc, char** argv) {
         if (recordFile) {
             std::fprintf(recordFile,
                          "frame,loopMs,pollMs,physMs,chunkMs,"
-                         "mouseEvents,mousePixels,mouseMaxDx,"
+                         "mouseEvents,mousePixels,mouseMaxDx,mouseCbMs,"
                          "x,y,z,yaw,pitch,drawnChunks,gpuChunks\n");
             std::printf("[record] 逐帧记录到 %s\n", recordPath.c_str());
         } else {
@@ -1405,14 +1415,14 @@ int main(int argc, char** argv) {
             const double loopMs = msSince();
             const auto pp2 = player.pos();
             std::fprintf(recordFile,
-                         "%lld,%.3f,%.3f,%.3f,%.3f,%lld,%.1f,%.1f,"
+                         "%lld,%.3f,%.3f,%.3f,%.3f,%lld,%.1f,%.1f,%.4f,"
                          "%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d\n",
                          renderer.frame(),        // 渲染帧号
                          loopMs,                  // 本轮总耗时 ms
                          markPoll,                // glfwPollEvents 耗时
                          markPhysics - markPoll,  // 物理
                          markChunk - markPhysics, // chunk
-                         ms.events, ms.pixels, ms.maxDx,
+                         ms.events, ms.pixels, ms.maxDx, ms.cbMs,
                          pp2.x, pp2.y, pp2.z,
                          player.yaw(), player.pitch(),
                          renderer.drawnChunks(), renderer.chunkGpuCount());
