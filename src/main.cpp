@@ -470,6 +470,7 @@ int main(int argc, char** argv) {
     bool cullOff = false;        // --nocull：关视锥剔除（A/B 对照用）
     float autoTurnDegPerSec = 0.0f;  // --autoturn N：相机自动转，N 度/秒
     bool autoWalk = false;           // --autowalk：一直按住前进
+    std::string recordPath;          // --record <path>：逐帧落 CSV，供离线归因
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--control") == 0) {
@@ -480,6 +481,8 @@ int main(int argc, char** argv) {
             autoTurnDegPerSec = (float)std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--autowalk") == 0) {
             autoWalk = true;
+        } else if (std::strcmp(argv[i], "--record") == 0 && i + 1 < argc) {
+            recordPath = argv[++i];
         } else if (std::strcmp(argv[i], "--nocull") == 0) {
             cullOff = true;
         } else if (std::strcmp(argv[i], "--prof") == 0) {
@@ -1084,6 +1087,21 @@ int main(int argc, char** argv) {
     long long mainLoopCount = 0;
     double lastInputTime = startTime;
 
+    // --record：逐帧落 CSV。表头写一次，收尾 flush + close。
+    std::FILE* recordFile = nullptr;
+    if (!recordPath.empty()) {
+        recordFile = std::fopen(recordPath.c_str(), "wb");
+        if (recordFile) {
+            std::fprintf(recordFile,
+                         "frame,loopMs,pollMs,physMs,chunkMs,"
+                         "mouseEvents,mousePixels,mouseMaxDx,"
+                         "x,y,z,yaw,pitch,drawnChunks,gpuChunks\n");
+            std::printf("[record] 逐帧记录到 %s\n", recordPath.c_str());
+        } else {
+            LOG_WARN << "无法写入 " << recordPath << "，记录功能关闭";
+        }
+    }
+
     // 脚步节拍：累计走过的水平距离，每满 1.9 格触发一次。
     // 放在循环外，跨帧累积才有效（放里面会被清零，永远走不到一步）。
     float stepPhase = 0.0f;
@@ -1371,9 +1389,37 @@ int main(int argc, char** argv) {
             }
         }
 
+        // ---- 逐帧记录（--record）：给你自己跑的时候用 ----
+        //
+        // 为什么要这个：我这边测不出你说的「慢转不卡、快转卡」。
+        // 我用 --autoturn 是直接把数字加进 pin.lookDx，绕过了 GLFW 的
+        // 鼠标回调链；而你甩鼠标时走的是另一条完全不同的路径
+        // （每次光标移动一次 onCursor 回调，高轮询率鼠标一秒上千次）。
+        //
+        // 所以这里把两条路径的量都记下来，跑完把 CSV 发我，我按数据定因：
+        //   mouseEvents  本帧收到多少次 onCursor 回调
+        //   mousePixels  本帧原始像素位移总和（未经灵敏度换算）
+        //   mouseMaxDx   本帧单次回调的最大 dx（看有没有被当成异常丢掉）
+        if (recordFile) {
+            const input::Controller::MouseStats ms = inputCtl.takeMouseStats();
+            const double loopMs = msSince();
+            const auto pp2 = player.pos();
+            std::fprintf(recordFile,
+                         "%lld,%.3f,%.3f,%.3f,%.3f,%lld,%.1f,%.1f,"
+                         "%.4f,%.4f,%.4f,%.4f,%.4f,%d,%d\n",
+                         renderer.frame(),        // 渲染帧号
+                         loopMs,                  // 本轮总耗时 ms
+                         markPoll,                // glfwPollEvents 耗时
+                         markPhysics - markPoll,  // 物理
+                         markChunk - markPhysics, // chunk
+                         ms.events, ms.pixels, ms.maxDx,
+                         pp2.x, pp2.y, pp2.z,
+                         player.yaw(), player.pitch(),
+                         renderer.drawnChunks(), renderer.chunkGpuCount());
+        }
+
         // 主线程不再渲染，让出 CPU；渲染线程在独立核心上跑满帧
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-
         // 主循环分段统计（--prof）：每 120 轮报一次，并单独统计长帧。
         // 判据用「最长帧」而不是平均：转视角时 FRAME 跳一大截，
         // 说明的是偶发长帧，平均值会把它们摊平。
@@ -1443,6 +1489,12 @@ int main(int argc, char** argv) {
     storage.shutdown();
     audio::stop();
     renderer.shutdown();
+    if (recordFile) {
+        std::fflush(recordFile);
+        std::fclose(recordFile);
+        recordFile = nullptr;
+        std::printf("[record] 已保存 %s\n", recordPath.c_str());
+    }
     glfwDestroyWindow(window);
     glfwTerminate();
 

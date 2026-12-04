@@ -1,0 +1,80 @@
+日志目录已存在: "log"
+[2026-12-04 15:32:02.796] [INFO] [main.cpp:443] 日志系统已启动
+[2026-12-04 15:32:03.544] [INFO] [renderer.h:1,175] 开始创建纹理数组，层数=19
+[2026-12-04 15:32:03.545] [INFO] [renderer.h:1,216] 纹理数组: 19 层 16x16
+[2026-12-04 15:32:03.568] [INFO] [renderer.h:439] 渲染线程就绪，GL=4.6.0 NVIDIA 591.86
+[2026-12-04 15:32:03.574] [INFO] [main.cpp:652] --nostore：本次运行不读写存档
+[2026-12-04 15:32:03.718] [INFO] [main.cpp:664] 音频已启动: WASAPI 48,000 Hz
+[2026-12-04 15:32:03.718] [INFO] [main.cpp:751] 使用默认出生点: (0, 64, 0)
+[init] 轮 0  已装 64  pendingLoad 26237  loadReq 0  dbHit 0  gen 0  queue 0
+[init] pending 坐标 0 个:
+[prof] frame=4.98ms max=59.38ms over8.3=1 | interval avg=5.09ms max=59.38ms stutter=1/59 | sky=0.01 upl=2.07 draw=0.00 hud=0.19 cap=0.00 swap=2.71 | chunks=64/3 verts=109500 hudV=2616
+[prof] frame=4.16ms max=5.53ms over8.3=0 | interval avg=4.16ms max=5.53ms stutter=0/60 | sky=0.00 upl=3.79 draw=0.01 hud=0.19 cap=0.00 swap=0.16 | chunks=181/14 verts=289782 hudV=2616
+[prof] frame=4.17ms max=5.21ms over8.3=0 | interval avg=4.17ms max=5.21ms stutter=0/60 | sky=0.00 upl=3.82 draw=0.01 hud=0.21 cap=0.00 swap=0.13 | chunks=300/30 verts=478458 hudV=2616
+[FPS] 227.0
+[prof] frame=4.17ms max=5.08ms over8.3=0 | interval avg=4.17ms max=5.08ms stutter=0/60 | sky=0.01 upl=3.36 draw=0.02 hud=0.19 cap=0.00 swap=0.59 | chunks=416/42 verts=640254 hudV=2616
+[prof] frame=4.16ms max=7.89ms over8.3=0 | interval avg=4.16ms max=7.89ms stutter=1/60 | sky=0.01 upl=3.41 draw=0.02 hud=0.20 cap=0.00 swap=0.53 | chunks=526/68 verts=811656 hudV=2616
+[prof] frame=4.16ms max=5.33ms over8.3=0 | interval avg=4.16ms max=5.33ms stutter=0/60 | sky=0.00 upl=3.83 draw=0.02 hud=0.18 cap=0.00 swap=0.13 | chunks=646/91 verts=1008660 hudV=2616
+[world] 初始加载 26301 个 chunk，13209288 个实心方块（空 chunk 22582 个）
+[2026-12-04 15:32:05.315] [INFO] [main.cpp:806] 世界初始加载: 26,301 个 chunk, 13,209,288 个实心方块, 空 chunk 22,582 个（圆柱 R=16，加载半径 256 格，地表基线 64 ± 16 格，密度 128，种子 1,337，填到基岩 y=0）
+[prof] frame=4.17ms max=5.40ms over8.3=0 | interval avg=4.17ms max=5.40ms stutter=0/60 | sky=0.00 upl=3.75 draw=0.02 hud=0.16 cap=0.00 swap=0.22 | chunks=762/120 verts=1193004 hudV=2616
+[mainstall] loop=137.94ms | poll=134.13 phys=0.01 chunk=0.00 hud=2.14 other=1.66 | frame 406 -> 439 (+33) loops=1
+[mainstall] loop=10.96ms | poll=9.24 phys=0.01 chunk=0.00 hud=0.00 other=1.70 | frame 439 -> 442 (+3) loops=2
+[FPS] 240.1
+[prof] frame=4.16ms max=5.24ms over8.3=0 | interval avg=4.17ms max=5.24ms stutter=0/60 | sky=0.00 upl=3.83 draw=0.03 hud=0.17 cap=0.00 swap=0.13 | chunks=882/146 verts=1388100 hudV=3666
+[mainprof] loop=3.33ms poll=1.26 max=137.94ms long16.7=1 | frame=501 loops=120 | scans=1 center=0(0,0,0) bY=0 pending=0 up=531/120
+[prof] frame=4.24ms max=11.65ms over8.3=1 | interval avg=4.24ms max=11.66ms stutter=1/60 | sky=0.00 upl=3.88 draw=0.03 hud=0.18 cap=0.00 swap=0.15 | chunks=999/181 verts=1569912 hudV=3666
+[mainprof] loop=2.08ms poll=0.07 max=4.00ms long16.7=0 | frame=561 loops=240 | scans=1 center=0(0,0,0) bY=0 pending=0 up=651/240
+[prof] frame=4.17ms max=5.08ms over8.3=0 | interval avg=4.17ms max=5.08ms stutter=0/60 | sky=0.00 upl=3.85 draw=0.03 hud=0.19 cap=0.00 swap=0.09 | chunks=1116/207 verts=1772040 hudV=3678
+[mainprof] loop=2.06ms poll=0.05 max=3.07ms long16.7=0 | frame=620 loops=360 | scans=1 center=0(0,0,0) bY=0 pending=0 up=771/360
+[prof] frame=4.16ms max=6.78ms over8.3=0 | interval avg=4.17ms max=6.78ms stutter=1/60 | sky=0.00 upl=3.86 draw=0.03 hud=0.19 cap=0.00 swap=0.07 | chunks=1236/241 verts=1978236 hudV=3678
+[mainprof] loop=2.05ms poll=0.04 max=3.00ms long16.7=0 | frame=679 loops=480 | scans=1 center=0(0,0,0) bY=0 pending=0 up=891/480
+[FPS] 239.0
+[prof] frame=4.16ms max=5.09ms over8.3=0 | interval avg=4.17ms max=5.09ms stutter=0/60 | sky=0.00 upl=3.79 draw=0.04 hud=0.18 cap=0.00 swap=0.15 | chunks=1350/288 verts=2181216 hudV=3690
+[mainprof] loop=2.03ms poll=0.05 max=3.00ms long16.7=0 | frame=738 loops=600 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1011/600
+[prof] frame=4.17ms max=4.57ms over8.3=0 | interval avg=4.17ms max=4.57ms stutter=0/60 | sky=0.00 upl=3.83 draw=0.05 hud=0.19 cap=0.00 swap=0.09 | chunks=1467/325 verts=2388510 hudV=3690
+[mainprof] loop=2.07ms poll=0.06 max=4.00ms long16.7=0 | frame=797 loops=720 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1131/720
+[prof] frame=4.16ms max=6.40ms over8.3=0 | interval avg=4.17ms max=6.41ms stutter=1/60 | sky=0.00 upl=3.84 draw=0.04 hud=0.19 cap=0.00 swap=0.08 | chunks=1582/367 verts=2581554 hudV=3690
+[mainprof] loop=2.03ms poll=0.05 max=3.01ms long16.7=0 | frame=856 loops=840 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1251/840
+[prof] frame=4.17ms max=4.85ms over8.3=0 | interval avg=4.17ms max=4.85ms stutter=0/60 | sky=0.00 upl=3.80 draw=0.05 hud=0.19 cap=0.00 swap=0.13 | chunks=1697/401 verts=2780778 hudV=3690
+[mainprof] loop=2.02ms poll=0.06 max=3.03ms long16.7=0 | frame=914 loops=960 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1371/960
+[FPS] 241.0
+[prof] frame=4.09ms max=4.99ms over8.3=0 | interval avg=4.10ms max=4.99ms stutter=0/60 | sky=0.00 upl=3.73 draw=0.06 hud=0.20 cap=0.00 swap=0.10 | chunks=1813/439 verts=2991582 hudV=3690
+[mainprof] loop=2.11ms poll=0.06 max=3.98ms long16.7=0 | frame=976 loops=1080 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1491/1080
+[prof] frame=4.16ms max=4.92ms over8.3=0 | interval avg=4.17ms max=4.92ms stutter=0/60 | sky=0.00 upl=3.81 draw=0.06 hud=0.21 cap=0.00 swap=0.09 | chunks=1926/464 verts=3219636 hudV=3702
+[mainprof] loop=2.04ms poll=0.07 max=3.00ms long16.7=0 | frame=1035 loops=1200 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1611/1200
+[prof] frame=4.17ms max=4.90ms over8.3=0 | interval avg=4.18ms max=4.90ms stutter=0/60 | sky=0.11 upl=3.65 draw=0.07 hud=0.20 cap=0.00 swap=0.14 | chunks=2042/494 verts=3575448 hudV=3702
+[mainprof] loop=2.04ms poll=0.04 max=3.01ms long16.7=0 | frame=1093 loops=1320 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1731/1320
+[prof] frame=4.16ms max=5.04ms over8.3=0 | interval avg=4.16ms max=5.04ms stutter=0/60 | sky=3.49 upl=0.02 draw=0.36 hud=0.21 cap=0.00 swap=0.08 | chunks=2044/490 verts=3586200 hudV=3702
+[mainprof] loop=2.05ms poll=0.04 max=3.62ms long16.7=0 | frame=1153 loops=1440 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1851/1440
+[FPS] 240.0
+[prof] frame=4.17ms max=4.55ms over8.3=0 | interval avg=4.17ms max=4.55ms stutter=0/60 | sky=3.55 upl=0.00 draw=0.35 hud=0.20 cap=0.00 swap=0.06 | chunks=2044/491 verts=3586200 hudV=3702
+[mainprof] loop=2.03ms poll=0.04 max=4.00ms long16.7=0 | frame=1211 loops=1560 | scans=1 center=0(0,0,0) bY=0 pending=0 up=1971/1560
+[prof] frame=4.16ms max=5.05ms over8.3=0 | interval avg=4.17ms max=5.05ms stutter=0/60 | sky=3.46 upl=0.00 draw=0.37 hud=0.24 cap=0.00 swap=0.09 | chunks=2044/498 verts=3586200 hudV=3702
+[mainprof] loop=2.13ms poll=0.07 max=3.99ms long16.7=0 | frame=1272 loops=1680 | scans=1 center=0(0,0,0) bY=0 pending=0 up=2091/1680
+[prof] frame=4.16ms max=4.32ms over8.3=0 | interval avg=4.16ms max=4.32ms stutter=0/60 | sky=3.57 upl=0.00 draw=0.34 hud=0.21 cap=0.00 swap=0.04 | chunks=2044/499 verts=3586200 hudV=3702
+[mainprof] loop=2.05ms poll=0.03 max=3.04ms long16.7=0 | frame=1332 loops=1800 | scans=1 center=0(0,0,0) bY=0 pending=0 up=2211/1800
+[prof] frame=4.17ms max=4.43ms over8.3=0 | interval avg=4.17ms max=4.44ms stutter=0/60 | sky=3.57 upl=0.00 draw=0.33 hud=0.21 cap=0.00 swap=0.06 | chunks=2044/496 verts=3586200 hudV=3702
+[mainprof] loop=2.03ms poll=0.04 max=4.09ms long16.7=0 | frame=1390 loops=1920 | scans=1 center=0(0,0,0) bY=0 pending=0 up=2331/1920
+[FPS] 240.0
+[prof] frame=4.17ms max=4.35ms over8.3=0 | interval avg=4.17ms max=4.35ms stutter=0/60 | sky=3.57 upl=0.00 draw=0.34 hud=0.21 cap=0.00 swap=0.05 | chunks=2044/498 verts=3586200 hudV=3702
+[mainprof] loop=2.07ms poll=0.04 max=3.99ms long16.7=0 | frame=1450 loops=2040 | scans=1 center=0(0,0,0) bY=0 pending=0 up=2451/2040
+[prof] frame=4.16ms max=4.66ms over8.3=0 | interval avg=4.17ms max=4.66ms stutter=0/60 | sky=3.54 upl=0.00 draw=0.35 hud=0.21 cap=0.00 swap=0.06 | chunks=2044/493 verts=3586200 hudV=3702
+[mainprof] loop=2.05ms poll=0.05 max=3.01ms long16.7=0 | frame=1509 loops=2160 | scans=1 center=0(0,0,0) bY=0 pending=0 up=2571/2160
+[prof] frame=4.16ms max=4.57ms over8.3=0 | interval avg=4.17ms max=4.57ms stutter=0/60 | sky=3.55 upl=0.00 draw=0.35 hud=0.22 cap=0.00 swap=0.05 | chunks=2044/498 verts=3586200 hudV=3702
+[mainprof] loop=2.04ms poll=0.04 max=3.01ms long16.7=0 | frame=1568 loops=2280 | scans=1 center=0(0,0,0) bY=0 pending=0 up=2691/2280
+[prof] frame=4.17ms max=4.40ms over8.3=0 | interval avg=4.17ms max=4.41ms stutter=0/60 | sky=3.56 upl=0.00 draw=0.35 hud=0.21 cap=0.00 swap=0.05 | chunks=2044/510 verts=3586200 hudV=3702
+[mainprof] loop=2.05ms poll=0.06 max=3.99ms long16.7=0 | frame=1627 loops=2400 | scans=1 center=0(0,0,0) bY=0 pending=0 up=2811/2400
+[mainstall] loop=10.00ms | poll=8.63 phys=0.01 chunk=0.00 hud=0.00 other=1.37 | frame 1632 -> 1634 (+2) loops=2411
+[FPS] 239.6
+[prof] frame=4.17ms max=8.75ms over8.3=1 | interval avg=4.17ms max=8.76ms stutter=3/60 | sky=2.88 upl=0.00 draw=0.46 hud=0.26 cap=0.00 swap=0.57 | chunks=2044/507 verts=3586200 hudV=3702
+[mainprof] loop=2.35ms poll=0.30 max=10.00ms long16.7=0 | frame=1695 loops=2520 | scans=1 center=0(0,0,0) bY=0 pending=0 up=2931/2520
+[prof] frame=4.16ms max=5.22ms over8.3=0 | interval avg=4.16ms max=5.22ms stutter=0/60 | sky=3.44 upl=0.00 draw=0.41 hud=0.22 cap=0.00 swap=0.08 | chunks=2044/506 verts=3586200 hudV=3702
+[mainprof] loop=2.13ms poll=0.01 max=4.38ms long16.7=0 | frame=1756 loops=2640 | scans=1 center=0(0,0,0) bY=0 pending=0 up=3051/2640
+[prof] frame=4.23ms max=7.73ms over8.3=0 | interval avg=4.26ms max=7.74ms stutter=2/60 | sky=3.29 upl=0.00 draw=0.39 hud=0.26 cap=0.00 swap=0.29 | chunks=2044/510 verts=3586200 hudV=3702
+[mainstall] loop=17.99ms | poll=16.14 phys=0.09 chunk=0.00 hud=0.00 other=1.75 | frame 1812 -> 1816 (+4) loops=2749
+[mainprof] loop=2.40ms poll=0.34 max=17.99ms long16.7=1 | frame=1824 loops=2760 | scans=1 center=0(0,0,0) bY=0 pending=0 up=3171/2760
+[autoexit] 已运行 6.00 秒，主动退出
+[2026-12-04 15:32:11.383] [INFO] [renderer.h:515] 渲染线程退出
+[exit] 正常退出
+[2026-12-04 15:32:11.450] [INFO] [main.cpp:1,450] 正常退出

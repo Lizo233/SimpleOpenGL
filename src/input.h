@@ -90,6 +90,16 @@ public:
     // 消费掉鼠标增量（调用后归零）
     void consumeMouse() { virtualDx_ = 0.0f; virtualDy_ = 0.0f; }
 
+    // 取走本帧的鼠标事件统计并清零（--record 每帧调一次）
+    struct MouseStats { long long events; float pixels; float maxDx; };
+    MouseStats takeMouseStats() {
+        MouseStats s{ mouseEvents_, mousePixels_, mouseMaxDx_ };
+        mouseEvents_ = 0;
+        mousePixels_ = 0.0f;
+        mouseMaxDx_ = 0.0f;
+        return s;
+    }
+
     // ---------------- Agent 虚拟输入 ----------------
     // 支持 W/A/S/D/SPACE/SHIFT/CTRL，也接受 UP/DOWN/LEFT/RIGHT 别名
     bool setVirtualKey(const std::string& nameIn, bool down) {
@@ -194,6 +204,11 @@ private:
 
         self->pendingDx_ += (float)dx;
         self->pendingDy_ += (float)dy;
+        // 归因用的计数器：甩鼠标快不快，差别就在「每帧进来多少次回调、
+        // 每次的 dx 有多大」。只记数不改行为。
+        ++self->mouseEvents_;
+        self->mousePixels_ += (float)(std::fabs(dx) + std::fabs(dy));
+        if (std::fabs(dx) > self->mouseMaxDx_) self->mouseMaxDx_ = (float)std::fabs(dx);
     }
 
     // 失焦时自动释放鼠标捕获，重新聚焦时不自动捕获（由用户点左键或 Tab）
@@ -356,6 +371,11 @@ private:
 
     float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
     float virtualDx_ = 0.0f, virtualDy_ = 0.0f;
+
+    // 鼠标事件统计（--record 归因用，不影响输入行为）
+    long long mouseEvents_ = 0;
+    float mousePixels_ = 0.0f;
+    float mouseMaxDx_ = 0.0f;
 
     bool vForward_ = false, vBack_ = false, vLeft_ = false, vRight_ = false;
     bool vUp_ = false, vDown_ = false, vFast_ = false;
