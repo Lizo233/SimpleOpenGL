@@ -455,17 +455,31 @@ int main(int argc, char** argv) {
     bool useAudio = true;        // --noaudio：不启音频设备，用于对照测试
     bool audioMuted = false;     // --mute：启动时静音
     double audioGain = 0.8;      // --volume <0..1>：总音量
+
+    // 主循环分段计时累加器（--prof 时才更新，避免无谓的 steady_clock 调用）
+    double mainLoopMs_ = 0.0, mainPollMs_ = 0.0;
+    double mainMaxMs_ = 0.0;
+    int    mainLongFrames_ = 0;
+    int    mainProfCount_ = 0;
+    long long frameAtLoopStart_ = 0;   // 本轮开始时的渲染帧号（算「卡住期间跳了几帧」）
+    double lastLoaderMs_[4] = {0, 0, 0, 0};   // loader 内部分段：卸载/扫描/预算/统计
     bool vsyncOff = false;       // --novsync：关垂直同步，测真实渲染上限
     int  vsyncInterval = 1;      // 也可用 --swap N 指定
     int  renderDistOverride = 0; // --dist N：临时覆盖渲染距离（诊断用）
     bool profEnabled = false;    // --prof：输出分段帧耗时
     bool cullOff = false;        // --nocull：关视锥剔除（A/B 对照用）
+    float autoTurnDegPerSec = 0.0f;  // --autoturn N：相机自动转，N 度/秒
+    bool autoWalk = false;           // --autowalk：一直按住前进
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--control") == 0) {
             controlEnabled = true;
         } else if (std::strcmp(argv[i], "--nostore") == 0) {
             useStorage = false;
+        } else if (std::strcmp(argv[i], "--autoturn") == 0 && i + 1 < argc) {
+            autoTurnDegPerSec = (float)std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--autowalk") == 0) {
+            autoWalk = true;
         } else if (std::strcmp(argv[i], "--nocull") == 0) {
             cullOff = true;
         } else if (std::strcmp(argv[i], "--prof") == 0) {
@@ -1079,7 +1093,25 @@ int main(int argc, char** argv) {
     bool  placePitchAlt = false;
 
     while (!glfwWindowShouldClose(window)) {
+        // 主循环分段计时（--prof）：FPS 是每秒平均，看不出个别长帧，
+        // 而「转视角时 FRAME 跳一大截」正是主线程偶发卡住的特征。
+        //
+        // 分段口径（单位 ms，相对本轮起点）：
+        //   markPoll    glfwPollEvents 返回时刻
+        //   markPhysics player.update + 音效
+        //   markChunk   loader.update + pumpStorage
+        //   markHud     fillHud
+        // 卡顿时把这五个数字一起打出来，就能直接看出是哪一段吃掉了时间。
+        const auto tLoopStart = std::chrono::steady_clock::now();
+        frameAtLoopStart_ = renderer.frame();
+        auto msSince = [&tLoopStart]() {
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - tLoopStart).count();
+        };
+        double markPoll = 0.0, markPhysics = 0.0, markChunk = 0.0, markHud = 0.0;
+
         glfwPollEvents();
+        markPoll = msSince();
         ++mainLoopCount;
 
         // 自退出
@@ -1138,6 +1170,19 @@ int main(int argc, char** argv) {
             pin.jump    = inputCtl.takeJumpRequest();
             pin.fast    = st.fast;
 
+            // --autoturn：相机自动匀速转视角，用来复现「只转视角就卡」。
+            // 不能靠手动甩鼠标测：那样每次速度、节奏都不同，没法 A/B 对照。
+            // 像素/秒 -> 本帧像素：lookDx 单位是鼠标像素，
+            // 算 1200 像素/秒 × dt，正好是「正常甩鼠标」的量级。
+            if (autoTurnDegPerSec != 0.0f) {
+                // 度 -> 像素：灵敏度 0.12 度/像素，所以 1 度 = 1/0.12 像素
+                pin.lookDx += (float)((autoTurnDegPerSec / game::kLookSensitivity) * fdt);
+            }
+
+            // --autowalk：一直按住前进，用来复现「边走边转」。
+            // 光转不走的测试证明不了问题——跨 chunk 的重建只有走位才触发。
+            if (autoWalk) pin.forward = 1.0f;
+
             // 音效触发点必须在 update 之前记下「上一帧是否在地面」，
             // 因为落地判定发生在 update 内部，事后拿到的已经是新状态。
             const bool wasOnGround = player.onGround();
@@ -1152,6 +1197,7 @@ int main(int argc, char** argv) {
             // 每帧都推进：即使无输入也要走重力与落地判定
             player.update(pin, fdt, gameWorld);
             inputCtl.consumeMouse();
+            markPhysics = msSince();
 
             // 落地音效：上一帧在空中、这一帧在地面，且下落速度够大。
             // 阈值 3.0 格/秒：从半格高的台阶走下来不该响，
@@ -1219,6 +1265,15 @@ int main(int argc, char** argv) {
             // 把存储线程算好的数据装进 World（必须在 loader.update 之后：
             // update 里刚发出去的新请求，结果至少要下一轮才会到）
             pumpStorage();
+            markChunk = msSince();
+            // loader 内部分段：卸载 / 扫描表重建+排序 / 消费预算 / 统计
+            {
+                const auto& ls = loader.stats();
+                lastLoaderMs_[0] = ls.msUnload;
+                lastLoaderMs_[1] = ls.msScan;
+                lastLoaderMs_[2] = ls.msBudget;
+                lastLoaderMs_[3] = ls.msStats;
+            }
 
             // 把玩家视角同步给渲染器（renderer 只读，不做物理）。
             // ViewParams 定义在 viewparams.h，两边共用同一份契约，无需字段转换。
@@ -1238,6 +1293,7 @@ int main(int argc, char** argv) {
 
             // 填充 HUD 数据（与 capture 路径共用同一个 lambda，避免两处漂移）
             fillHud();
+            markHud = msSince();
 
             // 鼠标点击 -> 挖 / 放（真机左键右键，和 Agent 的 dig/place 走同一条链路）
             for (int n = inputCtl.takeDigClicks(); n > 0; --n) {
@@ -1317,6 +1373,63 @@ int main(int argc, char** argv) {
 
         // 主线程不再渲染，让出 CPU；渲染线程在独立核心上跑满帧
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        // 主循环分段统计（--prof）：每 120 轮报一次，并单独统计长帧。
+        // 判据用「最长帧」而不是平均：转视角时 FRAME 跳一大截，
+        // 说明的是偶发长帧，平均值会把它们摊平。
+        if (profEnabled) {
+            const double totalMs = msSince();
+            const double pollMs = markPoll;
+            mainLoopMs_ += totalMs;
+            mainPollMs_ += pollMs;
+            if (totalMs > mainMaxMs_) mainMaxMs_ = totalMs;
+            if (totalMs > 16.7) ++mainLongFrames_;
+
+            // 长帧立即打印（不等平均值）：主线程一卡，HUD 就不刷新，
+            // 恢复时玩家看到的就是「FRAME 跳过一大截」。平均 FPS 看不出来。
+            // 五段合计 = 整轮，哪段最大一眼可见。
+            if (totalMs > 10.0) {
+                const long long fNow = renderer.frame();
+                std::printf("[mainstall] loop=%.2fms | poll=%.2f phys=%.2f chunk=%.2f "
+                            "hud=%.2f other=%.2f | frame %lld -> %lld (+%lld) loops=%lld\n",
+                            totalMs, pollMs, markPhysics - markPoll,
+                            markChunk - markPhysics, markHud - markChunk,
+                            totalMs - markHud,
+                            frameAtLoopStart_, fNow, fNow - frameAtLoopStart_,
+                            mainLoopCount);
+                // chunk 段超过一半时，把 loader 内部四段也打出来
+                if (markChunk - markPhysics > 4.0) {
+                    const auto& ls = loader.stats();
+                    std::printf("            └─ loader: unload=%.2f scan=%.2f "
+                                "budget=%.2f stats=%.2f (pending=%d scans=%lld center=%d)\n",
+                                lastLoaderMs_[0], lastLoaderMs_[1],
+                                lastLoaderMs_[2], lastLoaderMs_[3],
+                                ls.pendingLoad, ls.scanBuilds,
+                                (int)ls.lastWasCenterChange);
+                }
+                std::fflush(stdout);
+            }
+
+            if (++mainProfCount_ >= 120) {
+                const auto& ls = loader.stats();
+                std::printf("[mainprof] loop=%.2fms poll=%.2f "
+                            "max=%.2fms long16.7=%d | frame=%lld loops=%lld | "
+                            "scans=%lld center=%lld(%lld,%lld,%lld) bY=%d "
+                            "pending=%d up=%lld/%lld\n",
+                            mainLoopMs_ / mainProfCount_, mainPollMs_ / mainProfCount_,
+                            mainMaxMs_, mainLongFrames_,
+                            renderer.frame(), mainLoopCount,
+                            ls.scanBuilds, ls.centerChanges,
+                            ls.centerChangesX, ls.centerChangesY, ls.centerChangesZ,
+                            ls.lastBoundaryY,
+                            ls.pendingLoad, ls.updateCalls, ls.updateEarlyReturns);
+                std::fflush(stdout);
+                mainProfCount_ = 0;
+                mainLoopMs_ = mainPollMs_ = 0.0;
+                mainMaxMs_ = 0.0;
+                mainLongFrames_ = 0;
+            }
+        }
     }
 
     // ---------------- 收尾：先落盘，再停工作线程，最后停渲染器 ----------------

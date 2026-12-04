@@ -409,6 +409,48 @@ static void testLandingRealFps() {
     }
 }
 
+// 脚底陷进方块顶端一点点（63.9999）时必须抬回 64。
+//
+// 这不是虚构场景：真实游戏 gctl 读到过 y=63.9999，连 chunk 的 floor
+// 换算都跨了边界（63.9999 -> chunk 3，64.0 -> chunk 4），导致每帧
+// 重建 26301 条扫描表。
+//
+// 旧实现在这里只试 floor(pos.y)=63——那是方块自身，必然碰撞，于是
+// 吸附被放弃、位置留在 63.9999 不动。现在 lo/hi 两边都试。
+static void testLandingFromBelowSurface() {
+    std::printf("[test] 脚底陷进地面时抬回整面\n");
+
+    struct Case { float y; const char* label; };
+    const Case cases[] = {
+        {63.9999f, "63.9999（真实读数）"},
+        {63.999f,  "63.999"},
+        {63.9f,    "63.9"},
+        {63.5f,    "63.5"},
+    };
+
+    for (const auto& c : cases) {
+        world::World w;
+        for (int x = -4; x < 4; ++x) {
+            for (int z = -4; z < 4; ++z) {
+                w.setBlockAt(x, 63, z, world::kBlockGrass);
+            }
+        }
+
+        physics::Body b;
+        b.pos = glm::vec3(0.0f, c.y, 0.0f);
+
+        // 跑 200 帧，看最终停在哪
+        for (int i = 0; i < 200; ++i) {
+            physics::step(w, b, glm::vec3(0, 0, 0), false, 1.0f / 240.0f, true, 0.0f);
+        }
+
+        std::printf("  从 y=%s -> 停在 y=%.6f\n", c.label, b.pos.y);
+        char buf[200];
+        std::snprintf(buf, sizeof(buf), "%s 应抬回 64.0", c.label);
+        check(std::fabs(b.pos.y - 64.0f) < 1e-5f, buf);
+    }
+}
+
 int main() {
     std::printf("=== 物理自检 ===\n\n");
     testFall();
@@ -438,6 +480,8 @@ int main() {
     testNoNegativeZero();
     std::printf("\n");
     testLandingRealFps();
+    std::printf("\n");
+    testLandingFromBelowSurface();
 
     std::printf("\n=== 结果：%s（失败 %d 项）===\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

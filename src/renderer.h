@@ -454,6 +454,23 @@ private:
         long long fpsFrames = 0;
 
         while (running_.load(std::memory_order_relaxed)) {
+            // 帧间隔测量：从一帧开始到下一帧开始，含 sleep + swap 等待。
+            // 这比「干活耗时」更接近玩家实际看到的东西。
+            // 卡顿判据：间隔明显超过标称周期（漏了一次 vblank），
+            // 平均值看不出来，但人眼一眼就能看到。
+            const auto tIntervalStart = std::chrono::steady_clock::now();
+            if (hasPrevFrame_) {
+                const double intervalMs = std::chrono::duration<double, std::milli>(
+                    tIntervalStart - prevFrameStart_).count();
+                const double nominal = 1000.0 / fpsCap_;
+                frameIntervalMs_ += intervalMs;
+                if (intervalMs > maxIntervalMs_) maxIntervalMs_ = intervalMs;
+                // 1.5 倍周期 = 漏了至少一拍
+                if (intervalMs > nominal * 1.5) ++stutterFrames_;
+                ++intervalCount_;
+            }
+            hasPrevFrame_ = true;
+            prevFrameStart_ = tIntervalStart;
             // 主线程卡住时（如拖拽窗口的模态循环），这里照常出帧。
             const bool idle = glfwGetWindowAttrib(window_, GLFW_ICONIFIED) != 0;
             if (idle) {
@@ -767,10 +784,14 @@ private:
                 // 只在 --prof 时输出：默认不刷屏。保留它是为了下次出现
                 // 「卡但看不出哪里卡」时能直接拿到分段耗时，不必重写插桩。
                 if (profEnabled_.load(std::memory_order_relaxed)) {
-                    std::printf("[prof] frame=%.2fms max=%.2fms over8.3=%d | sky=%.2f upl=%.2f "
-                                "draw=%.2f hud=%.2f cap=%.2f swap=%.2f | chunks=%d/%d "
-                                "verts=%lld hudV=%lld\n",
-                                frameMsAcc_ / profFrames_, maxFrameMs_, overFrame_,
+                    const double nominal = 1000.0 / fpsCap_;
+                    std::printf("[prof] frame=%.2fms max=%.2fms over%.1f=%d | "
+                                "interval avg=%.2fms max=%.2fms stutter=%d/%d | "
+                                "sky=%.2f upl=%.2f draw=%.2f hud=%.2f cap=%.2f swap=%.2f | "
+                                "chunks=%d/%d verts=%lld hudV=%lld\n",
+                                frameMsAcc_ / profFrames_, maxFrameMs_, nominal * 2.0, overFrame_,
+                                intervalCount_ ? frameIntervalMs_ / intervalCount_ : 0.0,
+                                maxIntervalMs_, stutterFrames_, intervalCount_,
                                 skyMsAcc_ / profFrames_, uplMsAcc_ / profFrames_,
                                 drawMsAcc_ / profFrames_, hudMsAcc_ / profFrames_,
                                 capMsAcc_ / profFrames_,
@@ -785,6 +806,10 @@ private:
                 hudMsAcc_ = capMsAcc_ = 0.0;
                 maxFrameMs_ = 0.0;
                 overFrame_ = 0;
+                frameIntervalMs_ = 0.0;
+                maxIntervalMs_ = 0.0;
+                stutterFrames_ = 0;
+                intervalCount_ = 0;
             }
         }
     }
@@ -1504,6 +1529,16 @@ private:
     double maxFrameMs_ = 0.0;
     int    overFrame_ = 0;
     int    profFrames_ = 0;
+
+    // 帧间隔统计：interval = 上一帧开始到这一帧开始（含 sleep 与 swap 等待）。
+    // 这是「人眼看到的流畅度」的直接度量——平均 FPS 正常但 interval 偶发翻倍，
+    // 就是玩家说的「卡一下」。
+    std::chrono::steady_clock::time_point prevFrameStart_;
+    bool   hasPrevFrame_ = false;
+    double frameIntervalMs_ = 0.0;
+    double maxIntervalMs_ = 0.0;
+    int    stutterFrames_ = 0;
+    int    intervalCount_ = 0;
 
     GLuint skyProgram_ = 0;
     GLuint skyVao_ = 0;

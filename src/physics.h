@@ -218,15 +218,32 @@ inline void step(const world::World& w, Body& body, const glm::vec3& horizontalV
             // 此后每帧只位移 gravity*dt²≈0.0003，一帧帧往下蹭——
             // 正是用户看到的「停在 0.0X 再慢慢到 0」。
             //
-            // 这里的 pos.y 一定是「脚底略高于地面」的状态，而地面顶面是整数，
-            // 所以 floor 就是那个面。用 floor 而不是 ceil：若是 ceil 会取到
-            // 65（不碰地面），人被抬到半空。
-            // 间距有上界（探针 0.02 + 一帧位移），不会误吸附到下一层。
-            float ground = std::floor(body.pos.y);
-            if (ground == 0.0f) ground = 0.0f;   // 归一化 -0.0
-            glm::vec3 snapped = body.pos;
-            snapped.y = ground;
-            if (!collides(w, snapped)) body.pos.y = ground;
+            // 地面顶面必然是整数，但脚底可能落在它「上方」也可能落在
+            // 它「下方」——两边的候选都要试，取不碰撞且距离最近的那个。
+            //
+            // 曾只用 floor：那假设了脚底还在方块顶面之上。实测 gctl 读到
+            // 玩家 y=63.9999（脚底陷进 63 号方块顶端 0.0001，靠 collides
+            // 的 kEpsilon 内缩才不算重叠）。此时 floor 得 63——那是方块
+            // 自身，必然碰撞，吸附被放弃，人就永远停在 63.9999。
+            // 而这个值跨在 chunk 边界上，worldloader 的 floor 换算会在
+            // chunk 3 / chunk 4 之间反复横跳，每帧重建 26301 条扫描表。
+            const float lo = std::floor(body.pos.y);
+            const float hi = lo + 1.0f;
+            const float loDist = std::fabs(body.pos.y - lo);
+            const float hiDist = std::fabs(hi - body.pos.y);
+            glm::vec3 cand = body.pos;
+            cand.y = lo;
+            const bool okLo = !collides(w, cand);
+            cand.y = hi;
+            const bool okHi = !collides(w, cand);
+            if (okLo && okHi) {
+                body.pos.y = (loDist <= hiDist) ? lo : hi;
+            } else if (okLo) {
+                body.pos.y = lo;
+            } else if (okHi) {
+                body.pos.y = hi;      // 脚底陷进地面：抬到上一层顶面
+            }
+            if (body.pos.y == 0.0f) body.pos.y = 0.0f;   // 归一化 -0.0
         }
     }
 }

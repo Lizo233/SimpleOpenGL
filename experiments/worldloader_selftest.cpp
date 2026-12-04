@@ -311,6 +311,55 @@ static void testRemovedFlag() {
     check(!w.removeChunk({ 0, -1, 0 }), "重复卸载应返回 false");
 }
 
+// 8. 扫描表跨 chunk 复用
+//
+// 不变量：扫描表存的是「相对中心的偏移」，排序键与中心位置无关，
+// 所以玩家跨 chunk 只应拨游标、绝不重建整表。
+//
+// 为什么单独测它：旧实现每次 centerChanged 都重建 26301 条并 stable_sort，
+// 实测单帧 8~9ms（240fps 预算只有 4.17ms），表现为「一走位就卡一下」。
+// 这条断言把「跨 chunk 不重建」钉成不变量，防止以后又改回重建。
+static void testScanTableReuse() {
+    std::printf("[test] 扫描表跨 chunk 复用\n");
+    world::World w;
+    const terrain::Config cfg = makeCfg();
+    game::WorldLoader loader;
+    render::RenderConfig rc;
+    loader.setConfig(rc);
+
+    // 首次加载完，记下建表次数
+    for (int i = 0; i < 1000; ++i) {
+        loader.update({ 0, 0, 0 }, w, cfg);
+        if (loader.stats().pendingLoad == 0) break;
+    }
+    const long long buildsAfterFirst = loader.stats().scanBuilds;
+    check(buildsAfterFirst == 1, "首次加载应恰好建表 1 次");
+
+    // 走 40 个 chunk（远超加载半径 R=5，会反复卸载+重载）
+    int centers = 0;
+    for (int i = 1; i <= 40; ++i) {
+        loader.update({ i, 0, 0 }, w, cfg);
+        ++centers;
+    }
+    const game::LoaderStats& s = loader.stats();
+    std::printf("  走过 %d 个 chunk：scanBuilds=%lld centerChanges=%lld rewinds=%lld\n",
+                centers, s.scanBuilds, s.centerChanges, s.scanRewinds);
+    check(s.scanBuilds == 1, "跨 40 个 chunk 后仍应只有 1 次建表（不重建）");
+    check(s.centerChanges == 40, "中心应变化 40 次（被正确检测到）");
+    check(s.scanRewinds >= 40, "每次中心变化都应拨回游标");
+
+    // 半径变了才该重建
+    render::RenderConfig wider;
+    wider.setRenderDistance(rc.renderDistance + 1);
+    loader.setConfig(wider);
+    for (int i = 0; i < 1000; ++i) {
+        loader.update({ 40, 0, 0 }, w, cfg);
+        if (loader.stats().pendingLoad == 0) break;
+    }
+    std::printf("  改半径后 scanBuilds=%lld\n", loader.stats().scanBuilds);
+    check(loader.stats().scanBuilds == 2, "只有半径变化才应重建（第 2 次）");
+}
+
 int main() {
     std::printf("=== 区块流式加载自检 ===\n\n");
     testLoadRange();    std::printf("\n");
@@ -319,7 +368,8 @@ int main() {
     testEmptyChunk();   std::printf("\n");
     testLoadUnload();   std::printf("\n");
     testNoLeak();       std::printf("\n");
-    testRemovedFlag();
+    testRemovedFlag();  std::printf("\n");
+    testScanTableReuse();
 
     std::printf("\n=== 结果：%s（失败 %d 项）===\n",
                 g_fail == 0 ? "PASS" : "FAIL", g_fail);

@@ -22,6 +22,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,40 @@ struct LoaderStats {
     int lastToLoad = 0;            // 上次实际新建数
     int lastToUnload = 0;          // 上次实际卸载数
     int pendingLoad = 0;           // 仍待加载（限流分帧时 > 0）
+
+    // ---- 分段耗时（毫秒，最近一次 update 的值） ----
+    // 加这四个字段的原因：实测主循环偶发 chunk=8~9ms 长帧，
+    // 但 update 内部有卸载扫描、扫描表重建+排序、预算消费、统计四段，
+    // 不拆开就不知道是哪一段贵。四次 steady_clock 调用约 100ns，可忽略。
+    double msUnload = 0.0;   // 卸载超出范围的 chunk
+    double msScan = 0.0;     // 重建扫描表 + 排序（26k 条）
+    double msBudget = 0.0;   // 消费加载预算
+    double msStats = 0.0;    // 统计（含 chunkCount）
+
+    // 扫描表被「重建」的次数。真正的重建要遍历 (2R+1)³ 并排序 2 万多条，
+    // 现在只在半径变化时发生（跨 chunk 只拨游标，不重建）。
+    long long scanBuilds = 0;
+    // 游标被拨回 0 的次数（不只是重建）。跨 chunk 走位时它会增长，
+    // 但那只是把 scanIndex_ 清零，成本可忽略。
+    long long scanRewinds = 0;
+    // 最近一次 update 是否因为「中心变化」而重建（否则是列表走完重建）
+    bool lastWasCenterChange = false;
+    // 重建原因分类：中心变了 / 列表走完 / 首次
+    long long scanBuildsCenter = 0;
+    long long scanBuildsExhausted = 0;
+    long long scanBuildsFirst = 0;
+    // update 的总次数与早退次数（用于判断「空闲时每帧都在空转」）
+    long long updateCalls = 0;
+    long long updateEarlyReturns = 0;
+    // 中心变化次数（玩家换 chunk 的次数）。静止时它必须为 0，
+    // 若它一直在涨，说明玩家位置在抖，而每次抖动都会触发
+    // 「卸载全量扫描 + 重建 26k 扫描表」，那就是周期性卡顿的来源。
+    long long centerChanges = 0;
+    int lastCenterX = 0, lastCenterY = 0, lastCenterZ = 0;
+    // 分轴统计中心变化次数：定位是哪一轴在抖
+    long long centerChangesX = 0, centerChangesY = 0, centerChangesZ = 0;
+    // 该轴变化时跨过的边界值（记录「刚好在整数边界来回横跳」的现场）
+    int lastBoundaryY = 0;
 };
 
 // ChunkPos 的哈希（world.h 里已有一份，这里复用）
@@ -85,8 +120,9 @@ public:
         cfg_ = cfg;
         if (radiusChanged) {
             needResync_ = true;
-            scanList_.clear();
+            scanOffsets_.clear();
             scanIndex_ = 0;
+            scanRadius_ = -1;
         }
     }
 
@@ -95,8 +131,9 @@ public:
     // 强制下一次 update 重新计算（如初始化或测试用）
     void invalidate() {
         needResync_ = true;
-        scanList_.clear();
+        scanOffsets_.clear();
         scanIndex_ = 0;
+        scanRadius_ = -1;
     }
 
     // 每帧调用（主线程）。
@@ -114,7 +151,7 @@ public:
         //
         // 「未完成」有三个来源：
         //   needResync_                   —— 首次 / 渲染距离变了
-        //   scanIndex_ < scanList_.size() —— 扫描列表还没走完（分帧加载中）
+        //   scanIndex_ < scanOffsets_.size() —— 扫描列表还没走完（分帧加载中）
         //   !pending_.empty()             —— 请求已发出、数据还没回来
         //
         // 这里不能直接 return 就走，必须先把 stats_ 刷新一遍：
@@ -123,20 +160,42 @@ public:
         // 调用方看到 pendingLoad > 0 会一直以为还在加载而空转。
         // （实测：启动时 26301 块全部装完，pendingLoad 卡在 20 不退。）
         const bool hasWork = needResync_ || !hasCenter_ || playerChunk != center_ ||
-                             scanIndex_ < scanList_.size() || !pending_.empty();
+                             scanIndex_ < scanOffsets_.size() || !pending_.empty();
+        ++stats_.updateCalls;
         if (!hasWork) {
+            ++stats_.updateEarlyReturns;
             stats_.pendingLoad = 0;
+            // 早退也必须清零：否则上一次的分段耗时会一直挂在那里，
+            // 让调用方误以为「这一帧 chunk 又花了 8ms」。
+            stats_.msUnload = stats_.msScan = stats_.msBudget = stats_.msStats = 0.0;
             return;
         }
 
         // 注意：centerChanged 必须在更新 center_ 之前算，否则恒为 false
         const bool centerChanged = !hasCenter_ || playerChunk != center_;
         const bool resyncing = needResync_;   // 渲染距离变了 / 首次
+        if (centerChanged && hasCenter_) {
+            ++stats_.centerChanges;
+            if (playerChunk.x != center_.x) ++stats_.centerChangesX;
+            if (playerChunk.y != center_.y) { ++stats_.centerChangesY;
+                                              stats_.lastBoundaryY = playerChunk.y; }
+            if (playerChunk.z != center_.z) ++stats_.centerChangesZ;
+            // 记录抖动：只记「上一次的中心」，能看出是同一格反复横跳
+            stats_.lastCenterX = center_.x;
+            stats_.lastCenterY = center_.y;
+            stats_.lastCenterZ = center_.z;
+        }
         center_ = playerChunk;
         hasCenter_ = true;
         needResync_ = false;
 
         const int R = cfg_.renderDistance;
+
+        auto nowMs = []() {
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
+        double tPrev = nowMs();
 
         // ---- 1. 卸载超出迟滞带的 ----
         // 中心变了要卸（玩家走远），重新同步也要卸（渲染距离变小了）。
@@ -155,62 +214,47 @@ public:
             stats_.lastToUnload = n;
             stats_.unloadedTotal += n;
         }
+        { const double t = nowMs(); stats_.msUnload = t - tPrev; tPrev = t; }
 
         // ---- 2. 加载范围内缺失的（受每帧预算限制） ----
         int budget = render::kLoadBudgetPerFrame;
         int n = 0;
 
-        // 先把扫描列表准备好：为空或已走完时，按当前中心重建一份。
-        // 必须在消费预算「之前」重建，否则第一帧会扫空列表、白等一帧。
+        // 扫描表存的是「相对中心的三维偏移」，不是绝对坐标。
+        // 排序键是偏移量的距离平方——与中心放在哪里无关，所以整张表
+        // 只需建一次：玩家跨 chunk 时把游标拨回 0 即可，不必重建 + 排序。
         //
-        // 顺序要求（用户指定）：按距离由近到远生成，R=0 → R=1 → R=2 …
+        // 这曾是「一走动就卡」的根因：旧实现在每次 centerChanged 时
+        // 重建 26301 条并 stable_sort，实测单帧 8~9ms（240fps 预算 4.17ms）。
+        //
+        // 顺序要求（用户指定）：按距离由近到远，R=0 → R=1 → R=2 …
         // 也就是玩家脚下的 chunk 最先出现，然后一圈圈向外扩散。
         //
         // 按三维距离平方 dx²+dy²+dz² 排序。为什么用距离平方而不是
         // 单纯的「层」：竖直方向也是 |dy| ≤ R 的圆柱，
         // 用真实三维距离才能保证「离玩家近的真的先生成」。
-        // 距离相同的用坐标做次级排序，保证顺序确定、可复现（便于自检）。
-        if (scanIndex_ >= scanList_.size()) {
-            scanList_.clear();
+        // 距离相同的按 (dy, dz, dx) 定序，保证顺序确定、可复现（便于自检）。
+        if (scanRadius_ != R) {
+            rebuildScanOffsets(R);
+        } else if (centerChanged || resyncing) {
+            // 中心变了：旧游标对应旧中心，必须从头再来（但不重建表）。
             scanIndex_ = 0;
-            const int side = 2 * R + 1;
-            scanList_.reserve((size_t)side * side * side);
-            for (int dy = -R; dy <= R; ++dy) {
-                for (int dz = -R; dz <= R; ++dz) {
-                    for (int dx = -R; dx <= R; ++dx) {
-                        if (dx * dx + dz * dz > R * R) continue;   // 水平圆形
-                        scanList_.push_back({ center_.x + dx,
-                                              center_.y + dy,
-                                              center_.z + dz });
-                    }
-                }
-            }
-
-            // 按到玩家的三维距离平方升序排列。
-            // 中心按值捕获：排序期间 center_ 不该被改动，按值更安全，
-            // 也避免 lambda 里读成员造成意外依赖。
-            const world::ChunkPos c = center_;
-            std::stable_sort(scanList_.begin(), scanList_.end(),
-                             [c](const world::ChunkPos& a, const world::ChunkPos& b) {
-                                 const int ax = a.x - c.x;
-                                 const int ay = a.y - c.y;
-                                 const int az = a.z - c.z;
-                                 const int bx = b.x - c.x;
-                                 const int by = b.y - c.y;
-                                 const int bz = b.z - c.z;
-                                 const int da = ax * ax + ay * ay + az * az;
-                                 const int db = bx * bx + by * by + bz * bz;
-                                 if (da != db) return da < db;
-                                 // 同距离：按 (dy, dz, dx) 定序，保证可复现
-                                 if (ay != by) return ay < by;
-                                 if (az != bz) return az < bz;
-                                 return ax < bx;
-                             });
+            ++stats_.scanRewinds;
+            if (centerChanged) ++stats_.scanBuildsCenter;
+        } else if (scanIndex_ >= scanOffsets_.size()) {
+            ++stats_.scanBuildsExhausted;
+            scanIndex_ = 0;
+            ++stats_.scanRewinds;
         }
 
         // 从断点继续消费预算
-        while (budget > 0 && scanIndex_ < scanList_.size()) {
-            const world::ChunkPos p = scanList_[scanIndex_++];
+        { const double t = nowMs(); stats_.msScan = t - tPrev; tPrev = t; }
+        while (budget > 0 && scanIndex_ < scanOffsets_.size()) {
+            // 偏移 + 当前中心还原成绝对坐标
+            const world::ChunkPos p{ center_.x + scanOffsets_[scanIndex_].x,
+                                     center_.y + scanOffsets_[scanIndex_].y,
+                                     center_.z + scanOffsets_[scanIndex_].z };
+            ++scanIndex_;
 
             // 已经有了：跳过（ensureChunk 幂等，但异步路径下不该重复请求）
             if (world.contains(p)) {
@@ -235,13 +279,16 @@ public:
             }
         }
 
+        { const double t = nowMs(); stats_.msBudget = t - tPrev; tPrev = t; }
+
         stats_.lastToLoad = n;
         stats_.loadedTotal += n;
 
         // ---- 3. 更新统计 ----
         stats_.currentChunks = (int)world.chunkCount();
         stats_.currentEmpty = world.emptyChunkCount();
-        stats_.pendingLoad = (int)(scanList_.size() - scanIndex_) + (int)pending_.size();
+        stats_.pendingLoad = (int)(scanOffsets_.size() - scanIndex_) + (int)pending_.size();
+        stats_.msStats = nowMs() - tPrev;
     }
 
     // 数据到齐后由调用方调：把一块数据装进 World 并解除 pending。
@@ -273,6 +320,34 @@ public:
     }
 
 private:
+    // 依据半径 R 建一张「按到中心距离升序」的偏移表。只算一次。
+    void rebuildScanOffsets(int R) {
+        scanOffsets_.clear();
+        scanIndex_ = 0;
+        scanRadius_ = R;
+        ++stats_.scanBuilds;
+        const int side = 2 * R + 1;
+        scanOffsets_.reserve((size_t)side * side * side);
+        for (int dy = -R; dy <= R; ++dy) {
+            for (int dz = -R; dz <= R; ++dz) {
+                for (int dx = -R; dx <= R; ++dx) {
+                    if (dx * dx + dz * dz > R * R) continue;   // 水平圆形
+                    scanOffsets_.push_back({ dx, dy, dz });
+                }
+            }
+        }
+        std::stable_sort(scanOffsets_.begin(), scanOffsets_.end(),
+                         [](const world::ChunkPos& a, const world::ChunkPos& b) {
+                             const int da = a.x * a.x + a.y * a.y + a.z * a.z;
+                             const int db = b.x * b.x + b.y * b.y + b.z * b.z;
+                             if (da != db) return da < db;
+                             // 同距离：按 (dy, dz, dx) 定序，保证可复现
+                             if (a.y != b.y) return a.y < b.y;
+                             if (a.z != b.z) return a.z < b.z;
+                             return a.x < b.x;
+                         });
+    }
+
     world::ChunkPos center_{};
     bool hasCenter_ = false;
     bool needResync_ = true;      // 首次需要加载
@@ -280,8 +355,14 @@ private:
     LoaderStats stats_{};
 
     // 分帧加载用的扫描游标
-    std::vector<world::ChunkPos> scanList_;
+    //
+    // 存的是「相对中心的三维偏移」，不是绝对坐标。
+    // 因为排序键就是偏移量的距离平方——与中心放在哪里无关，
+    // 所以整张表建一次就能反复用：玩家跨 chunk 只要把游标拨回 0，
+    // 不必重建 26301 条再排序（实测那一步 8ms，正是「一走动就卡」的来源）。
+    std::vector<world::ChunkPos> scanOffsets_;
     size_t scanIndex_ = 0;
+    int scanRadius_ = -1;         // 建表时的半径；变了才需要重建
 
     // 已请求、数据未到的坐标（防重复请求）
     ChunkPosSet pending_;
