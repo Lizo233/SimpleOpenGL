@@ -32,10 +32,16 @@ inline constexpr int kMinRenderDistance = 2;
 inline constexpr int kMaxRenderDistance = 32;
 
 // 默认渲染距离（chunk 数）
-// R=16 → 加载半径 256 格、雾 244~252 格、远平面 384 格。
-// 实测代价见 README 的性能表；跨 chunk 边缘面剔除后顶点数大幅下降，
-// 显存不再是瓶颈，主要开销转移到 chunk 数量本身（26301 个）。
-inline constexpr int kDefaultRenderDistance = 16;
+// R=32 → 加载半径 512 格、雾 500~508 格、远平面 768 格。
+// 实测代价：208585 个 chunk（R=16 的 8.0 倍）、5259 万实心方块、
+// 空 chunk 193784 个占 92.9%（竖直 ±32 层里地形只占约 5 层），
+// 初始加载约 32 秒，之后 120fps 稳定。
+//
+// 92.9% 的空 chunk 是最明显的浪费，竖直范围按地形实际高度裁剪能砍掉绝大部分，
+// 但那会动 WorldLoader 的范围判定，单独做。
+//
+// 想回到小视距用 --dist 16，无需重编译。
+inline constexpr int kDefaultRenderDistance = 32;
 
 // 雾终点 / 雾起点相对加载半径的偏移（格）
 inline constexpr float kFogEndInset   = 4.0f;

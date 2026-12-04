@@ -630,7 +630,10 @@ int main(int argc, char** argv) {
 
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
-    if (renderDistOverride > 0) renderCfg.renderDistance = renderDistOverride;
+    // 必须走 setRenderDistance —— 直接给 renderDistance 赋值不会触发 recompute()，
+    // 雾起点/雾终点/远平面会停留在旧值。实测 --dist 32 时雾还在 244~252 格，
+    // 而几何已经铺到 512 格，远平面 384 把 384 之外的 chunk 全裁掉了。
+    if (renderDistOverride > 0) renderCfg.setRenderDistance(renderDistOverride);
 
     // 告诉渲染配置「地形实际占几层 chunk」：
     // 最高实心块 = 最高地表 - 1，最低实心块 = 基岩层。
