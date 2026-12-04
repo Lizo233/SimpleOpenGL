@@ -368,15 +368,42 @@ WorldLoader  ← 新增调度层：算 desired set、diff、调 World/Renderer
 ### 自检
 
 `experiments/worldloader_selftest.cpp` 覆盖：加载范围边界、单 chunk 地形
-（顶层草/下方泥土/实心数 1024/空 chunk 0 方块）、移动加载、迟滞带不误卸、
+（顶层草/下方泥土与石头/实心数/空 chunk 0 方块）、移动加载、迟滞带不误卸、
 走远再回来的有界性、重复路径不增长、卸载标记。
+
+### 地形分层
+
+一块地从上到下是：
+
+| 位置 | 方块 | 配置字段 |
+|---|---|---|
+| 地表最顶层 | 草方块 | 固定 |
+| 往下 1~3 层 | 泥土 | `cfg.surfaceBlock` / `cfg.dirtDepth` |
+| 再往下 | 石头 | `cfg.undergroundBlock` |
+| y = `bedrockY` | 基岩 | `cfg.baseBlock` |
+| 以上 | 空气 | — |
+
+实测（种子 1337，平原列）：`y=63 草 / 62~60 泥土 / 59~1 石头 / 0 基岩`。
+
+两条容易写错的边界（都踩过）：
+
+1. **泥土的判定必须是 `>=` 而不是 `>`**。
+   泥土占 `hi-2 .. hi-1-d` 共 d 层；写成 `>` 只覆盖 `hi-2 .. hi-1-d+1`，
+   正好少一层——配置 3 层实际只有 2 层。
+2. **基岩必须第一个判**。低洼处 `hi` 可能低到 `hi-1-d <= bedrockY`，
+   泥土的条件会先把基岩吃掉，y=0 就变成泥土了。
+
+`selfCheckUnderground` 里的「分层正确」断言逐层核对这四条，
+而不是只验「是不是实心」——全填泥土也能满足「实心」，证明不了石头出现过。
 
 ## 代码结构
 
 ```
+src/blocktable.h        方块表：ID → 名字 + 六面纹理层 + 染色（纯数据，唯一定义）
 src/chunk.h             Chunk 数据模型与坐标换算（纯数据）
 src/chunkmesh.h         顶点生成（纯函数）
 src/chunkgen.h          单 chunk 地形生成（纯函数，同步/异步两条路径共用）
+src/terrain.h           地形规则：基线高度、起伏参数、分层材质、某列地表高度
 src/world.h             Chunk 容器、脏标记调度
 src/worldloader.h       区块流式加载调度（按玩家位置算 desired set + diff）
 src/storage.h           SQLite 存档（独立 I/O 线程，只存改过的 chunk）
@@ -400,6 +427,7 @@ src/main.cpp            主线程编排
 
 ```
 viewparams.h             跨层数据契约（只依赖 glm）
+blocktable.h             方块定义（只依赖 cstdint，谁都能用）
       ↑        ↑
   physics / raycast      不知道有 Player，只接受 Body / 起点+方向
       ↑
@@ -739,24 +767,69 @@ clip 自带 `sampleRate`（48000），播放时步进 = `clip.rate / device.rate
 播完自动回收、采样率换算、pitch、voice 抢占上限、gain 线性度、
 空素材与越界枚举不崩。
 
-## 方块材质：纹理数组
+## 方块表与材质
 
-方块用 `GL_TEXTURE_2D_ARRAY` 贴图，不再是纯顶点色。
+方块不再写死在代码里，而是由 `src/blocktable.h` 一张表驱动。
 
-| 层 | 贴图 | 用途 |
+### 表结构
+
+```cpp
+struct BlockDef {
+    const char* name;      // "stone"
+    int   faces[6];        // 六面各用哪一层：0=+Y 1=-Y 2=+X 3=-X 4=+Z 5=-Z
+    float tint[3];         // 染色，只有草方块顶面非白
+};
+inline constexpr BlockDef kBlockDefs[kBlockTypeCount];
+```
+
+| ID | 名字 | 说明 |
 |---|---|---|
-| 0 | `grass_top.png` | 顶面 |
-| 1 | `grass_side.png` | 侧面（**自带草边**） |
-| 2 | `grass_bottom.png` | 底面 / 泥土 |
+| 0 | `air` | 占位，不渲染 |
+| 1 | `grass_block` | 顶=草顶（染色）、侧=草侧、底=泥土 |
+| 2 | `dirt` | 六面同图 |
+| 3 | `stone` | 六面同图 |
+| 4 | `cobblestone` | 六面同图 |
+| 5 | `sand` | 六面同图 |
+| 6 | `gravel` | 六面同图 |
+| 7 | `oak_log` | 顶/底=年轮、侧=树皮 |
+| 8 | `oak_planks` | 六面同图 |
+| 9 | `bedrock` | 六面同图 |
+| 10 | `sandstone` | 顶=平滑、底=粗纹、侧=层理 |
+| 11 | `coal_ore` / 12 `iron_ore` | 六面同图 |
+| 13 | `snow` | 六面同图 |
+| 14 | `bricks` / 15 `stone_bricks` | 六面同图 |
 
-顶点格式 `pos(3) + uv(2) + layer(1)` = 6 float，`layer` 指向纹理层。
+19 个纹理层（`kLayerCount`），顶点格式 `pos(3) + uv(2) + layer(1)` = 6 float，
+`layer` 指向纹理层。加方块只需在 `kBlockDefs` 末尾追加一行，
+**`chunkmesh.h` 一行都不用动**。
 
-### 关键发现：侧面不需要拆两段
+### ID 只追加，不复用、不重排
 
-`grass_side.png` 第 0~3 行是绿色、第 4 行起是泥土色，**贴图本身已带草边**。
-所以每面就是 1 个四边形，方块顶点数从纯色方案的 60 降回 **36**。
+方块 ID 原样写进存档（`chunk.blocks[]` 是 `uint8_t` 落盘）。
+一旦把 2 号从泥土改成石头，所有老存档的地下都会变石头。
+新方块一律拿「当前最大值 + 1」，中间有空号也不回收。
 
-（纯色方案里必须拆「草边 + 泥土」两段才能模拟这个效果，那是权宜之计。）
+### 染色在加载贴图时预乘
+
+MC 的 `grass_block_top.png` 是**灰度图**（实测 256 像素全部 R==G==B，
+R 范围 112~195），靠 colormap 染色。本项目的做法：
+
+1. 加载时逐像素乘 `kGrassTint`（`#91BD59`，取自 MC `colormap/grass.png`
+   在 (50,170) 处的实测值，对应平原 temp=0.8 / downfall=0.4）
+2. 顶点仍是 6 个 float，不进颜色属性
+
+**前提**：同一层不会被要求染成两种颜色。当前满足（只有草顶需要染）。
+将来做生物群系（同一张图按位置换成不同绿）时这个前提就不成立，
+要把 tint 挪进顶点属性（每顶点多 3 float，顶点数据涨 50%）。
+
+### 侧面不需要染色
+
+MC 1.20.6 的 `grass_block_side.png` **本身就是绿色的**（首像素 `#74B44A`），
+不是灰度。模型 JSON 里只有 `top` 和 `overlay` 带 `tintindex`，`side` 没有。
+所以侧面直接拿来用，不需要染色。
+
+`grass_block_side_overlay.png` 是灰度 + alpha 的高光层，跳过它只少一点层次，
+不影响正确性——本项目没有 alpha blending，加了反而会画成实心色块。
 
 ### 必须用最近邻过滤
 
@@ -773,6 +846,17 @@ glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 **调用会直接访问空指针崩溃**（`0xC0000005`，无任何输出）。
 
 所以 `main.cpp` 请求 **4.6 Core**。这是 GLAD 与这块显卡共同支持的上限。
+
+### 验证 `[实测]`
+
+两个自检 + 一张截图：
+
+- `blocktable_selftest`：ID 与下标对齐、层索引不越界、每层都被用到且连续、
+  只有草染色、越界 ID 安全回落、名字反查唯一、六面语义正确
+- `blockrender_selftest`：走真实链路 `setBlock -> buildChunkVertices -> 解出层号`，
+  断言 15 种方块每面用的层都等于表里写的；并检查「没有方块回落泥土层」
+  （旧行为已消失）、相邻方块隐藏面剔除仍正确
+- `--showcase`：相机前摆一排全部 15 种方块，肉眼核对名字/ID/贴图三者一致
 
 ## Chunk 系统
 
@@ -1076,6 +1160,10 @@ for (const auto& cmd : batch.commands) {
 | `timeBeginPeriod` 需 `winmm.lib` | 否则链接失败 | `build.bat` 已链接 |
 | bash 沙箱间歇崩溃 | `CreateFileMapping ... Win32 error 5` | 换 pwsh 执行同一 exe |
 | 只支持 MSVC | `glfw3dll.lib` 是 MSVC 格式 | 按需换 GLFW 源构建 |
+| 无 alpha blending | 渲染只有一次不透明 pass，无深度排序 | 玻璃/树叶/水等半透明方块**暂不纳入**方块表；要加需先做第二渲染 pass（先画不透明，再按距离从远到近画半透明） |
+| 无光照/AO | 顶点只有 pos+uv+layer，无亮度信息 | 面亮度与 AO 需扩顶点格式；上一版试过并回滚 |
+| 生物群系未做 | 染色在加载时预乘进像素，是全局单一颜色 | 同一张图要按位置变色时，tint 必须挪进顶点属性（顶点数据涨 50%）；路口说明写在 `blocktable.h` 顶部 |
+| `water_still.png` 是 16×512 | MC 的流体贴图是 32 帧竖向拼条 | 加水前要先切单帧，不能直接塞进纹理数组（`uploadAtlasLocked` 会因尺寸不一致拒绝） |
 
 ## 踩过的坑（均已修复，留作参考）
 
@@ -1089,6 +1177,38 @@ for (const auto& cmd : batch.commands) {
 
 ## 素材来源
 
-第三方库与贴图从 `C:\Users\Lizo\Documents\GitHub\OpenMinecraft` 抽取：
+### 第三方库与早期贴图
+
+从 `C:\Users\Lizo\Documents\GitHub\OpenMinecraft` 抽取：
 `src/graphics/glad/`、`src/graphics/GLFW/`、`src/graphics/glm/`、`stb_image.h`、
 `src/libs/glfw3/`、`assets/textures/`。`stb_image_write.h` 来自 nothings/stb（MIT）。
+ASIO 为 standalone 版本（Boost Software License 1.0）。
+各库许可原文在 `src/third_party/` 下对应目录，汇总见仓库根 `LICENSE`。
+
+### 方块贴图
+
+`assets/textures/` 下的 19 张方块贴图取自 Minecraft Java Edition **1.20.6**
+的客户端 jar（`assets/minecraft/textures/block/`），由用户提供。
+
+来源文件对照：
+
+| 项目内文件 | MC 原路径 |
+|---|---|
+| `grass_block_top.png` | `block/grass_block_top.png` |
+| `grass_block_side.png` | `block/grass_block_side.png` |
+| `dirt.png` | `block/dirt.png` |
+| `stone.png` / `cobblestone.png` | `block/stone.png` / `block/cobblestone.png` |
+| `sand.png` / `gravel.png` | `block/sand.png` / `block/gravel.png` |
+| `oak_log.png` / `oak_log_top.png` / `oak_planks.png` | 同名 |
+| `bedrock.png` / `snow.png` / `bricks.png` / `stone_bricks.png` | 同名 |
+| `sandstone.png` / `sandstone_top.png` / `sandstone_bottom.png` | 同名 |
+| `coal_ore.png` / `iron_ore.png` | 同名 |
+
+> **许可提示**：Minecraft 的素材版权归 Mojang / Microsoft 所有，
+> 其使用受 [Minecraft EULA](https://www.minecraft.net/eula) 约束。
+> 本项目是个人学习项目、不分发；若要公开发布，这 19 张图应替换为
+> 自绘或明确可商用的替代素材。代码部分仍是 MIT（见根 `LICENSE`），
+> 贴图不在 MIT 覆盖范围内。
+
+早期那套 `grass_top.png` / `grass_side.png` / `grass_bottom.png` 仍保留在目录里
+（自检与旧截图对照用），代码已不再引用。

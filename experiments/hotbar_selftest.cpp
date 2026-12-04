@@ -37,12 +37,27 @@ static void testInitial() {
     check(h.slots[1] == world::kBlockDirt,  "第 2 格是泥土");
     check(h.selected == 0, "默认选中第 1 格");
 
-    // 其余 7 格必须全空
-    bool restEmpty = true;
-    for (int i = 2; i < game::kHotbarSlots; ++i) {
-        if (h.slots[i] != world::kBlockAir) restEmpty = false;
+    // 2026-12-04：方块表落地后，9 格改成全满（原来只有前 2 格有东西）。
+    // 这里不再断言「其余为空」，改为断言「每一格都是合法的实心方块」、
+    // 且「九格互不重复」——不重复比逐格硬编码更能表达设计意图：
+    // 快捷栏的意义就是九个不同的方块各一个，重复占格是配置错误。
+    bool allSolid = true;
+    for (int i = 0; i < game::kHotbarSlots; ++i) {
+        const uint8_t id = h.slots[i];
+        if (id == world::kBlockAir || id >= world::kBlockTypeCount) allSolid = false;
     }
-    check(restEmpty, "第 3-9 格为空");
+    check(allSolid, "九格全是已定义的实心方块（无空槽、无越界 ID）");
+
+    bool noDup = true;
+    for (int i = 0; i < game::kHotbarSlots && noDup; ++i) {
+        for (int j = i + 1; j < game::kHotbarSlots; ++j) {
+            if (h.slots[i] == h.slots[j]) { noDup = false; break; }
+        }
+    }
+    check(noDup, "九格互不重复");
+
+    // 前三种必须是最常用的建造方块——这是排序意图，写死断言防止被无意改掉
+    check(h.slots[2] == world::kBlockStone, "第 3 格是石头");
 
     // 格数与数字键数量一致（1-9），这是键位映射的前提
     std::printf("  kHotbarSlots = %d（期望 9，对应数字键 1-9）\n", game::kHotbarSlots);
@@ -131,7 +146,12 @@ static void testCurrent() {
     check(!h.currentEmpty(), "第 2 格非空");
 
     h.select(4);
-    check(h.current() == world::kBlockAir, "第 5 格 current = 空气");
+    check(!h.currentEmpty(), "第 5 格默认非空（默认九格全满）");
+
+    // 空槽的行为必须单独验：默认内容全满，所以这里自己把一个格子设空，
+    // 而不是依赖默认值。测的是 currentEmpty 的语义，不是默认配置。
+    h.slots[4] = world::kBlockAir;
+    check(h.current() == world::kBlockAir, "手动置空后第 5 格 current = 空气");
     check(h.currentEmpty(), "第 5 格为空（放置应跳过）");
 
     // 空槽写入一个方块后应变为非空——验证放置逻辑读的是同一份数据

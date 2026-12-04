@@ -369,21 +369,43 @@ gctl place block=2         # 指定方块 ID
 > `would_trap_player` 是刻意加的防护。早期没有这个检查，把方块放到脚下会把自己埋进方块，
 > 而且当时「起始已重叠导致任何移动都被回退」，人就彻底锁死了。
 
-#### `setblock` / `getblock` — 直接读写方块
+#### `setblock` / `getblock` / `blocks` — 直接读写方块
 
 ```powershell
-gctl setblock x=3 y=0 z=-3 block=1
+gctl setblock x=3 y=0 z=-3 block=1          # 按 ID
+gctl setblock x=3 y=0 z=-3 block=stone      # 按名字
 gctl getblock x=3 y=0 z=-3
+gctl blocks                                 # 列出全部方块 ID 与名字
 ```
 
-`setblock` 会自动创建缺失的 chunk（`newChunk` 字段标明）：
+`block` 支持两种写法：
+
+| 写法 | 用途 |
+|---|---|
+| `block=3` | 数字 ID，脚本与自检里按编号循环最方便 |
+| `block=stone` | 名字，人手动敲时不用背 ID |
+
+名字解析失败会返回 `unknown block name`，**不会静默当空气**——
+否则「敲错一个字母」的表现是「方块凭空消失」，比报错难查得多。
+ID 越界同样拒绝（`block id out of range` 并带上 `max`）。
+
+`setblock` 会自动创建缺失的 chunk（`newChunk` 字段标明），返回里同时给名字：
 
 ```json
 {"ok":true,"id":1,"chunk":[0,0,-1],"local":[3,0,13],"old":0,"new":1,
+ "oldName":"air","newName":"grass_block",
  "newChunk":true,"version":1,"dirty":true}
 ```
 
-`getblock` 读任意坐标，chunk 不存在视为空气。未加载区块返回 `chunk_not_found`。
+`getblock` 读任意坐标，chunk 不存在视为空气，返回 `block`（ID）与 `name`。
+未加载区块返回 `chunk_not_found`。
+
+`blocks` 返回全部 16 项（含 `air`）：
+
+```json
+{"ok":true,"id":1,"count":16,
+ "blocks":[{"id":0,"name":"air"},{"id":1,"name":"grass_block"}, ...]}
+```
 
 > **方块 ID 的键名是 `block` 而不是 `id`。** 命令 JSON 里已有 `id`（命令序号），
 > 同名会被解析成序号，导致设错方块类型。这个坑实际踩过。

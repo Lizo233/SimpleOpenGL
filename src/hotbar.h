@@ -24,19 +24,25 @@ namespace game {
 inline constexpr int kHotbarSlots = 9;
 
 struct Hotbar {
-    // 初始内容：只有草方块和泥土两种可用方块，其余留空。
-    // 顺序不是随手排的——第 1 格放草（最常用），第 2 格放泥土，
-    // 让「按 1 拿草、按 2 拿土」成为默认肌肉记忆。
+    // 初始内容：9 格装满最常用的建造方块，不再留空。
+    //
+    // 顺序按「使用频率」排，不是按 ID：草/泥土/石头放前三位，
+    // 对应 1/2/3 键，这三个是挖地形和搭平台时反复切换的。
+    // 后面依次是沙子、圆石、木板、原木、砖、石砖——建筑向的组合。
+    //
+    // 注意这里存的是「方块 ID」，而方块 ID 只追加不改值，
+    // 所以以后加新方块只要往后挪一格，不会打乱已有按键习惯……
+    // 除非像这次一样明确要重排前 9 格，那属于用户可见的行为变更。
     uint8_t slots[kHotbarSlots] = {
-        world::kBlockGrass,   // 1
-        world::kBlockDirt,    // 2
-        world::kBlockAir,     // 3
-        world::kBlockAir,     // 4
-        world::kBlockAir,     // 5
-        world::kBlockAir,     // 6
-        world::kBlockAir,     // 7
-        world::kBlockAir,     // 8
-        world::kBlockAir,     // 9
+        world::kBlockGrass,        // 1
+        world::kBlockDirt,         // 2
+        world::kBlockStone,        // 3
+        world::kBlockCobblestone,  // 4
+        world::kBlockSand,         // 5
+        world::kBlockOakPlanks,    // 6
+        world::kBlockOakLog,       // 7
+        world::kBlockBricks,       // 8
+        world::kBlockStoneBricks,  // 9
     };
 
     int selected = 0;

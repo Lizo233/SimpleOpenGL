@@ -146,6 +146,7 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
                                  int sampleRadius) {
     int columnsChecked = 0;
     int grassOk = 0, solidOk = 0, bedrockOk = 0, airAboveOk = 0;
+    int layeredOk = 0;   // 分层完全正确（草/泥/石/基岩各就各位）的列数
 
     // 采样范围必须与加载器**用同一个判定**，否则会把「没加载的 chunk」
     // 误判成「地形有洞」。
@@ -193,6 +194,29 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
 
             // 4. 基岩层下面必须是空气（不能无限往下填）
             if (w.blockAt(x, expectBedrock - 1, z) == world::kBlockAir) ++airAboveOk;
+
+            // 5. 分层校验（2026-12-04 加）。
+            //    光验「实心」证明不了石头真的出现过——全填泥土也满足前四条。
+            //    这里按 chunkgen.h 的分层规则逐层核对：
+            //      地表        草
+            //      地表下 1~d  泥土
+            //      基岩层      基岩
+            //      其余        石头
+            //    d 取 cfg.dirtDepth，不是写死的 3，改配置时断言跟着走。
+            const int d = cfg.dirtDepth;
+            bool layerOk = true;
+            if (w.blockAt(x, h - 1, z) != world::kBlockGrass) layerOk = false;
+            for (int k = 1; k <= d && layerOk; ++k) {
+                if (w.blockAt(x, h - 1 - k, z) != cfg.surfaceBlock) layerOk = false;
+            }
+            if (layerOk && w.blockAt(x, expectBedrock, z) != cfg.baseBlock) layerOk = false;
+            // 泥土层下面再往下两格必须是石头（贴着泥土那格，以及更深处）
+            const int stoneTop = h - 1 - d - 1;
+            if (layerOk && stoneTop > expectBedrock &&
+                w.blockAt(x, stoneTop, z) != cfg.undergroundBlock) {
+                layerOk = false;
+            }
+            if (layerOk) ++layeredOk;
         }
     }
 
@@ -200,14 +224,16 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
     const double solidPct = 100.0 * solidOk / columnsChecked;
     const double bedrockPct = 100.0 * bedrockOk / columnsChecked;
     const double airPct = 100.0 * airAboveOk / columnsChecked;
+    const double layeredPct = 100.0 * layeredOk / columnsChecked;
 
     std::printf("[under] 抽查 %d 列：顶层草 %.1f%%  地下实心 %.1f%%  "
-                "基岩实心 %.1f%%  基岩下空气 %.1f%%\n",
-                columnsChecked, grassPct, solidPct, bedrockPct, airPct);
+                "基岩实心 %.1f%%  基岩下空气 %.1f%%  分层正确 %.1f%%\n",
+                columnsChecked, grassPct, solidPct, bedrockPct, airPct, layeredPct);
 
     // 全都要 100%：任何一列不满足都说明地形生成有洞或边界错误
     const bool pass = (grassPct >= 99.9) && (solidPct >= 99.9) &&
-                      (bedrockPct >= 99.9) && (airPct >= 99.9);
+                      (bedrockPct >= 99.9) && (airPct >= 99.9) &&
+                      (layeredPct >= 99.9);
     std::printf("[under] 判据: 全部 100%% = %s\n", pass ? "是" : "否");
     std::printf("[under] 结论 = %s\n", pass ? "PASS" : "FAIL");
     return pass;
@@ -351,20 +377,56 @@ static bool loadTextureRgba(const char* path, render::TextureData& out) {
     return true;
 }
 
-// 按 chunkmesh.h 约定的层顺序加载三张草方块贴图
+// 按 blocktable.h 的层序加载纹理数组。
+//
+// 顺序必须与 blocktable.h 的 kLayer* 一一对应——那里是声明、这里是实体，
+// 错位的症状是「石头长着沙子纹理」这种完全对不上的画面。
+//
+// 为什么在这里预乘染色而不是在着色器里做：
+//   MC 的 grass_block_top.png 是灰度图（实测 256 像素全 R==G==B），
+//   靠 colormap 染色。只有草顶需要染，且没有两个方块共用同一层却要
+//   不同颜色，所以可以直接乘进像素，顶点数据维持 pos+uv+layer 六个 float。
+//   将来做生物群系（同一张图按位置换色）时这个前提失效，
+//   届时要把 tint 挪进顶点属性——那条路口的说明写在 blocktable.h 顶部。
 static bool loadBlockAtlas(std::vector<render::TextureData>& out) {
-    struct Entry { const char* path; int expectLayer; };
+    struct Entry { const char* path; int layer; bool tintGrass; };
     const Entry entries[] = {
-        { "assets/textures/grass_top.png",    world::kLayerGrassTop    },
-        { "assets/textures/grass_side.png",   world::kLayerGrassSide   },
-        { "assets/textures/grass_bottom.png", world::kLayerGrassBottom },
+        { "assets/textures/grass_block_top.png",      world::kLayerGrassTop,        true  },
+        { "assets/textures/grass_block_side.png",     world::kLayerGrassSide,       false },
+        { "assets/textures/dirt.png",                 world::kLayerDirt,            false },
+        { "assets/textures/stone.png",                world::kLayerStone,           false },
+        { "assets/textures/cobblestone.png",          world::kLayerCobblestone,     false },
+        { "assets/textures/sand.png",                 world::kLayerSand,            false },
+        { "assets/textures/gravel.png",               world::kLayerGravel,          false },
+        { "assets/textures/oak_log.png",              world::kLayerOakLog,          false },
+        { "assets/textures/oak_log_top.png",          world::kLayerOakLogTop,       false },
+        { "assets/textures/oak_planks.png",           world::kLayerOakPlanks,       false },
+        { "assets/textures/bedrock.png",              world::kLayerBedrock,         false },
+        { "assets/textures/sandstone.png",            world::kLayerSandstone,       false },
+        { "assets/textures/sandstone_top.png",        world::kLayerSandstoneTop,    false },
+        { "assets/textures/sandstone_bottom.png",     world::kLayerSandstoneBottom, false },
+        { "assets/textures/coal_ore.png",             world::kLayerCoalOre,         false },
+        { "assets/textures/iron_ore.png",             world::kLayerIronOre,         false },
+        { "assets/textures/snow.png",                 world::kLayerSnow,            false },
+        { "assets/textures/bricks.png",               world::kLayerBricks,          false },
+        { "assets/textures/stone_bricks.png",         world::kLayerStoneBricks,     false },
     };
 
     out.resize(world::kLayerCount);
     for (const auto& e : entries) {
         render::TextureData tex;
         if (!loadTextureRgba(e.path, tex)) return false;
-        out[e.expectLayer] = std::move(tex);
+
+        if (e.tintGrass) {
+            // 逐像素乘染色。alpha 不动：草顶是不透明图，动 alpha 会挖出洞。
+            for (size_t i = 0; i + 3 < tex.pixels.size(); i += 4) {
+                tex.pixels[i + 0] = (unsigned char)(tex.pixels[i + 0] * world::kGrassTint[0]);
+                tex.pixels[i + 1] = (unsigned char)(tex.pixels[i + 1] * world::kGrassTint[1]);
+                tex.pixels[i + 2] = (unsigned char)(tex.pixels[i + 2] * world::kGrassTint[2]);
+            }
+        }
+
+        out[e.layer] = std::move(tex);
     }
     return true;
 }
@@ -383,6 +445,7 @@ int main(int argc, char** argv) {
     bool controlEnabled = false;
     bool captureMode = false;
     bool captureSide = false;    // 侧面视角：看地形剖面，验证地下是实心的
+    bool showcaseMode = false;   // 方块展示：相机前摆一排全部方块，验贴图
     bool hudOnStartup = true;    // HUD 默认开启
     bool hudExplicit = false;    // 命令行是否显式指定了 --hud
     double autoExitSeconds = 0.0;
@@ -412,6 +475,12 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--side") == 0) {
             captureMode = true;
             captureSide = true;
+        } else if (std::strcmp(argv[i], "--showcase") == 0) {
+            // --showcase：相机前摆一排全部方块类型，一次看清所有贴图。
+            // 用于加完新方块后肉眼核对「名字/ID/贴图」三者对得上，
+            // 而不是靠逐个 gctl setblock 再跑过去看。
+            captureMode = true;
+            showcaseMode = true;
         } else if (std::strcmp(argv[i], "--cube") == 0 && i + 1 < argc) {
             // --cube on|off：调试立方体显示开关（等价 gctl debugcube on|off）
             const char* a = argv[++i];
@@ -507,7 +576,13 @@ int main(int argc, char** argv) {
     terrainCfg.scale      = 128.0f;               // 密度
     terrainCfg.seed       = 1337u;
     terrainCfg.bedrockY   = 0;                    // 地表以下一直填到 y=0
-    terrainCfg.undergroundBlock = world::kBlockDirt;   // 地下暂时全填泥土
+    // 分层由 terrain::Config 的四个字段决定（chunkgen.h 按它们填）：
+    //   顶层草方块 → 3 层泥土 → 石头 → 底层基岩。
+    // 这里全部用默认值，显式写出来只是为了让「改分层要改哪里」一眼可见。
+    terrainCfg.surfaceBlock     = world::kBlockDirt;      // 草脚下那一层
+    terrainCfg.dirtDepth        = 3;                      // 泥土层厚度
+    terrainCfg.undergroundBlock = world::kBlockStone;     // 泥土层以下全石头
+    terrainCfg.baseBlock        = world::kBlockBedrock;   // y=0 基岩
 
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
@@ -790,7 +865,37 @@ int main(int argc, char** argv) {
         // 地形基线从 0 提到 64 后，旧的固定 y=6 会埋在地底，只能拍到天空。
         game::PlayerInput idle;
         const int capH = terrain::heightAt(0, 0, terrainCfg);
-        if (captureSide) {
+        if (showcaseMode) {
+            // 方块展示：在相机前方摆一排全部方块，每种一格，间隔一格空隙。
+            //
+            // 为什么要摆成台阶而不是一排平放：只放一格高的方块，侧壁只有
+            // 一格高，贴图细节看不出来，而且不同方块之间容易混。
+            // 摆成 2 格高 + 阶梯，既能看到侧面也能看到顶面。
+            //
+            // 位置：相机在 (0, capH+6, 10) 朝 -Z 看，所以方块摆在 z=0 附近、
+            // 沿 X 轴排开，每格间隔 2（留一格空隙免得粘成一堵墙）。
+            const int n = world::kBlockTypeCount - 1;    // 不含空气
+            const int baseY = capH;                       // 摆在地表高度
+            const int span = n * 2;
+            const int startX = -(span / 2);
+            for (int i = 0; i < n; ++i) {
+                const uint8_t id = (uint8_t)(i + 1);
+                const int x = startX + i * 2;
+                // 2 格高，z 方向 2 格深（做成 1x2x2 的小柱子，看得出侧面和顶面）
+                for (int dy = 0; dy < 2; ++dy) {
+                    for (int dz = 0; dz < 2; ++dz) {
+                        gameWorld.setBlockAt(x, baseY + dy, -2 + dz, id);
+                    }
+                }
+            }
+            std::printf("[showcase] 摆放 %d 种方块，范围 x=[%d,%d] y=[%d,%d]\n",
+                        n, startX, startX + span, baseY, baseY + 1);
+
+            // 相机退后一点，保证整排都在视野内
+            const float camZ = (float)span * 0.62f + 10.0f;
+            player.setPose(true, 0.0f, true, (float)(baseY + 4), true, camZ);
+            player.setLook(true, 0.0f, true, -12.0f, false, 0.0f);
+        } else if (captureSide) {
             // 侧面视角：站在加载范围之外往地形看，验证「地下是实心的」。
             // 距离要超出加载半径（R*16 格），否则相机埋在方块里；
             // 高度取地表基线，平视能同时看到地表和山体剖面。

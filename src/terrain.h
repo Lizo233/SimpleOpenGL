@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "blocktable.h"
 #include "noise.h"
 
 namespace terrain {
@@ -39,9 +40,19 @@ struct Config {
     // 山峰处 h 高、填得厚，洼地处 h 低、填得薄，最低到 kBedrockY 为止。
     int bedrockY = 0;
 
-    // 地下材质。当前只有草/泥土两种方块，地下统一用泥土。
-    // 将来加石头、矿物、矿洞时，替换 generateColumn 里的这个选择即可。
-    uint8_t undergroundBlock = 2;   // kBlockDirt
+    // 地下材质。原来只有草/泥土两种方块时统一用泥土，
+    // 现在拆成了「泥土层 + 石头层」，这两个字段保留给需要覆盖默认分层的场景
+    // （比如以后做恶地/沙滩生物群系，整列换成别的材质）。
+    // 默认值已改成石头：地下 90% 的方块是石头，泥土只是地表薄薄一层。
+    uint8_t undergroundBlock = world::kBlockStone;
+    uint8_t surfaceBlock     = world::kBlockDirt;      // 草方块脚下那一层
+    uint8_t baseBlock        = world::kBlockBedrock;
+
+    // 草方块脚下的泥土厚度。MC 是「随机 3~4 层」，这里取 3 层固定值：
+    // 随机值会让「同一种地形」在存档里看起来每次不一样，
+    // 而地形生成必须是纯函数（同样的种子永远同样的结果），
+    // 3 层足以在剖面上看出分层，也不至于挖两下就露石。
+    int dirtDepth = 3;
 
     // fBm 参数。改 octaves / gain 后必须重测 noise::kFbmPeak4，
     // 否则归一化失真、实际起伏不等于 amplitude。

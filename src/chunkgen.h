@@ -50,9 +50,34 @@ inline void generateChunkTerrain(Chunk& chunk, const terrain::Config& cfg) {
 
             for (int ly = ly0; ly < ly1; ++ly) {
                 const int wy = baseY + ly;
-                // 最顶层是草，其余是地下材质（当前为泥土）
-                chunk.set(lx, ly, lz,
-                          (wy == hi - 1) ? kBlockGrass : cfg.undergroundBlock);
+
+                // 分层（由上到下）：
+                //   hi-1            草方块（地表，永远是实心列的最顶层）
+                //   hi-2 ~ hi-1-d   泥土（d = cfg.dirtDepth）
+                //   bedrockY        基岩（最底一层，挖不动）
+                //   其余            石头
+                //
+                // 用 wy 而不是 ly 判断，是为了让分层跟着「世界高度」走：
+                // 相邻 chunk 的边缘列只有用同一个世界坐标才接得上，
+                // 否则 chunk 边界会出现土层错位的横线。
+                //
+                // 两条容易写错的地方，都是实测出来的：
+                //  1. 泥土的边界必须是 >= 而不是 >。泥土占 hi-2 .. hi-1-d 共 d 层；
+                //     写成 > 只覆盖 hi-2 .. hi-1-d+1，正好少一层
+                //     （配置 d=3 实际只有 2 层泥土）。
+                //  2. 基岩必须第一个判。低洼处 hi 可能低到 hi-1-d <= bedrockY，
+                //     泥土的条件会先把基岩层吃掉，y=0 就变成泥土了。
+                uint8_t id;
+                if (wy <= cfg.bedrockY) {
+                    id = cfg.baseBlock;
+                } else if (wy == hi - 1) {
+                    id = kBlockGrass;
+                } else if (wy >= hi - 1 - cfg.dirtDepth) {
+                    id = cfg.surfaceBlock;
+                } else {
+                    id = cfg.undergroundBlock;
+                }
+                chunk.set(lx, ly, lz, id);
             }
         }
     }

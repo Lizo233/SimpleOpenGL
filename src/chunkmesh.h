@@ -66,23 +66,11 @@ struct NeighborFaces {
     }
 };
 
-// 贴图层索引，与 main.cpp 里加载贴图的顺序必须一致
-inline constexpr int kLayerGrassTop    = 0;
-inline constexpr int kLayerGrassSide   = 1;
-inline constexpr int kLayerGrassBottom = 2;
-inline constexpr int kLayerCount       = 3;
-
-// 每个方块面用哪个 layer
-inline int layerForFace(uint8_t blockId, int faceIndex) {
-    // 目前只有草方块一种实心方块；faceIndex: 0=+Y 1=-Y 2=+X 3=-X 4=+Z 5=-Z
-    if (blockId == kBlockGrass) {
-        if (faceIndex == 0) return kLayerGrassTop;
-        if (faceIndex == 1) return kLayerGrassBottom;
-        return kLayerGrassSide;
-    }
-    // 泥土及其它：六面都用底面贴图（纯泥土）
-    return kLayerGrassBottom;
-}
+// 贴图层索引与「方块 → 六面纹理」映射表都搬到了 blocktable.h。
+// 原来这里写着 `if (blockId == kBlockGrass) {...} return kLayerGrassBottom;`，
+// 加一种方块就得改函数体，而且非草方块六面全部回落成泥土
+// （cobblestone.png 因此在 assets 里躺了一个多月没被用上）。
+// 现在 layerForFace 直接来自 blocktable.h，本文件不再持有映射规则。
 
 // ---------------- 顶点生成 ----------------
 // 顶点坐标用「世界坐标」，所有 chunk 共用一个 model 矩阵（单位矩阵）。

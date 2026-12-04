@@ -11,6 +11,8 @@
 #include <atomic>
 #include <cstdint>
 
+#include "blocktable.h"
+
 namespace world {
 
 // ---------------- 常量 ----------------
@@ -18,10 +20,9 @@ inline constexpr int kChunkSize   = 16;
 inline constexpr int kChunkVolume = kChunkSize * kChunkSize * kChunkSize;   // 4096
 inline constexpr int kChunkMask   = kChunkSize - 1;                         // 15
 
-// 方块 ID
-inline constexpr uint8_t kBlockAir   = 0;
-inline constexpr uint8_t kBlockGrass = 1;
-inline constexpr uint8_t kBlockDirt  = 2;
+// 方块 ID 与「方块 → 六面纹理」映射表都在 blocktable.h。
+// 放在 chunk.h 里是因为 ID 不属于「Chunk 这个数据结构」，而属于
+// 「世界上有哪几种方块」这层知识；chunk.h 只是使用者。
 
 // ---------------- 坐标 ----------------
 struct ChunkPos {

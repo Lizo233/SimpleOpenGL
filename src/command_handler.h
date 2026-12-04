@@ -101,6 +101,7 @@ public:
         if (cmd.verb == "movespeed")   return cmdMoveSpeed(raw, id);
         if (cmd.verb == "setblock")    return cmdSetBlock(raw, id);
         if (cmd.verb == "getblock")    return cmdGetBlock(raw, id);
+        if (cmd.verb == "blocks")      return cmdBlocks(id);
         if (cmd.verb == "pick")        return cmdPick(id);
         if (cmd.verb == "dig")         return cmdDig(id);
         if (cmd.verb == "place")       return cmdPlace(raw, id);
@@ -283,7 +284,38 @@ private:
 
         int lx, ly, lz;
         world::localOf((int)wx, (int)wy, (int)wz, lx, ly, lz);
-        const uint8_t newId = (uint8_t)(hasId ? (int)bid : 0);
+
+        // 支持两种写法：
+        //   setblock x=0 y=70 z=0 block=3        （数字 ID，脚本/自检用）
+        //   setblock x=0 y=70 z=0 block=stone    （名字，人手动敲用）
+        //
+        // 为什么不能只留数字：现在有 16 种方块，靠背 ID 不现实；
+        // 也不能只留名字：自检和批量脚本里按 ID 循环最方便。
+        // 名字解析失败必须报错而不是静默当空气——否则「敲错一个字母」
+        // 的表现是「方块凭空消失」，比报错难查得多。
+        uint8_t newId = 0;
+        if (hasId) {
+            newId = (uint8_t)(int)bid;
+        } else {
+            std::string blockName;
+            if (jsonFindString(raw, "block", blockName)) {
+                newId = world::blockIdFromName(blockName.c_str());
+                if (newId == world::kBlockAir && blockName != "air") {
+                    return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                           ",\"error\":\"unknown block name\",\"name\":\"" +
+                           blockName + "\"}";
+                }
+            }
+        }
+
+        // 越界 ID 直接拒绝：写进去会变成渲染查表时的空气，
+        // 症状是「setblock 成功了但方块没出现」，很难联想到是 ID 越界。
+        if (newId >= world::kBlockTypeCount) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"block id out of range\",\"max\":" +
+                   std::to_string(world::kBlockTypeCount - 1) + "}";
+        }
+
         // 先读旧值：必须在写入前读，否则读到的就是新值
         const uint8_t oldId = world_.blockAt((int)wx, (int)wy, (int)wz);
 
@@ -292,13 +324,15 @@ private:
         const uint32_t ver = chunk ? chunk->version.load() : 0;
         const bool dirty = chunk ? chunk->dirty.load() : false;
 
-        char res[448];
+        char res[640];
         std::snprintf(res, sizeof(res),
                       "{\"ok\":true,\"id\":%lld,\"chunk\":[%d,%d,%d],"
                       "\"local\":[%d,%d,%d],\"old\":%d,\"new\":%d,"
+                      "\"oldName\":\"%s\",\"newName\":\"%s\","
                       "\"newChunk\":%s,\"version\":%u,\"dirty\":%s}",
                       id, cp.x, cp.y, cp.z, lx, ly, lz,
                       (int)oldId, (int)newId,
+                      world::blockName(oldId), world::blockName(newId),
                       created ? "true" : "false", ver,
                       dirty ? "true" : "false");
         return res;
@@ -320,16 +354,34 @@ private:
         // chunk 不存在视为空气
         const int block = chunk ? (int)chunk->get(lx, ly, lz) : 0;
 
-        char res[256];
+        char res[320];
         std::snprintf(res, sizeof(res),
                       "{\"ok\":true,\"id\":%lld,\"chunk\":[%d,%d,%d],"
-                      "\"local\":[%d,%d,%d],\"block\":%d}",
-                      id, cp.x, cp.y, cp.z, lx, ly, lz, block);
+                      "\"local\":[%d,%d,%d],\"block\":%d,\"name\":\"%s\"}",
+                      id, cp.x, cp.y, cp.z, lx, ly, lz, block,
+                      world::blockName((uint8_t)block));
         return res;
     }
 
-    // ---------------- pick：准星指向的方块 ----------------
-    // 逻辑全在 Player::pick()，这里只做协议转换。
+    // ---------------- blocks：列出所有方块类型 ----------------
+    // 给人和脚本用：不背 ID 也能知道该 place 什么名字。
+    std::string cmdBlocks(long long id) {
+        std::string s = "{\"ok\":true,\"id\":" + std::to_string(id) +
+                        ",\"count\":" + std::to_string(world::kBlockTypeCount) +
+                        ",\"blocks\":[";
+        for (int i = 0; i < world::kBlockTypeCount; ++i) {
+            if (i) s += ',';
+            s += "{\"id\":";
+            s += std::to_string(i);
+            s += ",\"name\":\"";
+            s += world::kBlockDefs[i].name;
+            s += "\"}";
+        }
+        s += "]}";
+        return s;
+    }
+
+    // ---------------- pick：准星指向的方块 ----------------    // 逻辑全在 Player::pick()，这里只做协议转换。
     std::string cmdPick(long long id) {
         const world::RayHit hit = player_.pick(world_);
         const glm::vec3 eye = player_.eyePos();

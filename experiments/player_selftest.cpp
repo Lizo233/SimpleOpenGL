@@ -514,7 +514,12 @@ static void testPlaceHonorsBlockId() {
         game::PlayerInput look; look.lookDy = 166.0f;
         p.update(look, 0.0f, w);
 
+        // 自己造一个空槽，不依赖 Hotbar 的默认内容。
+        // 原来这里写死 h.select(4) 并假设「第 5 格为空」——默认内容一变
+        // （2026-12-04 物品栏从 2 格改成 9 格全满）这个测试就假失败了。
+        // 测的是「空槽的行为」，就该自己把槽设空，而不是借用默认值。
         game::Hotbar h;
+        h.slots[4] = world::kBlockAir;
         h.select(4);
         check(h.currentEmpty(), "第 5 格为空，调用方应跳过放置");
 
