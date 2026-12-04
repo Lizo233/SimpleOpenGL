@@ -317,6 +317,25 @@ public:
         width_ = width;
         height_ = height;
 
+        // 尺寸同步：GLFW 的线程约束里 glfwGetFramebufferSize 明确标注
+        // 「must only be called from the main thread」，渲染线程不能自己查。
+        // 改为主线程把尺寸写进原子量，渲染线程只读。
+        //
+        // 先用传入的 width/height 兜底 —— 但那是窗口尺寸不是 framebuffer 尺寸，
+        // HiDPI 下两者不同，所以紧接着用真正查到的值覆盖一次。
+        fbW_.store(width, std::memory_order_relaxed);
+        fbH_.store(height, std::memory_order_relaxed);
+        {
+            int fw = 0, fh = 0;
+            glfwGetFramebufferSize(window, &fw, &fh);
+            if (fw > 0 && fh > 0) {
+                fbW_.store(fw, std::memory_order_relaxed);
+                fbH_.store(fh, std::memory_order_relaxed);
+            }
+            // 回调本身只能主线程执行，挂在这里正合适
+            glfwSetFramebufferSizeCallback(window, &Renderer::onFramebufferSize);
+        }
+
         running_.store(true);
         thread_ = std::thread(&Renderer::threadMain, this);
 
@@ -638,9 +657,10 @@ private:
             spinAngle = (float)ang;
         }
 
-        // 窗口尺寸可能变化，按当前 framebuffer 尺寸更新视口与投影
-        int fbw = 0, fbh = 0;
-        glfwGetFramebufferSize(window_, &fbw, &fbh);
+        // 窗口尺寸可能变化。尺寸由主线程维护在原子量里（见 start()），
+        // 这里只读，不调 glfwGetFramebufferSize —— 那函数只能主线程调。
+        int fbw = fbW_.load(std::memory_order_relaxed);
+        int fbh = fbH_.load(std::memory_order_relaxed);
         if (fbw > 0 && fbh > 0) {
             glViewport(0, 0, fbw, fbh);
         } else {
@@ -1089,6 +1109,18 @@ public:
     void setFpsCap(double cap) { if (cap > 1.0) fpsCap_ = cap; }
 
 private:
+    // 主线程：窗口 framebuffer 尺寸变化回调。
+    // GLFW 规定它只能在主线程执行，所以在这里更新原子量是安全的；
+    // 渲染线程下一帧就能读到新值。
+    static void onFramebufferSize(GLFWwindow* w, int width, int height) {
+        auto* self = static_cast<Renderer*>(glfwGetWindowUserPointer(w));
+        if (!self) return;
+        if (width > 0 && height > 0) {
+            self->fbW_.store(width, std::memory_order_relaxed);
+            self->fbH_.store(height, std::memory_order_relaxed);
+        }
+    }
+
     GLFWwindow* window_ = nullptr;
     // 60 fps 约 16.7ms/帧，120 fps 约 8.33ms/帧。原先定 240 fps（4.17ms），
     // 对这台机器意味着一整帧的预算只有 4ms——主循环任何一次 5ms 的抖动
@@ -1097,6 +1129,11 @@ private:
     double fpsCap_ = 120.0;
     int width_ = 0;
     int height_ = 0;
+
+    // 主线程写入、渲染线程读取的 framebuffer 尺寸。
+    // 分离出来是因为 glfwGetFramebufferSize 只能主线程调（GLFW 3.4 文档）。
+    std::atomic<int> fbW_{0};
+    std::atomic<int> fbH_{0};
 
     std::thread thread_;
     std::atomic<bool> running_{false};
