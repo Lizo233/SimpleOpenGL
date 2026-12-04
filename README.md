@@ -9,6 +9,7 @@
 |---|---|
 | [docs/controls.md](docs/controls.md) | **键鼠操作说明** —— 所有按键、鼠标、模式切换、手感参数 |
 | [docs/gctl-reference.md](docs/gctl-reference.md) | **gctl 控制通道参考** —— Agent 用的全部命令与协议 |
+| [docs/perf-notes.md](docs/perf-notes.md) | **卡顿排查笔记** —— CPU 频率、量化陷阱、GLFW 线程约束、可复用探针 |
 
 > `gctl` = `g`（game）+ `ctl`（control），即「游戏控制」。
 > 用 `ctl` 而非 `gc` 是为避开 garbage collection 的常见缩写；
