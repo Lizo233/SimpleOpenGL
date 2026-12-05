@@ -226,10 +226,19 @@ gctl input key=SPACE action=tap    # 短按（一帧后自动抬起）
 gctl input mdx=50 mdy=0            # 鼠标增量
 ```
 
-**可用键名**：`W` `A` `S` `D` `SPACE` `SHIFT` `CTRL`（也接受 `FORWARD` `BACK`
-`LEFT` `RIGHT` `UP` `DOWN` `FAST` 别名）。
+**两类键名**：
 
-> 虚拟按键写进**与真实键盘相同的输入状态**，所以 Agent 测到的移动逻辑和真机完全一致。
+1. **持续键**（`W` `A` `S` `D` `SPACE` `SHIFT` `CTRL`；别名 `FORWARD` `BACK`
+   `LEFT` `RIGHT` `UP` `DOWN` `FAST`）——用 `press`/`release` 改变按住状态，
+   `tap` 按一帧后自动抬起。写进与真实键盘相同的输入状态。
+2. **按下沿键**——`F`（飞行）`G`（HUD）`M`（静音）`TAB`（捕获）`ESC`（菜单）
+   `UP/DOWN/LEFT/RIGHT`（菜单导航）`ENTER` `BACKSPACE` `MINUS`/`EQUAL`（速度）
+   `0`（恢复速度）`1`–`9`（选物品栏）`N/C/R/D`（世界管理快捷键）。
+   只认 `tap`，走的是**与真机按键完全相同的 `applyKeyPress` 路径**——
+   所以模拟按键能真正验证按键绑定，而不是绕过它。
+
+> 未知键返回 `{"ok":false,"error":"unknown_key","key":"..."}`。
+> 大小写不敏感：`f`、`F` 等价。
 
 #### `mouse` — 鼠标增量的简写
 

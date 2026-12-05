@@ -41,6 +41,7 @@ public:
         glfwSetWindowUserPointer(window, this);
 
         glfwSetKeyCallback(window, &Controller::onKey);
+        glfwSetCharCallback(window, &Controller::onChar);
         glfwSetCursorPosCallback(window, &Controller::onCursor);
         glfwSetMouseButtonCallback(window, &Controller::onMouseButton);
         glfwSetWindowFocusCallback(window, &Controller::onFocus);
@@ -170,49 +171,141 @@ public:
     void clearQuit() { quitRequested_ = false; }
 
 private:
+    // 把 GLFW 键码映射到按键名（大写）。gctl 注入与真机按键共用这套映射。
+    static const char* keyName(int key) {
+        switch (key) {
+        case GLFW_KEY_SPACE:    return "SPACE";
+        case GLFW_KEY_TAB:      return "TAB";
+        case GLFW_KEY_ENTER:    case GLFW_KEY_KP_ENTER: return "ENTER";
+        case GLFW_KEY_ESCAPE:   return "ESC";
+        case GLFW_KEY_BACKSPACE:return "BACKSPACE";
+        case GLFW_KEY_UP:       return "UP";
+        case GLFW_KEY_DOWN:     return "DOWN";
+        case GLFW_KEY_LEFT:     return "LEFT";
+        case GLFW_KEY_RIGHT:    return "RIGHT";
+        case GLFW_KEY_MINUS:    case GLFW_KEY_KP_SUBTRACT: return "MINUS";
+        case GLFW_KEY_EQUAL:    case GLFW_KEY_KP_ADD:      return "EQUAL";
+        case GLFW_KEY_0:        case GLFW_KEY_KP_0:        return "0";
+        case GLFW_KEY_F:        return "F";
+        case GLFW_KEY_G:        return "G";
+        case GLFW_KEY_M:        return "M";
+        case GLFW_KEY_N:        return "N";
+        case GLFW_KEY_C:        return "C";
+        case GLFW_KEY_R:        return "R";
+        case GLFW_KEY_D:        return "D";
+        case GLFW_KEY_W:        return "W";
+        case GLFW_KEY_A:        return "A";
+        case GLFW_KEY_S:        return "S";
+        default:
+            if (key >= GLFW_KEY_1 && key <= GLFW_KEY_9) {
+                // 数字键连续，用静态缓冲拼出 "1".."9"
+                static thread_local char buf[2];
+                buf[0] = (char)('1' + (key - GLFW_KEY_1));
+                buf[1] = 0;
+                return buf;
+            }
+            return nullptr;
+        }
+    }
+
+    // 按键按下时的动作。真机 onKey 与 gctl 注入都调它，
+    // 保证「按键绑定」这件事只有一份实现——模拟按键能真正验证绑定。
+    void applyKeyPress(const char* name) {
+        if (!name) return;
+        const std::string k = [&]{
+            std::string s = name;
+            for (char& c : s) c = (char)std::toupper((unsigned char)c);
+            return s;
+        }();
+
+        if (k == "TAB") {
+            toggleCapture();
+        } else if (k == "F") {
+            flyToggle_ = true;
+        } else if (k == "SPACE") {
+            jumpRequest_ = true;
+        } else if (k == "MINUS") {
+            speedDelta_ = -1;
+        } else if (k == "EQUAL") {
+            speedDelta_ = +1;
+        } else if (k == "0") {
+            speedReset_ = true;
+        } else if (k == "G") {
+            hudToggle_ = true;
+        } else if (k == "M") {
+            muteToggle_ = true;
+        } else if (k.size() == 1 && k[0] >= '1' && k[0] <= '9') {
+            hotbarSelect_ = k[0] - '1';
+        } else if (k == "ESC") {
+            ++menuToggle_;
+            setCapture(false);
+        } else if (k == "UP") {
+            ++menuUp_;
+        } else if (k == "DOWN") {
+            ++menuDown_;
+        } else if (k == "LEFT") {
+            ++menuLeft_;
+        } else if (k == "RIGHT") {
+            ++menuRight_;
+        } else if (k == "ENTER") {
+            ++menuConfirm_;
+        } else if (k == "BACKSPACE" && textInput_) {
+            backspaceText();
+        } else if ((k == "N" || k == "C" || k == "R" || k == "D") && !textInput_) {
+            // 世界管理快捷键（新建/复制/重命名/删除）。
+            // 输入名字时不收：那时 N/C/R/D 是名字的字符。
+            menuChars_.push_back(k[0]);
+        }
+        // W/A/S/D/SHIFT/CTRL 走虚拟键状态，不是按下沿：
+        // 真机由 onKey 之外的轮询处理，gctl 用 setVirtualKey 驱动。
+    }
+
+    // 供 gctl 注入按键：走与真机完全相同的应用路径
+    bool injectKeyImpl(const std::string& name) {
+        // 先查是不是虚拟键（W/A/S/D/SPACE/SHIFT/CTRL）
+        // 这些没有「按下沿」，注入 press/release 才是有意义的
+        const std::string up = [&]{
+            std::string s = name;
+            for (char& c : s) c = (char)std::toupper((unsigned char)c);
+            return s;
+        }();
+        if (up == "SHIFT" || up == "CTRL" || up == "CONTROL" || up == "FAST") {
+            setVirtualKey(up, true);
+            return true;
+        }
+        const char* known = keyNameFromString(up);
+        if (!known) return false;
+        applyKeyPress(known);
+        return true;
+    }
+
+    // 把字符串键名转成规范名（复用 keyName 的映射表，
+    // 用一个假 GLFW 键码反查太绕，这里直接列字符串）
+    static const char* keyNameFromString(const std::string& s) {
+        static const char* kNames[] = {
+            "SPACE","TAB","ENTER","ESC","BACKSPACE","UP","DOWN","LEFT","RIGHT",
+            "MINUS","EQUAL","0","F","G","M","N","C","R","D","W","A","S",
+            "1","2","3","4","5","6","7","8","9",
+        };
+        for (const char* n : kNames) if (s == n) return n;
+        return nullptr;
+    }
+
     static void onKey(GLFWwindow* w, int key, int, int action, int) {
         auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
         if (!self) return;
-
         if (action == GLFW_PRESS) {
-            if (key == GLFW_KEY_TAB) {
-                self->toggleCapture();
-            } else if (key == GLFW_KEY_F) {
-                self->flyToggle_ = true;      // 主循环取走并切换飞行模式
-            } else if (key == GLFW_KEY_SPACE) {
-                self->jumpRequest_ = true;    // 按下沿触发一次跳跃
-            } else if (key == GLFW_KEY_MINUS || key == GLFW_KEY_KP_SUBTRACT) {
-                self->speedDelta_ = -1;       // 速度 ×0.5
-            } else if (key == GLFW_KEY_EQUAL || key == GLFW_KEY_KP_ADD) {
-                self->speedDelta_ = +1;       // 速度 ×2
-            } else if (key == GLFW_KEY_0 || key == GLFW_KEY_KP_0) {
-                self->speedReset_ = true;     // 恢复默认速度
-            } else if (key == GLFW_KEY_G) {
-                self->hudToggle_ = true;      // 显示 / 隐藏 HUD
-            } else if (key == GLFW_KEY_M) {
-                self->muteToggle_ = true;     // 静音开关
-            } else if (key >= GLFW_KEY_1 && key <= GLFW_KEY_9) {
-                // 数字键 1-9 -> 选中物品栏对应格。
-                // GLFW_KEY_1..GLFW_KEY_9 是连续的值，所以键值减基址就是索引。
-                self->hotbarSelect_ = key - GLFW_KEY_1;
-            } else if (key == GLFW_KEY_ESCAPE) {
-                // ESC 改为打开/关闭菜单，不再直接退出。
-                // 菜单是模态的：打开时释放鼠标、屏蔽所有游戏输入，
-                // 关掉菜单后再重新捕获鼠标。
-                ++self->menuToggle_;
-                self->setCapture(false);
-            } else if (key == GLFW_KEY_UP) {
-                ++self->menuUp_;         // 菜单里上移
-            } else if (key == GLFW_KEY_DOWN) {
-                ++self->menuDown_;       // 菜单里下移
-            } else if (key == GLFW_KEY_LEFT) {
-                ++self->menuLeft_;       // 设置项减
-            } else if (key == GLFW_KEY_RIGHT) {
-                ++self->menuRight_;      // 设置项加
-            } else if (key == GLFW_KEY_ENTER || key == GLFW_KEY_KP_ENTER) {
-                ++self->menuConfirm_;    // 执行当前项
-            }
+            self->applyKeyPress(keyName(key));
         }
+    }
+
+    // GLFW 字符回调：只在文本输入态收字符。
+    // 必须单独注册 char 回调——key 回调给的是键码，
+    // 无法正确处理 Shift、大小写与中文输入法。
+    static void onChar(GLFWwindow* w, unsigned int codepoint) {
+        auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
+        if (!self) return;
+        self->appendTextChar(codepoint);
     }
 
     static void onCursor(GLFWwindow* w, double x, double y) {
@@ -365,6 +458,85 @@ public:
         }
     };
 
+    // ---------------- 文本输入（新建 / 重命名世界） ----------------
+    // 用 GLFW 的 char 回调而不是 key 回调：char 给出的就是最终字符，
+    // 自动处理了大小写、Shift、输入法与键盘布局。key 回调只能给键码，
+    // 要自己拼 ASCII、中文输入法下完全没辙。
+    //
+    // 只有 setTextInput(true) 期间字符才进缓冲；平时玩家正常游玩时
+    // 打字不会污染这个缓冲。
+    void setTextInput(bool on) {
+        textInput_ = on;
+        if (on) textBuf_.clear();
+    }
+    bool textInputActive() const { return textInput_; }
+
+    // 取走本帧输入的字符串，并清空缓冲
+    std::string takeText() {
+        std::string s = textBuf_;
+        textBuf_.clear();
+        return s;
+    }
+    // 只看当前输入，不清空（菜单每帧要把输入框画出来）
+    const std::string& text() const { return textBuf_; }
+
+    // 由主循环在「正在输入」时调用：把字符追加进缓冲。
+    // 长度上限 64，与 game::validWorldName 一致。
+    void appendTextChar(unsigned int codepoint) {
+        if (!textInput_) return;
+        // 只要可打印 ASCII 与 UTF-8 多字节（游戏世界名允许中文）。
+        // 控制字符（< 0x20）与 DEL 不收。
+        if (codepoint < 0x20 || codepoint == 0x7f) return;
+        if (textBuf_.size() >= 64) return;
+
+        if (codepoint < 0x80) {
+            textBuf_.push_back((char)codepoint);
+        } else if (codepoint < 0x800) {
+            textBuf_.push_back((char)(0xC0 | (codepoint >> 6)));
+            textBuf_.push_back((char)(0x80 | (codepoint & 0x3F)));
+        } else if (codepoint < 0x10000) {
+            textBuf_.push_back((char)(0xE0 | (codepoint >> 12)));
+            textBuf_.push_back((char)(0x80 | ((codepoint >> 6) & 0x3F)));
+            textBuf_.push_back((char)(0x80 | (codepoint & 0x3F)));
+        } else {
+            textBuf_.push_back((char)(0xF0 | (codepoint >> 18)));
+            textBuf_.push_back((char)(0x80 | ((codepoint >> 12) & 0x3F)));
+            textBuf_.push_back((char)(0x80 | ((codepoint >> 6) & 0x3F)));
+            textBuf_.push_back((char)(0x80 | (codepoint & 0x3F)));
+        }
+    }
+    void backspaceText() {
+        if (!textInput_ || textBuf_.empty()) return;
+        // 按 UTF-8 字符退格，而不是按字节：中文一个字占 3 字节，
+        // 退一格要退掉全部 3 字节，否则会留下残缺字节。
+        size_t n = textBuf_.size() - 1;
+        while (n > 0 && ((unsigned char)textBuf_[n] & 0xC0) == 0x80) --n;
+        textBuf_.resize(n);
+    }
+
+    // gctl 注入按键的公开入口（内部走 applyKeyPress，与真机同一路径）
+    bool injectKey(const std::string& name) { return injectKeyImpl(name); }
+
+    // 取走一个世界管理快捷键；没有时返回 0。
+    // 供选档循环消费 N/C/R/D。
+    char takeMenuChar() {
+        if (menuChars_.empty()) return 0;
+        const char c = menuChars_.front();
+        menuChars_.erase(menuChars_.begin());
+        return c;
+    }
+    void requestMenuChar(char c) {
+        // 文本输入态下不收快捷键（那时 N/C/R/D 是名字的字符）
+        if (textInput_) return;
+        menuChars_.push_back(c);
+    }
+    // 直接设置输入框内容（gctl menu key=text value=... 用）
+    void setText(const std::string& s) {
+        if (!textInput_) return;
+        textBuf_ = s;
+        if (textBuf_.size() > 64) textBuf_.resize(64);
+    }
+
     /// 由主循环设置：菜单是否打开。
     /// 唯一作用是拦住「未捕获时点左键自动重新捕获」，
     /// 否则菜单里一点鼠标光标就被抓走了。
@@ -471,6 +643,13 @@ private:
     int menuLeft_    = 0;
     int menuRight_   = 0;
     int menuConfirm_ = 0;
+
+    // 文本输入态：新建 / 重命名世界时为 true
+    bool textInput_ = false;
+    std::string textBuf_;
+    // 世界管理快捷键队列（N/C/R/D）。用队列而不是 bool：
+    // 同一帧按多个键不该被折叠。
+    std::vector<char> menuChars_;
 
     // 菜单是否打开。只影响「点击画面自动重新捕获」这一条：
     // 菜单开着时点左键不应该把鼠标捕获走。

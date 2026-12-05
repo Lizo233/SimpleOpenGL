@@ -221,19 +221,52 @@ private:
     std::string cmdInput(const std::string& raw, long long id) {
         std::string key, action;
         jsonFindString(raw, "key", key);
+        // CLI 的 kvToJson 把纯数字按 JSON 数字序列化（key=3 -> "key":3），
+        // 而这里按字符串读会得到空值，于是数字键 0-9 静默失效。
+        // 兼容：字符串为空时回退读数字，整数 0-9 还原成单字符键名。
+        if (key.empty()) {
+            double kn = 0;
+            if (jsonFindNumber(raw, "key", kn) && kn >= 0 && kn <= 9 &&
+                std::floor(kn) == kn) {
+                key = std::string(1, (char)('0' + (int)kn));
+            }
+        }
         if (!jsonFindString(raw, "action", action)) action = "tap";
 
         bool ok = true;
         std::string detail;
         if (!key.empty()) {
-            if (action == "press") {
-                ok = input_.setVirtualKey(key, true);
-            } else if (action == "release") {
-                ok = input_.setVirtualKey(key, false);
+            // 虚拟移动键（W/A/S/D/SPACE/SHIFT/CTRL）保持原来的 press/release 语义；
+            // 其余键（F/G/M/TAB/ESC/方向键/回车/数字键等）走 injectKey，
+            // 和真机按键走同一条 applyKeyPress 路径——这样模拟按键能真正验证
+            // 按键绑定，而不是像以前那样 ok:false 直接失败。
+            const std::string up = [&]{
+                std::string s = key;
+                for (char& c : s) c = (char)std::toupper((unsigned char)c);
+                return s;
+            }();
+            const bool isVirtual = (up == "W" || up == "A" || up == "S" || up == "D" ||
+                                    up == "SPACE" || up == "SHIFT" || up == "CTRL" ||
+                                    up == "CONTROL" || up == "FAST" ||
+                                    up == "FORWARD" || up == "BACK" ||
+                                    up == "LEFT" || up == "RIGHT" ||
+                                    up == "UP" || up == "DOWN");
+            if (isVirtual) {
+                if (action == "press") {
+                    ok = input_.setVirtualKey(key, true);
+                } else if (action == "release") {
+                    ok = input_.setVirtualKey(key, false);
+                } else {
+                    ok = input_.setVirtualKey(key, true);
+                    tapReleasePending_ = true;
+                }
             } else {
-                // tap：按下，由主循环下一帧自动抬起
-                ok = input_.setVirtualKey(key, true);
-                tapReleasePending_ = true;
+                // 功能键：只认 tap（按下沿）。press/release 对按下沿无意义。
+                ok = input_.injectKey(up);
+                if (!ok) {
+                    return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                           ",\"error\":\"unknown_key\",\"key\":\"" + key + "\"}";
+                }
             }
             detail = "\"key\":\"" + key + "\",\"action\":\"" + action + "\"";
         }
@@ -554,6 +587,27 @@ private:
             } else if (key == "enter") {
                 input_.requestMenuConfirm();
                 canon = "enter";
+            } else if (key.size() == 1 && (key[0] == 'n' || key[0] == 'N' ||
+                       key[0] == 'c' || key[0] == 'C' ||
+                       key[0] == 'r' || key[0] == 'R' ||
+                       key[0] == 'd' || key[0] == 'D')) {
+                // 世界管理快捷键：注入到 menuChars_ 队列
+                for (int j = 0; j < count; ++j) {
+                    input_.requestMenuChar((char)std::toupper((unsigned char)key[0]));
+                }
+                canon = "char";
+                break;   // count 已在循环里处理，别再叠加
+            } else if (key == "text") {
+                // 直接设置输入框内容（跳过逐字符 char 回调），
+                // 供自动化一步到位填世界名
+                std::string value;
+                jsonFindString(raw, "value", value);
+                input_.setText(value);
+                canon = "text";
+                break;
+            } else if (key == "backspace") {
+                input_.backspaceText();
+                canon = "backspace";
             } else {
                 return "{\"ok\":false,\"id\":" + std::to_string(id) +
                        ",\"error\":\"unknown_key\",\"key\":\"" + key + "\"}";

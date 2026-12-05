@@ -670,79 +670,308 @@ int main(int argc, char** argv) {
     loader.setConfig(renderCfg);
     renderer.setRenderConfig(renderCfg);
 
-    // ---------------- 启动时选存档 ----------------
-    // 只在「有多个存档且用户没显式指定 --world」时才拦一道。
-    // 条件是：
-    //   useStorage（不是 --nostore / --capture）
-    //   worldDbPath 为空（没显式 --world）
-    //   找到的 .db 不少于 2 个（1 个就直接进，0 个就新建）
-    // 这样日常开发和自检路径完全不受影响。
+    // ---------------- 控制通道 ----------------
+    // 必须在这里启动，不能等到主循环前：选档界面也是可交互界面，
+    // 验收脚本要用 gctl 驱动它（N/C/R/D、输入名字、二次确认）。
+    // 放晚了的实测后果：选档阶段 gctl 端口根本没监听，PORT_TIMEOUT。
+    gctl::Server ctl;
+    // 选档阶段专用：CommandHandler 还没建（它依赖 world/player），
+    // 所以这里直接解析 menu 命令，注入到 input 层，复用与真机按键相同的路径。
+    // state 命令只回一个「在选档」的最小 JSON，让脚本知道当前阶段。
+    auto dispatchControl = [&]() {
+        if (!controlEnabled) return;
+        gctl::FrameBatch batch = ctl.beginFrame();
+        for (const auto& cmd : batch.commands) {
+            std::string result;
+            if (cmd.verb == "menu") {
+                std::string key;
+                bool ok = game::jsonFindString(cmd.raw, "key", key);
+                double cntV = 1.0;
+                const int count = game::jsonFindNumber(cmd.raw, "count", cntV)
+                                ? (int)(cntV + 0.5) : 1;
+                if (!ok) {
+                    result = "{\"ok\":false,\"error\":\"missing_key\"}";
+                } else {
+                    for (int k = 0; k < count; ++k) {
+                        if (key == "esc")        inputCtl.requestMenuToggle();
+                        else if (key == "up")    inputCtl.requestMenuUp();
+                        else if (key == "down")  inputCtl.requestMenuDown();
+                        else if (key == "enter") inputCtl.requestMenuConfirm();
+                        else if (key.size() == 1 &&
+                                 (key[0] == 'n' || key[0] == 'N' ||
+                                  key[0] == 'c' || key[0] == 'C' ||
+                                  key[0] == 'r' || key[0] == 'R' ||
+                                  key[0] == 'd' || key[0] == 'D')) {
+                            inputCtl.requestMenuChar((char)std::toupper((unsigned char)key[0]));
+                            break;   // count 已在这里处理
+                        } else if (key == "text") {
+                            std::string value;
+                            game::jsonFindString(cmd.raw, "value", value);
+                            inputCtl.setText(value);
+                            break;
+                        } else if (key == "backspace") {
+                            inputCtl.backspaceText();
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    result = ok
+                        ? "{\"ok\":true,\"phase\":\"world_select\"}"
+                        : "{\"ok\":false,\"error\":\"unknown_key\",\"key\":\"" + key + "\"}";
+                }
+            } else if (cmd.verb == "state") {
+                result = "{\"ok\":true,\"phase\":\"world_select\",\"menu\":{\"screen\":\"worlds\"}}";
+            } else {
+                result = "{\"ok\":false,\"error\":\"not_ready\",\"verb\":\"" + cmd.verb + "\"}";
+            }
+            ctl.complete(cmd.id, result);
+        }
+    };
+    if (controlEnabled) {
+        if (!ctl.start(true)) {
+            std::fprintf(stderr, "[gctl] 启动失败，继续无控制通道运行\n");
+        }
+    }
+
+    // ---------------- 存档管理（Minecraft 风格：一个世界一个文件夹） ----------------
+    //
+    // 布局：saves/<世界名>/world.db。旧版本散落在当前目录的 *.db
+    // 先迁移进来（MoveFile，同盘原子，不丢数据）。
+    //
+    // 选档界面常驻（哪怕 0 或 1 个世界），因为它是唯一的新建/删除入口：
+    //   ENTER 进入   N 新建   C 复制   R 重命名   D 删除（回收站 + 二次确认）
+    //   --world <path> 或 --capture 时跳过，保证自检脚本与老用法不受影响。
     {
         const bool wantPicker = useStorage && worldDbPath.empty() && !captureMode;
         if (wantPicker) {
-            const auto found = game::scanWorlds(".");
-            if (found.size() >= 2) {
-                game::MenuState picker;
-                picker.open(game::MenuScreen::WorldSelect);
+            const int migrated = game::migrateLegacy(".");
+            if (migrated > 0) {
+                LOG_INFO << "迁移了 " << migrated << " 个旧存档到 saves/";
+            }
+
+            game::MenuState picker;
+            picker.open(game::MenuScreen::WorldSelect);
+
+            // 世界管理状态机（这里不用 menu.h，因为它只管「设置项」；
+            // 世界管理牵涉文件系统，放在主循环里更清楚）
+            enum class WMode { List, NewName, RenameName, CopyConfirm, DeleteConfirm };
+            WMode wmode = WMode::List;
+            std::string actionTitle;
+            std::string message;
+            int messageFrames = 0;
+            bool textActive = false;
+
+            auto refresh = [&]() {
+                const auto worlds = game::scanWorlds();
                 std::vector<std::string> names;
-                for (const auto& w : found) names.push_back(w.name);
+                for (const auto& w : worlds) names.push_back(w.name);
                 picker.setWorlds(names);
+                return worlds;
+            };
+            auto worlds = refresh();
 
-                LOG_INFO << "找到 " << found.size() << " 个存档，请选择";
+            LOG_INFO << "世界选择：找到 " << worlds.size() << " 个世界";
 
-                // 阻塞式选档循环：此时 gameWorld / storage 都还没建，
-                // 不能跑正常主循环，只能自己转一个「只画菜单」的小循环。
-                bool chosen = false;
-                while (!glfwWindowShouldClose(window) && !chosen) {
-                    glfwPollEvents();
+            // 阻塞式选档循环：此时 gameWorld / storage 都还没建，
+            // 不能跑正常主循环，只能自己转一个「只画菜单」的小循环。
+            bool chosen = false;
+            while (!glfwWindowShouldClose(window) && !chosen) {
+                glfwPollEvents();
+                // 选档阶段也要分发 gctl 命令，否则自动化工具进不来
+                dispatchControl();
+                auto mi = inputCtl.takeMenuInput();
 
-                    auto mi = inputCtl.takeMenuInput();
-
-                    // ESC 在选档界面表示「取消 -> 用默认 world.db」，
-                    // 不是退出程序：用户只是想跳过选择。
+                // 文本输入态：只有字符 + 退格 + ESC/ENTER 有效，
+                // 方向键不能移动列表光标
+                if (textActive) {
                     if (mi.toggle) {
-                        LOG_INFO << "跳过选择，使用 world.db";
-                        chosen = true;
-                        break;
-                    }
-                    if (mi.up)   picker.moveUp();
-                    if (mi.down) picker.moveDown();
-                    if (mi.confirm) {
-                        const int c = picker.cursor();
-                        if (c >= 0 && c < (int)found.size()) {
-                            worldDbPath = found[c].name;
-                            LOG_INFO << "选择存档: " << worldDbPath;
-                            chosen = true;
+                        // 取消输入
+                        textActive = false;
+                        inputCtl.setTextInput(false);
+                        wmode = WMode::List;
+                        actionTitle.clear();
+                        message.clear();
+                        LOG_INFO << "取消世界名输入";
+                    } else if (mi.confirm) {
+                        const std::string typed = inputCtl.text();
+                        std::string why;
+                        const bool valid = game::validWorldName(typed, &why);
+                        if (!valid) {
+                            message = why;
+                            messageFrames = 180;
+                        } else if (wmode == WMode::NewName) {
+                            const auto r = game::createWorld(typed);
+                            if (!r.ok) {
+                                message = r.error;
+                                messageFrames = 180;
+                            } else {
+                                // 新世界：建好目录就进去，db 由 storage.open 创建
+                                worldDbPath = game::worldDbPath(typed);
+                                LOG_INFO << "新建世界: " << typed;
+                                chosen = true;
+                            }
+                        } else if (wmode == WMode::RenameName) {
+                            const int c = picker.cursor();
+                            if (c >= 0 && c < (int)worlds.size()) {
+                                const auto r = game::renameWorld(worlds[c].name, typed);
+                                if (!r.ok) {
+                                    message = r.error;
+                                    messageFrames = 180;
+                                } else {
+                                    message.clear();
+                                    LOG_INFO << "重命名世界: " << worlds[c].name << " -> " << typed;
+                                    worlds = refresh();
+                                    wmode = WMode::List;
+                                    textActive = false;
+                                    inputCtl.setTextInput(false);
+                                }
+                            }
                         }
                     }
-
-                    // 把菜单数据交给渲染线程
-                    render::MenuOverlay mo;
-                    mo.screen = 2;
-                    mo.cursor = picker.cursor();
-                    mo.scroll = picker.scroll();
-                    const int n = (int)found.size();
-                    mo.worldCount = (n > 8) ? 8 : n;
-                    for (int i = 0; i < mo.worldCount; ++i) {
-                        std::snprintf(mo.worldNames[i],
-                                      sizeof(mo.worldNames[i]), "%s",
-                                      found[i].name.c_str());
-                        std::snprintf(mo.worldInfo[i],
-                                      sizeof(mo.worldInfo[i]), "%s  %s",
-                                      game::formatBytes(found[i].bytes).c_str(),
-                                      game::formatUnixTime(found[i].modifiedUnix).c_str());
+                    // 字符由 GLFW char 回调写进 inputCtl 的缓冲，
+                    // 这里不需要处理；退格也在回调里处理了。
+                } else {
+                    // ---- 非文本态 ----
+                    if (wmode == WMode::List) {
+                        if (mi.toggle) {
+                            // 选档界面 ESC：若没有世界则新建默认的，否则退出程序
+                            if (worlds.empty()) {
+                                const auto r = game::createWorld("MyWorld");
+                                if (r.ok) {
+                                    worldDbPath = game::worldDbPath("MyWorld");
+                                    LOG_INFO << "没有世界，已新建 MyWorld";
+                                    chosen = true;
+                                } else {
+                                    message = r.error;
+                                    messageFrames = 180;
+                                }
+                            } else {
+                                LOG_INFO << "在选档界面退出";
+                                glfwSetWindowShouldClose(window, GLFW_TRUE);
+                            }
+                        } else if (mi.up) {
+                            picker.moveUp();
+                        } else if (mi.down) {
+                            picker.moveDown();
+                        } else if (mi.confirm) {
+                            const int c = picker.cursor();
+                            if (c >= 0 && c < (int)worlds.size()) {
+                                worldDbPath = worlds[c].dbPath;
+                                LOG_INFO << "进入世界: " << worlds[c].name;
+                                chosen = true;
+                            }
+                        }
+                        // 快捷操作键：N 新建 / C 复制 / R 重命名 / D 删除
+                        // 走 gctl 的 menu key=char 注入（见 command_handler.h）
+                        // 或真机键盘——GLFW 的 onKey 里已经把这些字母记成 menu 字符。
+                        const char op = inputCtl.takeMenuChar();
+                        if (op == 'n' || op == 'N') {
+                            wmode = WMode::NewName;
+                            actionTitle = "NEW WORLD";
+                            textActive = true;
+                            inputCtl.setTextInput(true);
+                            message.clear();
+                        } else if (op == 'c' || op == 'C') {
+                            const int c = picker.cursor();
+                            if (c >= 0 && c < (int)worlds.size()) {
+                                wmode = WMode::CopyConfirm;
+                                actionTitle = "COPY WORLD";
+                                message.clear();
+                            }
+                        } else if (op == 'r' || op == 'R') {
+                            const int c = picker.cursor();
+                            if (c >= 0 && c < (int)worlds.size()) {
+                                wmode = WMode::RenameName;
+                                actionTitle = "RENAME WORLD";
+                                textActive = true;
+                                inputCtl.setTextInput(true);
+                                message.clear();
+                            }
+                        } else if (op == 'd' || op == 'D') {
+                            const int c = picker.cursor();
+                            if (c >= 0 && c < (int)worlds.size()) {
+                                wmode = WMode::DeleteConfirm;
+                                actionTitle = "DELETE WORLD?";
+                                message.clear();
+                            }
+                        }
+                    } else if (wmode == WMode::CopyConfirm || wmode == WMode::DeleteConfirm) {
+                        // 二次确认：ENTER 执行，ESC 取消
+                        // 用 confirm 计数的奇偶处理：这里每帧会被调用一次，
+                        // 所以只要检测到 confirm>0 就执行一次并归零。
+                        if (mi.confirm) {
+                            const int c = picker.cursor();
+                            if (c >= 0 && c < (int)worlds.size()) {
+                                if (wmode == WMode::DeleteConfirm) {
+                                    const auto r = game::recycleWorld(worlds[c].name);
+                                    if (!r.ok) {
+                                        message = r.error;
+                                        messageFrames = 180;
+                                    } else {
+                                        LOG_INFO << "已移入回收站: " << worlds[c].name;
+                                        message.clear();
+                                        worlds = refresh();
+                                    }
+                                } else {
+                                    // 复制：生成一个不重名的默认名字（原名 + "_copy"）
+                                    std::string base = worlds[c].name + "_copy";
+                                    std::string candidate = base;
+                                    for (int k = 2; k < 100 && game::dirExists(game::worldDir(candidate)); ++k) {
+                                        candidate = base + "_" + std::to_string(k);
+                                    }
+                                    const auto r = game::copyWorld(worlds[c].name, candidate);
+                                    if (!r.ok) {
+                                        message = r.error;
+                                        messageFrames = 180;
+                                    } else {
+                                        LOG_INFO << "复制世界: " << worlds[c].name << " -> " << candidate;
+                                        message.clear();
+                                        worlds = refresh();
+                                    }
+                                }
+                            }
+                            wmode = WMode::List;
+                            actionTitle.clear();
+                        } else if (mi.toggle) {
+                            wmode = WMode::List;
+                            actionTitle.clear();
+                            message.clear();
+                        }
                     }
-                    renderer.setMenuOverlay(mo);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
                 }
-                // 选完后把菜单关掉，避免残影
-                render::MenuOverlay moOff;
-                renderer.setMenuOverlay(moOff);
-            } else if (found.size() == 1) {
-                // 只有一个存档：直接用，不打扰
-                worldDbPath = found[0].name;
-                LOG_INFO << "唯一存档，自动选择: " << worldDbPath;
+
+                if (messageFrames > 0 && --messageFrames == 0) message.clear();
+
+                // 把菜单数据交给渲染线程
+                render::MenuOverlay mo;
+                mo.screen = 2;
+                mo.cursor = picker.cursor();
+                mo.scroll = picker.scroll();
+                const int n = (int)worlds.size();
+                mo.worldCount = (n > 8) ? 8 : n;
+                for (int i = 0; i < mo.worldCount; ++i) {
+                    std::snprintf(mo.worldNames[i], sizeof(mo.worldNames[i]), "%s",
+                                  worlds[i].name.c_str());
+                    std::snprintf(mo.worldInfo[i], sizeof(mo.worldInfo[i]), "%s  %s",
+                                  game::formatBytes(worlds[i].bytes).c_str(),
+                                  game::formatUnixTime(worlds[i].modifiedUnix).c_str());
+                }
+                mo.worldMode = (int)wmode;
+                std::snprintf(mo.worldAction, sizeof(mo.worldAction), "%s",
+                              actionTitle.c_str());
+                std::snprintf(mo.worldMessage, sizeof(mo.worldMessage), "%s",
+                              message.c_str());
+                std::snprintf(mo.textInput, sizeof(mo.textInput), "%s",
+                              inputCtl.text().c_str());
+                mo.textCaret = (textActive && ((int)(glfwGetTime() * 2) % 2 == 0));
+                renderer.setMenuOverlay(mo);
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
             }
+            // 选完后把菜单关掉，避免残影
+            render::MenuOverlay moOff;
+            renderer.setMenuOverlay(moOff);
+            inputCtl.setTextInput(false);
         }
     }
 
@@ -800,14 +1029,6 @@ int main(int argc, char** argv) {
     gameWorld.startWorkers(1, [&renderer](world::MeshResult&& r) {
         renderer.submitMesh(std::move(r));
     });
-
-    // ---------------- 控制通道 ----------------
-    gctl::Server ctl;
-    if (controlEnabled) {
-        if (!ctl.start(true)) {
-            std::fprintf(stderr, "[gctl] 启动失败，继续无控制通道运行\n");
-        }
-    }
 
     // ---------------- 玩家 ----------------
     // 位置稍后从存档恢复；这里只建对象，真正定位在存储初始化之后。
@@ -1199,7 +1420,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < game::kSettingCount; ++i) mo.values[i] = settings[i];
             if (menuTestScreen == 2) {
                 // 造几条假数据，验「名字 + 大小 + 时间」的排版
-                const auto real = game::scanWorlds(".");
+                const auto real = game::scanWorlds();
                 mo.worldCount = (int)real.size();
                 if (mo.worldCount > 8) mo.worldCount = 8;
                 if (mo.worldCount == 0) mo.worldCount = 1;
@@ -1213,11 +1434,16 @@ int main(int argc, char** argv) {
                                       game::formatUnixTime(real[i].modifiedUnix).c_str());
                     } else {
                         std::snprintf(mo.worldNames[i], sizeof(mo.worldNames[i]),
-                                      "world.db");
+                                      "MyWorld");
                         std::snprintf(mo.worldInfo[i], sizeof(mo.worldInfo[i]),
-                                      "16.0 KB  2026-12-04 16:30");
+                                      "16.0 KB  2026-12-05 16:30");
                     }
                 }
+                // 也展示一下"输入名字"态，验证输入框排版
+                mo.worldMode = 1;
+                std::snprintf(mo.worldAction, sizeof(mo.worldAction), "NEW WORLD");
+                std::snprintf(mo.textInput, sizeof(mo.textInput), "MyNewWorld");
+                mo.textCaret = true;
             }
             renderer.setMenuOverlay(mo);
             for (int i = 0; i < 15; ++i) {

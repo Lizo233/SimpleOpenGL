@@ -276,9 +276,19 @@ struct MenuOverlay {
     int   scroll = 0;
     int   itemCount = 0;
     float values[9] = {};
+
+    // ---- 选档界面 ----
     int   worldCount = 0;
     char  worldNames[8][32] = {};
     char  worldInfo[8][48] = {};
+    // 当前操作模式（世界管理）
+    //   0=列表  1=新建输入名字  2=重命名输入名字
+    //   3=复制确认  4=删除确认
+    int   worldMode = 0;
+    char  worldAction[32] = {};    // 动作标题，如 "NEW WORLD" / "DELETE?"
+    char  worldMessage[96] = {};   // 错误提示 / 说明（空=不显示）
+    char  textInput[65] = {};      // 输入框当前内容（最多 64 字节）
+    bool  textCaret = false;       // 光标闪烁用
 };
 
 // ---------------- 截图请求 / 结果 ----------------
@@ -1021,9 +1031,11 @@ private:
             }
         } else if (st.screen == 2) {
             // 选存档
-            title = "SELECT WORLD";
+            title = st.worldAction[0] ? st.worldAction : "SELECT WORLD";
+
+            // 列表（0=列表模式时显示，其余模式作为背景保留）
             if (st.worldCount <= 0) {
-                lines.push_back("(no save found, will create world.db)");
+                lines.push_back("(no world yet - press N to create)");
             } else {
                 for (int i = 0; i < st.worldCount && i < 8; ++i) {
                     std::string s = st.worldNames[i];
@@ -1032,8 +1044,28 @@ private:
                         s += st.worldInfo[i];
                     }
                     lines.push_back(s);
-                    if (i == st.cursor) cursorLine = (int)lines.size() - 1;
+                    if (i == st.cursor && st.worldMode == 0) {
+                        cursorLine = (int)lines.size() - 1;
+                    }
                 }
+            }
+
+            // 输入 / 确认模式：在列表下面加一块提示区
+            if (st.worldMode == 1 || st.worldMode == 2) {
+                lines.push_back("");
+                std::string in = "Name: ";
+                in += st.textInput;
+                if (st.textCaret) in += "_";
+                lines.push_back(in);
+                cursorLine = (int)lines.size() - 1;
+            } else if (st.worldMode == 3 || st.worldMode == 4) {
+                lines.push_back("");
+                const std::string target = (st.cursor >= 0 && st.cursor < st.worldCount)
+                                         ? std::string(st.worldNames[st.cursor])
+                                         : std::string("");
+                const std::string q = std::string("  ") + target + "  ?";
+                lines.push_back(q);
+                cursorLine = (int)lines.size() - 1;
             }
         } else {
             // 设置
@@ -1119,13 +1151,32 @@ private:
         }
 
         // 底部操作提示
-        const char* hint = (st.screen == 3)
-            ? "UP/DOWN select   LEFT/RIGHT adjust   ENTER act   ESC back"
-            : "UP/DOWN select   ENTER confirm   ESC close";
+        const char* hint = "UP/DOWN select   ENTER confirm   ESC close";
+        if (st.screen == 3) {
+            hint = "UP/DOWN select   LEFT/RIGHT adjust   ENTER act   ESC back";
+        } else if (st.screen == 2) {
+            if (st.worldMode == 1 || st.worldMode == 2) {
+                hint = "TYPE name   BACKSPACE delete   ENTER ok   ESC cancel";
+            } else if (st.worldMode == 3) {
+                hint = "ENTER = copy   ESC = cancel";
+            } else if (st.worldMode == 4) {
+                hint = "ENTER = confirm DELETE (to recycle bin)   ESC = cancel";
+            } else {
+                hint = "ENTER play   N new   C copy   R rename   D delete   ESC close";
+            }
+        }
         const int hw = hud::textWidth(hint, scale);
         b.textShadow((fbw - hw) * 0.5f,
                      py + (float)panelH + (float)(8 * scale),
                      hint, scale, hud::kTextDim);
+
+        // 错误 / 说明信息（红色），放在提示行下方
+        if (st.worldMessage[0]) {
+            const int mw = hud::textWidth(st.worldMessage, scale);
+            b.textShadow((fbw - mw) * 0.5f,
+                         py + (float)panelH + (float)(8 * scale + 16),
+                         st.worldMessage, scale, hud::kTextWarn);
+        }
 
         hudRenderer_.draw(b, fbw, fbh, atlasTex_);
     }
