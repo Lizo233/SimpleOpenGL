@@ -56,8 +56,16 @@ inline constexpr float kFovYDegrees  = 60.0f;   // 垂直视场角
 // 这里不再各自定义，避免与加载半径脱节。
 inline constexpr float kNearPlane = 0.1f;
 
-// 每帧最多上传多少个 chunk 的网格（限量避免一次性上传造成掉帧）
-inline constexpr int kUploadBudgetPerFrame = 2;
+// 每帧上传预算：时间优先，块数兜底。
+//
+// 原来是固定 2 块/帧。实测（--prof，加载期）每块约 1.5ms，
+// 2 块只花 3ms，离 120fps 的 8.33ms 帧预算还差一大截——
+// 白白浪费了预算，导致 2044 块要 1000 帧（8 秒）才传完。
+// 改成「累计不超过 5ms 就继续传」，加载速度直接翻倍以上；
+// 5ms 留出 3.3ms 给 draw/HUD/swap，实测这些加起来约 0.3ms。
+// 硬上限 64 块兜底：防止某帧 glBufferData 异常快时无限循环。
+inline constexpr double kUploadBudgetMs = 5.0;
+inline constexpr int kUploadMaxChunksPerFrame = 64;
 
 // PNG 编码回调：由外部注入（main.cpp 用 stb_image_write 实现）。
 // 参数：路径、宽、高、RGB 像素（行序已是左上原点）、每行字节数。
@@ -769,7 +777,7 @@ private:
         processUnloads();
 
         // 上传本帧限额内的 chunk 网格（渲染线程独占 GL）
-        processUploads(kUploadBudgetPerFrame);
+        processUploads(kUploadMaxChunksPerFrame, kUploadBudgetMs);
         const auto tUploadEnd = std::chrono::steady_clock::now();
 
         // 画所有 chunk（纹理数组着色器；顶点已是世界坐标，用单位矩阵）
@@ -1605,13 +1613,16 @@ private:
     }
 
 private:    // 渲染线程调用：从队列取出若干块并上传（每帧限量，避免卡顿）
-    void processUploads(int budget) {
+    void processUploads(int maxChunks, double budgetMs) {
         // 注意：空网格（一个方块都没有的 chunk）不消耗预算。
-        // 它们占加载范围的绝大多数——R=12 时 11025 个 chunk 里 10365 个是空的。
-        // 若让空网格也占一次预算（每帧仅 2 个），光排队就要 20 秒以上，
-        // 而有内容的 chunk 全被排在它们后面，画面长时间是残缺的。
-        // 空网格也不需要 VAO/VBO，直接丢弃即可。
-        while (budget > 0) {
+        // 它们占加载范围的绝大多数——R=16 时 26301 个 chunk 里 22582 个是空的。
+        // 空网格不需要 VAO/VBO，直接丢弃即可，不占时间也不占块数。
+        //
+        // 时间预算用 steady_clock 实测：每传一块后检查累计耗时，
+        // 超过 budgetMs 就停，把剩余时间留给 draw/HUD/swap。
+        const auto tBudgetStart = std::chrono::steady_clock::now();
+        int uploadedThisFrame = 0;
+        while (uploadedThisFrame < maxChunks) {
             world::MeshResult job;
             {
                 std::lock_guard<std::mutex> lk(uploadMutex_);
@@ -1657,7 +1668,7 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
                 skipped_.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            --budget;
+            ++uploadedThisFrame;
 
             const GLsizeiptr bytes = (GLsizeiptr)(job.vertices.size() * sizeof(float));
             if (gpu.vao == 0) {
@@ -1708,6 +1719,13 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
                 gpu.bbMax = mx + glm::vec3(eps);
             }
             uploaded_.fetch_add(1, std::memory_order_relaxed);
+
+            // 时间预算检查：每传完一块就测一次，超 5ms 立刻停。
+            // 用「传完后」检查而非「传之前」：至少保证每帧有进展，
+            // 且下一块哪怕超一点也只是多几毫秒，不会卡死。
+            const double spent = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tBudgetStart).count();
+            if (spent >= budgetMs) break;
         }
 
         // 重算总量统计（chunk 数量少，直接遍历即可）

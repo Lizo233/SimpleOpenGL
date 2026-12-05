@@ -1371,8 +1371,8 @@ int main(int argc, char** argv) {
         // 之间存在短暂的队列空窗期。只看 uploadPending()==0 会在空窗期误判完成，
         // 实测导致 2034 个有网格的 chunk 只上传了 1166 个就截图。
         const int expectUpper = renderCfg.expectedMeshedChunks();
-        std::printf("[capture] 期望网格 chunk 数上界 = %d（每帧上传 %d 个）\n",
-                    expectUpper, render::kUploadBudgetPerFrame);
+        std::printf("[capture] 期望网格 chunk 数上界 = %d（时间预算 %.1fms/帧，硬上限 %d 块）\n",
+                    expectUpper, render::kUploadBudgetMs, render::kUploadMaxChunksPerFrame);
 
         int stable = 0;
         int lastGpu = -1;
