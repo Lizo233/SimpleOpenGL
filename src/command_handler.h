@@ -796,12 +796,13 @@ private:
                       "{\"ok\":true,\"id\":%lld,\"chunks\":%zu,\"solid\":%d,"
                       "\"gpuChunks\":%d,\"uploadPending\":%d,\"totalVertices\":%lld,"
                       "\"built\":%lld,\"dropped\":%lld,\"uploaded\":%lld,"
-                      "\"skipped\":%lld}",
+                      "\"skipped\":%lld,\"dirty\":%d}",
                       id, world_.chunkCount(), world_.solidCount(),
                       renderer_.chunkGpuCount(), renderer_.uploadPending(),
                       renderer_.totalVertices(),
                       world_.builtChunks(), world_.droppedChunks(),
-                      renderer_.uploadedChunks(), renderer_.skippedUploads());
+                      renderer_.uploadedChunks(), renderer_.skippedUploads(),
+                      world_.dirtyChunkCount());
         return res;
     }
 

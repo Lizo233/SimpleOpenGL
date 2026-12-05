@@ -1616,8 +1616,15 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
             {
                 std::lock_guard<std::mutex> lk(uploadMutex_);
                 if (uploadMap_.empty()) return;
-                // 从去重表里取一项（顺序无所谓，每个 chunk 只有一个最新版本）
-                auto it = uploadMap_.begin();
+                // 玩家编辑过的 chunk 插队到最前：每帧只有 2 个上传预算，
+                // 新加载的几千个 chunk 不能把「刚放下的方块」挤到队尾
+                // （实测要等 Vertices 稳定方块才出现）。
+                auto it = std::min_element(uploadMap_.begin(), uploadMap_.end(),
+                    [](const auto& a, const auto& b) {
+                        if (a.second.playerEdited != b.second.playerEdited)
+                            return a.second.playerEdited;   // true 排在前面
+                        return false;                        // 同级保持插入顺序
+                    });
                 job = std::move(it->second);
                 uploadMap_.erase(it);
                 uploadPending_.fetch_sub(1, std::memory_order_relaxed);

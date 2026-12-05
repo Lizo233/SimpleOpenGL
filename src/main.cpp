@@ -1027,6 +1027,8 @@ int main(int argc, char** argv) {
 
     // 启动网格工作线程：算好的顶点投递给渲染线程上传
     gameWorld.startWorkers(1, [&renderer](world::MeshResult&& r) {
+        // MeshResult 自带 playerEdited 标记，submitMesh 存进队列后
+        // processUploads 用它把玩家编辑插到队首（每帧只有 2 个预算）。
         renderer.submitMesh(std::move(r));
     });
 

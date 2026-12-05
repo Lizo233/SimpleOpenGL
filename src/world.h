@@ -12,6 +12,7 @@
 //      保证工作线程持有期间不会被主线程销毁。
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -49,6 +50,11 @@ struct MeshResult {
     ChunkPos pos;
     uint32_t version = 0;
     std::vector<float> vertices;
+    // 玩家刚挖/放过方块的 chunk。这类结果必须插队：
+    // 跨 chunk 边界放方块时，新进入视距的几十个 chunk 会把这次编辑
+    // 挤到队列尾部，而上传预算只有 2 个/帧——实测要等 Vertices
+    // 计数稳定（几千个新 chunk 全部传完）方块才出现。
+    bool playerEdited = false;
 };
 
 // ---------------- World ----------------
@@ -330,7 +336,10 @@ public:
         return n;
     }
 
-    // 收集当前所有脏 chunk（给工作线程用）
+    // 收集当前所有脏 chunk（给工作线程用）。
+    // 玩家改过的 chunk 排在前面——跨 chunk 放方块时，新进入视距的
+    // 几十个 chunk 不能把这次编辑挤到队尾（上传预算 2/帧，要等几秒）。
+    // 同组内按版本升序：先算出来的版本先上传，减少被覆盖的浪费。
     std::vector<std::shared_ptr<Chunk>> takeDirty() {
         std::vector<std::shared_ptr<Chunk>> out;
         std::lock_guard<std::mutex> lk(chunkMutex_);
@@ -339,6 +348,14 @@ public:
                 out.push_back(kv.second);
             }
         }
+        std::stable_sort(out.begin(), out.end(),
+            [](const std::shared_ptr<Chunk>& a, const std::shared_ptr<Chunk>& b) {
+                const bool ma = a->modified.load(std::memory_order_relaxed);
+                const bool mb = b->modified.load(std::memory_order_relaxed);
+                if (ma != mb) return ma > mb;   // 玩家改过的优先
+                return a->version.load(std::memory_order_relaxed) <
+                       b->version.load(std::memory_order_relaxed);
+            });
         return out;
     }
 
@@ -529,6 +546,7 @@ private:
                 MeshResult res;
                 res.pos = chunk->pos;
                 res.version = ver;
+                res.playerEdited = chunk->modified.load(std::memory_order_relaxed);
                 buildChunkVertices(snapshot, res.vertices, &nf);
 
                 // 版本校验：若计算期间内容又变了，丢弃这次结果。
