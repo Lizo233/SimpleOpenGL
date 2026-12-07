@@ -33,6 +33,25 @@ inline void generateChunkTerrain(Chunk& chunk, const terrain::Config& cfg) {
         return;
     }
 
+    // 整个 chunk 都在**最高可能地表**之上：全是空气，没有石头可挖。
+    // 这个判断很关键：R=16 时竖直有 33 层 chunk，地形只占 5~6 层，
+    // 其余 80% 是空 chunk。若不加这一条，每个空 chunk 也要建一遍噪声场
+    // （250 次 fbm3），白白多花约 0.04 ms × 21000 块 = 0.9 秒。
+    //
+    // 上界取 baseHeight + amplitude：heightAt 的输出被 lround 钳在这个范围内
+    // （见 terrain.h 的 heightAt），所以 baseY >= 该上界时必然整块在空气里。
+    const int maxSurfaceY = cfg.baseHeight + cfg.amplitude;
+    if (baseY >= maxSurfaceY) {
+        chunk.modified.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    // 洞穴噪声场：每 chunk 只算一次粗格点（6×6×6 两套 = 432 次 perlin3），
+    // 之后每个方块只是三次线性插值。见 terrain.h 的 CaveField 注释。
+    terrain::CaveField caveField;
+    const bool caves = cfg.cave.enabled;
+    if (caves) caveField.build(baseX, baseY, baseZ, cfg);
+
     for (int lx = 0; lx < kChunkSize; ++lx) {
         const int wx = baseX + lx;
         for (int lz = 0; lz < kChunkSize; ++lz) {
@@ -77,6 +96,17 @@ inline void generateChunkTerrain(Chunk& chunk, const terrain::Config& cfg) {
                 } else {
                     id = cfg.undergroundBlock;
                 }
+
+                // 洞穴：只挖石头层，不动草/泥土/基岩。
+                // 为什么要限制方块类型而不是只靠 surfaceGuard：
+                // 陡坡处同一列的 hi 在相邻两格可能差十几格，仅按「距地表几格」
+                // 判断会在坡面上开出缺口。直接限定「只挖 undergroundBlock」
+                // 是最稳的约束——草和泥土永远不会被挖掉。
+                if (caves && id == cfg.undergroundBlock &&
+                    caveField.isCaveAt(lx, ly, lz, hi, cfg)) {
+                    id = kBlockAir;
+                }
+
                 chunk.set(lx, ly, lz, id);
             }
         }

@@ -108,6 +108,93 @@ inline float fbm2(float x, float z, uint32_t seed,
     return (norm > 0.0f) ? (sum / norm) : 0.0f;
 }
 
+// ---------------- 3D 整数哈希 ----------------
+// 与 hash2 同一套混合常数，多加一个 y 项。用途见 perlin3。
+inline uint32_t hash3(int x, int y, int z, uint32_t seed) {
+    uint32_t h = (uint32_t)x * 374761393u
+               + (uint32_t)y * 668265263u
+               + (uint32_t)z * 2654435761u
+               + seed * 1274126177u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+
+// ---------------- 12 方向梯度表（3D） ----------------
+// Ken Perlin 1997 年改进版用的那 12 个方向：立方体 12 条棱的中点方向。
+// 刻意避开面对角线与体对角线，保证任意两个方向的夹角都相等，
+// 这样噪声各向同性，不会在某些方向上出现条纹。
+//
+// 长度都是 sqrt(2)，所以 3D Perlin 的取值上界是 ±sqrt(2)/2·... ——
+// 实测峰值约 ±0.87，perlin3 末尾乘 1.1547 把它铺满到 ±1。
+inline constexpr float kGrad12[12][3] = {
+    { 1.0f,  1.0f,  0.0f}, {-1.0f,  1.0f,  0.0f},
+    { 1.0f, -1.0f,  0.0f}, {-1.0f, -1.0f,  0.0f},
+    { 1.0f,  0.0f,  1.0f}, {-1.0f,  0.0f,  1.0f},
+    { 1.0f,  0.0f, -1.0f}, {-1.0f,  0.0f, -1.0f},
+    { 0.0f,  1.0f,  1.0f}, { 0.0f, -1.0f,  1.0f},
+    { 0.0f,  1.0f, -1.0f}, { 0.0f, -1.0f, -1.0f},
+};
+
+// ---------------- 3D Perlin 噪声 ----------------
+// 返回约 [-1, 1]。立方体 8 个角点各取一个梯度，与「角点到采样点」的向量点积，
+// 再用同一条 fade 曲线做三线性插值。是 perlin2 的三维推广。
+inline float perlin3(float x, float y, float z, uint32_t seed) {
+    const int xi = (int)std::floor(x);
+    const int yi = (int)std::floor(y);
+    const int zi = (int)std::floor(z);
+    const float xf = x - (float)xi;
+    const float yf = y - (float)yi;
+    const float zf = z - (float)zi;
+
+    auto grad = [&](int gx, int gy, int gz, float dx, float dy, float dz) -> float {
+        const float* g = kGrad12[hash3(gx, gy, gz, seed) % 12u];
+        return g[0] * dx + g[1] * dy + g[2] * dz;
+    };
+
+    const float n000 = grad(xi,     yi,     zi,     xf,        yf,        zf);
+    const float n100 = grad(xi + 1, yi,     zi,     xf - 1.0f, yf,        zf);
+    const float n010 = grad(xi,     yi + 1, zi,     xf,        yf - 1.0f, zf);
+    const float n110 = grad(xi + 1, yi + 1, zi,     xf - 1.0f, yf - 1.0f, zf);
+    const float n001 = grad(xi,     yi,     zi + 1, xf,        yf,        zf - 1.0f);
+    const float n101 = grad(xi + 1, yi,     zi + 1, xf - 1.0f, yf,        zf - 1.0f);
+    const float n011 = grad(xi,     yi + 1, zi + 1, xf,        yf - 1.0f, zf - 1.0f);
+    const float n111 = grad(xi + 1, yi + 1, zi + 1, xf - 1.0f, yf - 1.0f, zf - 1.0f);
+
+    const float u = fade(xf);
+    const float v = fade(yf);
+    const float w = fade(zf);
+
+    const float nx00 = lerp(n000, n100, u);
+    const float nx10 = lerp(n010, n110, u);
+    const float nx01 = lerp(n001, n101, u);
+    const float nx11 = lerp(n011, n111, u);
+
+    const float nxy0 = lerp(nx00, nx10, v);
+    const float nxy1 = lerp(nx01, nx11, v);
+
+    return lerp(nxy0, nxy1, w) * 1.15470054f;   // 2/sqrt(3)
+}
+
+// ---------------- 3D fBm 叠加 ----------------
+// 与 fbm2 同样的思路，只是采样点换成三维。注意**不要**拿 fbm2 的结果当 3D 用：
+// 只对 (x,z) 采样会让洞穴沿竖直方向无限延伸，挖出来是一根根垂直井。
+inline float fbm3(float x, float y, float z, uint32_t seed,
+                  int octaves, float lacunarity, float gain) {
+    float sum = 0.0f;
+    float amp = 1.0f;
+    float freq = 1.0f;
+    float norm = 0.0f;
+
+    for (int i = 0; i < octaves; ++i) {
+        sum += perlin3(x * freq, y * freq, z * freq, seed + (uint32_t)i * 1013u) * amp;
+        norm += amp;
+        amp *= gain;
+        freq *= lacunarity;
+    }
+
+    return (norm > 0.0f) ? (sum / norm) : 0.0f;
+}
+
 // ---------------- fBm 归一化 ----------------
 // 关键事实：fbm2 的返回值**达不到** ±1。
 // 各层叠加后相互抵消，实测（4 亿样本，seed=1337，4 倍频）：

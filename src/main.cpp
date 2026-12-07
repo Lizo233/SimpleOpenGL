@@ -149,6 +149,7 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
     int columnsChecked = 0;
     int grassOk = 0, solidOk = 0, bedrockOk = 0, airAboveOk = 0;
     int layeredOk = 0;   // 分层完全正确（草/泥/石/基岩各就各位）的列数
+    int caveCols = 0;    // 该列地下至少有一格是洞穴的列数
 
     // 采样范围必须与加载器**用同一个判定**，否则会把「没加载的 chunk」
     // 误判成「地形有洞」。
@@ -160,6 +161,11 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
     // 独立于实现的期望：基岩层以下无方块，以上到地表全是实心。
     // 这个值来自需求（「填充到 y=0」），不是从生成逻辑里读出来的。
     const int expectBedrock = cfg.bedrockY;
+
+    // 洞穴保护层的厚度：从需求读，不写死。
+    // 2026-12-07 加洞穴后，判据从「地下全实心」改成「保护层实心」——
+    // 洞穴本来就要挖空地下，再断言「全实心」等于自相矛盾。
+    const int guard = cfg.cave.enabled ? cfg.cave.surfaceGuard : 0;
 
     for (int cx = -R; cx <= R; ++cx) {
         for (int cz = -R; cz <= R; ++cz) {
@@ -174,24 +180,35 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
             const int h = terrain::heightAt(x, z, cfg);
             ++columnsChecked;
 
-            // 1. 地表最顶层必须是草
+            // 1. 地表最顶层必须是草（洞穴永远不挖草，这条必须 100%）
             if (w.blockAt(x, h - 1, z) == world::kBlockGrass) ++grassOk;
 
-            // 2. 从地表往下，一直到期望基岩层，必须全是实心。
-            //    抽查若干**绝对深度**（1/5/10/20/40 格），
-            //    只要有一处是空气就说明地下是空的。
-            bool allSolid = true;
-            for (int d : {1, 5, 10, 20, 40}) {
+            // 2. 地表保护层必须全是实心：深度 1..guard 逐格检查。
+            //    这是洞穴功能的**核心不变量**——洞穴可以挖空地下，
+            //    但绝不能把地表挖成麻子脸，否则玩家会掉进露天竖井。
+            //    原来这里抽查 1/5/10/20/40 格并断言全实心，
+            //    加了洞穴之后那些深度本来就该是空的，判据必须跟着改。
+            bool guardSolid = true;
+            for (int d = 1; d <= guard; ++d) {
                 const int y = h - 1 - d;
-                if (y < expectBedrock) break;      // 低于基岩层就不用查
+                if (y < expectBedrock) break;
                 if (w.blockAt(x, y, z) == world::kBlockAir) {
-                    allSolid = false;
+                    guardSolid = false;
                     break;
                 }
             }
-            if (allSolid) ++solidOk;
+            // 保护层以下到基岩之间，允许有洞穴，但不能整列全空
+            // （整列全空说明保护层算错了或者洞穴把山体掏穿）。
+            if (guardSolid) {
+                bool anySolidBelow = false;
+                for (int y = expectBedrock + 1; y < h - guard; ++y) {
+                    if (w.blockAt(x, y, z) != world::kBlockAir) { anySolidBelow = true; break; }
+                }
+                if (anySolidBelow) ++solidOk;
+            }
 
             // 3. 期望的基岩层本身必须是实心（这是「填到 y=0」的直接体现）
+            //    洞穴有 bedrockGuard，基岩及其上方两格不会被挖，所以这条不变。
             if (w.blockAt(x, expectBedrock, z) != world::kBlockAir) ++bedrockOk;
 
             // 4. 基岩层下面必须是空气（不能无限往下填）
@@ -205,6 +222,10 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
             //      基岩层      基岩
             //      其余        石头
             //    d 取 cfg.dirtDepth，不是写死的 3，改配置时断言跟着走。
+            //
+            //    注意：泥土层以下那格**可能是洞穴**（保护层只有 4 格，
+            //    而 dirtDepth=3，石头顶面正好贴着保护层下沿），
+            //    所以这里接受「石头 或 空气」，但必须是二者之一。
             const int d = cfg.dirtDepth;
             bool layerOk = true;
             if (w.blockAt(x, h - 1, z) != world::kBlockGrass) layerOk = false;
@@ -212,13 +233,23 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
                 if (w.blockAt(x, h - 1 - k, z) != cfg.surfaceBlock) layerOk = false;
             }
             if (layerOk && w.blockAt(x, expectBedrock, z) != cfg.baseBlock) layerOk = false;
-            // 泥土层下面再往下两格必须是石头（贴着泥土那格，以及更深处）
             const int stoneTop = h - 1 - d - 1;
-            if (layerOk && stoneTop > expectBedrock &&
-                w.blockAt(x, stoneTop, z) != cfg.undergroundBlock) {
-                layerOk = false;
+            if (layerOk && stoneTop > expectBedrock) {
+                const uint8_t sb = w.blockAt(x, stoneTop, z);
+                const bool okStone = (sb == cfg.undergroundBlock) ||
+                                     (cfg.cave.enabled && sb == world::kBlockAir);
+                if (!okStone) layerOk = false;
             }
             if (layerOk) ++layeredOk;
+
+            // 6. 洞穴覆盖率：该列地下任意一格是空气就记一次。
+            //    只用来打印观测值，不做判据——洞穴是噪声生成的，
+            //    某一片区域恰好没洞是正常的，断言它必须有洞会变成假失败。
+            if (cfg.cave.enabled) {
+                for (int y = expectBedrock + cfg.cave.bedrockGuard; y < h - guard; ++y) {
+                    if (w.blockAt(x, y, z) == world::kBlockAir) { ++caveCols; break; }
+                }
+            }
         }
     }
 
@@ -227,10 +258,11 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
     const double bedrockPct = 100.0 * bedrockOk / columnsChecked;
     const double airPct = 100.0 * airAboveOk / columnsChecked;
     const double layeredPct = 100.0 * layeredOk / columnsChecked;
+    const double cavePct = cfg.cave.enabled ? 100.0 * caveCols / columnsChecked : 0.0;
 
-    std::printf("[under] 抽查 %d 列：顶层草 %.1f%%  地下实心 %.1f%%  "
-                "基岩实心 %.1f%%  基岩下空气 %.1f%%  分层正确 %.1f%%\n",
-                columnsChecked, grassPct, solidPct, bedrockPct, airPct, layeredPct);
+    std::printf("[under] 抽查 %d 列：顶层草 %.1f%%  保护层实心 %.1f%%  "
+                "基岩实心 %.1f%%  基岩下空气 %.1f%%  分层正确 %.1f%%  有洞穴的列 %.1f%%\n",
+                columnsChecked, grassPct, solidPct, bedrockPct, airPct, layeredPct, cavePct);
 
     // 全都要 100%：任何一列不满足都说明地形生成有洞或边界错误
     const bool pass = (grassPct >= 99.9) && (solidPct >= 99.9) &&
@@ -448,6 +480,7 @@ int main(int argc, char** argv) {
     bool captureMode = false;
     bool captureSide = false;    // 侧面视角：看地形剖面，验证地下是实心的
     bool showcaseMode = false;   // 方块展示：相机前摆一排全部方块，验贴图
+    bool caveShotMode = false;   // 洞穴视角：相机放进地下空腔，验洞穴形状
     int  menuTestScreen = 0;     // --menu：截图时显示哪个菜单界面（0=不显示）
     bool hudOnStartup = true;    // HUD 默认开启
     bool hudExplicit = false;    // 命令行是否显式指定了 --hud
@@ -524,6 +557,11 @@ int main(int argc, char** argv) {
             // 而不是靠逐个 gctl setblock 再跑过去看。
             captureMode = true;
             showcaseMode = true;
+        } else if (std::strcmp(argv[i], "--cave") == 0) {
+            // --cave：把相机放进地下洞穴内部拍一张，用于肉眼确认洞穴形状。
+            // 数字自检只能证明「某处是空气」，证明不了「看起来像隧道」。
+            captureMode = true;
+            caveShotMode = true;
         } else if (std::strcmp(argv[i], "--menu") == 0 && i + 1 < argc) {
             // --menu pause|settings|worlds：截图时直接显示某个菜单界面。
             // 菜单是交互界面，不这样做就没法自动出图核对排版；
@@ -1305,6 +1343,15 @@ int main(int argc, char** argv) {
         // 地形基线从 0 提到 64 后，旧的固定 y=6 会埋在地底，只能拍到天空。
         game::PlayerInput idle;
         const int capH = terrain::heightAt(0, 0, terrainCfg);
+
+        // 洞穴截图的相机坐标要在两处用到（设位姿、打印判据），
+        // 提到这个作用域外层，避免两处各写一份常数漂移。
+        // 位置由 experiments/cave_deep.cpp 离线搜出来。
+        int caveCamX = 0, caveCamY = 0, caveCamZ = 0;
+        if (caveShotMode) {
+            caveCamX = -124; caveCamY = 15; caveCamZ = 164;
+        }
+
         if (showcaseMode) {
             // 方块展示：在相机前方摆一排全部方块，每种一格，间隔一格空隙。
             //
@@ -1344,6 +1391,16 @@ int main(int argc, char** argv) {
                             true, 0.0f);
             // 朝 -X 方向看（即看向原点）：yaw = -90°
             player.setLook(true, -90.0f, true, -8.0f, false, 0.0f);
+        } else if (caveShotMode) {
+            // 洞穴视角：把相机放进地下空腔内部，近距离看隧道形状。
+            //
+            // 位置由 experiments/cave_deep.cpp 离线搜出来，不写死魔数：
+            // 它在加载范围内找一个 5×3×5 空间够空、且 7×5×7 外圈足够封闭
+            // （看不到地表天空）的格子。实测 (-124,15,164) 深 49 格。
+            player.setPose(true, (float)caveCamX, true, (float)caveCamY,
+                            true, (float)caveCamZ);
+            // 平视前方（-Z），略微下俯看清洞底
+            player.setLook(true, 0.0f, true, -5.0f, false, 0.0f);
         } else {
             // 固定到俯视地面的视角：看得见草地方块、天空、地平线。
             // 相机高度必须相对「地形实际高度」定位，不能写死：
@@ -1488,6 +1545,15 @@ int main(int argc, char** argv) {
                     selfCheckSideProfile(capRes.pixels, capRes.width, capRes.height);
                     pass = selfCheckUnderground(gameWorld, terrainCfg,
                                                 renderCfg.renderDistance);
+                } else if (caveShotMode) {
+                    // 洞穴截图：只做 PNG 往返校验（证明编码无损）。
+                    // 画面是否「像洞穴」必须人眼看——自动判据只能证明
+                    // 「画面里没有大片天空」，证明不了形状对不对。
+                    const int h0 = terrain::heightAt(caveCamX, caveCamZ, terrainCfg);
+                    std::printf("[cave] 相机在 (%d,%d,%d)，地表高度 %d，深度 %d 格\n",
+                                caveCamX, caveCamY, caveCamZ, h0, h0 - 1 - caveCamY);
+                    std::printf("[cave] 请打开 %s 目视确认洞穴形状\n", outPath);
+                    pass = true;
                 } else {
                     pass = selfCheckScene(capRes.pixels, capRes.width, capRes.height);
                 }
