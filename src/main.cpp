@@ -1270,6 +1270,9 @@ int main(int argc, char** argv) {
         render::HudState hs;
         hs.fps = (float)renderer.fps();
         hs.frame = renderer.frame();
+        // draw 阶段耗时由渲染线程测、这里只是取一份原子快照。
+        // 不做平滑：渲染线程那边已经做过指数滑动平均了。
+        hs.drawMs = renderer.drawMs();
         hs.px = player.pos().x;
         hs.py = player.pos().y;
         hs.pz = player.pos().z;

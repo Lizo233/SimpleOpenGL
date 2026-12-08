@@ -232,6 +232,9 @@ struct HudState {
     // 性能
     float fps = 0.0f;
     long long frame = 0;
+    // 本帧 draw 阶段耗时（毫秒，渲染线程侧的平滑值）。
+    // 只在 HUD 上显示，不参与任何逻辑判断。
+    float drawMs = 0.0f;
 
     // 位置与视角
     float px = 0.0f, py = 0.0f, pz = 0.0f;
@@ -822,6 +825,17 @@ private:
                 return std::chrono::duration<double, std::milli>(b - a).count();
             };
             drawMsAcc_  += ms(tDrawStart, tDrawEnd);
+            // 每帧的 draw 耗时另存一份平滑值，供 HUD 显示。
+            // 为什么不直接用 drawMsAcc_：它是 60 帧累加、每窗口清零的，
+            // 只有在窗口末尾才是一个有意义的均值，中间过程是「窗口内总和」，
+            // 直接显示会从 0 一路涨到 60 倍，看起来像剧烈抖动。
+            // 用指数滑动平均（α=0.1，约 10 帧收敛），数字稳定又能跟上变化。
+            {
+                const double oneDraw = ms(tDrawStart, tDrawEnd);
+                const float prev = drawMsEma_.load(std::memory_order_relaxed);
+                drawMsEma_.store((float)(prev + (oneDraw - prev) * 0.1),
+                                 std::memory_order_relaxed);
+            }
             skyMsAcc_   += ms(tFrameStart, tSkyEnd);
             uplMsAcc_   += ms(tUploadStart, tUploadEnd);
             hudMsAcc_   += ms(tHudStart, tHudEnd);
@@ -841,6 +855,7 @@ private:
                     std::printf("[prof] frame=%.2fms max=%.2fms over%.1f=%d | "
                                 "interval avg=%.2fms max=%.2fms stutter=%d/%d | "
                                 "sky=%.2f upl=%.2f draw=%.2f hud=%.2f cap=%.2f swap=%.2f | "
+                                "drawEma=%.2f | "
                                 "chunks=%d/%d verts=%lld hudV=%lld\n",
                                 frameMsAcc_ / profFrames_, maxFrameMs_, nominal * 2.0, overFrame_,
                                 intervalCount_ ? frameIntervalMs_ / intervalCount_ : 0.0,
@@ -850,6 +865,7 @@ private:
                                 capMsAcc_ / profFrames_,
                                 (frameMsAcc_ - skyMsAcc_ - uplMsAcc_ - drawMsAcc_
                                  - hudMsAcc_ - capMsAcc_) / profFrames_,
+                                (double)drawMsEma_.load(std::memory_order_relaxed),
                                 chunkGpuCount_.load(), drawnChunks_.load(),
                                 totalVertices_.load(), hudVertCount_.load());
                     std::fflush(stdout);
@@ -895,6 +911,11 @@ private:
 
         std::snprintf(line, sizeof(line), "FPS %d  FRAME %lld",
                       (int)(st.fps + 0.5f), st.frame);
+        rows.push_back(line);
+
+        // draw 阶段耗时。单列一行而不是塞进上一行：FPS 是每秒平均，
+        // 看不出单帧的 draw 成本；两个数放一起容易被误读成同一量纲。
+        std::snprintf(line, sizeof(line), "DRAW %.2fms", (double)st.drawMs);
         rows.push_back(line);
 
         std::snprintf(line, sizeof(line), "XYZ %.3f %.3f %.3f",
@@ -1538,6 +1559,8 @@ public:
     int drawnChunks() const { return drawnChunks_.load(); }
     int uploadPending() const { return uploadPending_.load(); }
     long long totalVertices() const { return totalVertices_.load(); }
+    // draw 阶段耗时（毫秒）的逐帧平滑值。供 HUD 显示，主线程读。
+    float drawMs() const { return drawMsEma_.load(std::memory_order_relaxed); }
     long long uploadedChunks() const { return uploaded_.load(); }
     long long skippedUploads() const { return skipped_.load(); }
     long long replacedUploads() const { return replacedUploads_.load(); }
@@ -1831,6 +1854,8 @@ private:
 
     // 阶段计时的累加器（只在渲染线程读写，无需原子）
     double drawMsAcc_ = 0.0;
+    // draw 耗时的逐帧指数滑动平均，供 HUD 显示（渲染线程写，主线程读）
+    std::atomic<float> drawMsEma_{0.0f};
     double frameMsAcc_ = 0.0;
     double skyMsAcc_ = 0.0;
     double uplMsAcc_ = 0.0;
