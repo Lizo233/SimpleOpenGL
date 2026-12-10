@@ -267,7 +267,14 @@ public:
         }
 
         // 不能把方块放到自己身上：否则会把自己卡进方块里。
-        if (physics::blockOverlapsBody((float)px, (float)py, (float)pz, pos_)) {
+        //
+        // 飞行模式例外：飞行没有碰撞、不受重力，玩家可以直接穿过方块，
+        // 「卡住」这件事在飞行时不存在。反过来，飞行时想在自己脚下垫方块、
+        // 或者在身边搭结构，正是最常见的用法——这条检查会把它挡掉。
+        //
+        // 注意退出飞行时要处理「人在方块里」：见 setFlyMode。
+        if (!flyMode_ &&
+            physics::blockOverlapsBody((float)px, (float)py, (float)pz, pos_)) {
             out.result = ActResult::WouldTrapPlayer;
             return out;
         }

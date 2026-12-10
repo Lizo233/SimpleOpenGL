@@ -457,6 +457,31 @@ static void testPlace() {
         check(out.result == game::ActResult::WouldTrapPlayer,
               "垂直向下放置应因会自困而被拒绝");
     }
+
+    // 同样的垂直向下放置，但**飞行模式**下必须成功。
+    //
+    // 为什么这是正确行为：飞行没有碰撞、不受重力，玩家可以穿过方块，
+    // 「卡住」在飞行时不存在。反过来「在脚下垫方块」正是飞行搭建筑
+    // 最常见的用法，挡掉它等于飞行模式下不能盖东西。
+    //
+    // 这条断言同时守住反向：若哪天有人把 !flyMode_ 条件去掉，
+    // 非飞行那条（上面）会立刻失败，两条一起构成「只在飞行时放宽」的证据。
+    {
+        world::World w2; makeGround(w2);
+        game::Player p2; p2.spawn(0.0f, 0.0f, 0.0f);
+        p2.setFlyMode(true);
+        game::PlayerInput look; look.lookDy = 10000.0f;  // 夹紧到 -89，几乎垂直向下
+        p2.update(look, 0.0f, w2);
+
+        const game::ActOutcome out = p2.place(w2, world::kBlockGrass);
+        std::printf("  飞行中垂直向下 place -> result=%s target=(%d,%d,%d)\n",
+                    game::actResultName(out.result), out.bx, out.by, out.bz);
+        check(out.result == game::ActResult::Ok,
+              "飞行模式下垂直向下放置应成功");
+        // 还要确认方块真的写进了世界，而不是只返回 Ok
+        check(w2.blockAt(out.bx, out.by, out.bz) == world::kBlockGrass,
+              "飞行中放置的方块真的写入了世界");
+    }
 }
 
 // 8b. 放置用的方块 ID 是否真的生效
