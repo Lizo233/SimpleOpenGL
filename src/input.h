@@ -234,6 +234,8 @@ private:
             hudToggle_ = true;
         } else if (k == "M") {
             muteToggle_ = true;
+        } else if (k == "N") {
+            ambientToggle_ = true;
         } else if (k.size() == 1 && k[0] >= '1' && k[0] <= '9') {
             hotbarSelect_ = k[0] - '1';
         } else if (k == "ESC") {
@@ -633,6 +635,13 @@ public:
     }
     void requestMuteToggle() { muteToggle_ = true; }
 
+    bool takeAmbientToggle() {
+        const bool v = ambientToggle_;
+        ambientToggle_ = false;
+        return v;
+    }
+    void requestAmbientToggle() { ambientToggle_ = true; }
+
     // 物品栏选中变化（数字键 1-9 / 滚轮）。
     //
     // 两种语义必须分开表达，不能挤进一个 int：
@@ -671,6 +680,7 @@ private:
     double lastX_ = 0.0, lastY_ = 0.0;
     bool hudToggle_ = false;
     bool muteToggle_ = false;
+    bool ambientToggle_ = false;
 
     int digClicks_ = 0;
     int placeClicks_ = 0;

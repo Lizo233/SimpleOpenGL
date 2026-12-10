@@ -334,6 +334,143 @@ static void testEmptyClips() {
     check(m2.activeVoices() == 0, "换素材后旧 voice 被清空");
 }
 
+// ---------------- 11. 环境音：无缝循环 ----------------
+//
+// 这是环境音唯一会「明显听出来」的缺陷点。判据不看代码怎么写，
+// 只看数据：循环点处的样本跳变，与整段内部的平均相邻跳变相比，
+// 不该有异常尖峰。
+static void testAmbientLoopSeam() {
+    std::printf("\n[测试 11] 环境音循环接缝\n");
+
+    const float loopSec = 6.0f;   // 测试用短段，规则与正式长度完全相同
+    const audio::Clip c = audio::makeAmbient(loopSec, audio::kSampleRate);
+
+    check(!c.empty(), "环境音非空");
+    checkNear(static_cast<float>(c.frames()), loopSec * audio::kSampleRate, 2.0f,
+              "长度 = loopSec * 采样率");
+
+    // 相邻样本差值的统计：均值 + 最大值
+    double sum = 0.0;
+    float maxDiff = 0.0f;
+    for (size_t i = 1; i < c.frames(); ++i) {
+        const float d = std::fabs(c.samples[i] - c.samples[i - 1]);
+        sum += d;
+        maxDiff = std::max(maxDiff, d);
+    }
+    const double meanDiff = sum / static_cast<double>(c.frames() - 1);
+
+    // 接缝跳变 = 末样本 -> 首样本
+    const float seam = std::fabs(c.samples.front() - c.samples.back());
+
+    std::printf("  相邻跳变：均值 %.6f，最大 %.6f；接缝跳变 %.6f\n",
+                meanDiff, maxDiff, seam);
+
+    // 接缝跳变不该超过段内最大值。超过就说明交叉淡化没做对。
+    check(seam <= maxDiff * 1.05f + 1e-6f, "接缝跳变不超过段内最大跳变");
+
+    // 更严的判据：接缝跳变应接近平均跳变（同一数量级），
+    // 否则即便没超最大值，也说明接缝处有可闻的「咔」。
+    check(seam < meanDiff * 8.0 + 0.002f, "接缝跳变与平均跳变同量级（无可闻断点）");
+}
+
+// ---------------- 12. 环境音：通道独立，不被音效抢占 ----------------
+static void testAmbientChannel() {
+    std::printf("\n[测试 12] 环境音通道独立于音效 voice\n");
+
+    audio::Mixer m;
+    m.setClips(audio::makeDefaultClips());
+    m.setDeviceSampleRate(audio::kSampleRate);
+
+    const audio::Clip amb = audio::makeAmbient(6.0f, audio::kSampleRate);
+    m.setAmbient(amb, 0.35f);
+    check(m.ambientEnabled(), "设置后环境音处于开启状态");
+
+    // 把 16 个音效 voice 全部占满并持续抢占
+    for (int i = 0; i < audio::kMaxVoices + 20; ++i) {
+        m.trigger(audio::Sfx::Land, 1.0f);
+    }
+    check(m.ambientEnabled(), "音效满载后环境音仍开启（不参与抢占）");
+
+    // 渲染足够长的时间，环境音位置必须持续前进
+    std::vector<float> buf(4800);
+    const float p0 = m.ambientProgress();
+    m.render(buf.data(), static_cast<int>(buf.size()));
+    const float p1 = m.ambientProgress();
+    std::printf("  进度：%.4f -> %.4f\n", p0, p1);
+    check(p1 > p0, "环境音位置在推进（真的在播，不是被静音）");
+
+    // 关掉音效（muted 层不在此测），确认环境音单独也能出声
+    audio::Mixer solo;
+    solo.setClips(std::vector<audio::Clip>(audio::kSfxCount));   // 无音效
+    solo.setDeviceSampleRate(audio::kSampleRate);
+    solo.setAmbient(amb, 0.35f);
+    std::vector<float> out(4096);
+    solo.render(out.data(), static_cast<int>(out.size()));
+    float maxAbs = 0.0f;
+    for (float v : out) maxAbs = std::max(maxAbs, std::fabs(v));
+    std::printf("  仅环境音的峰值：%.4f\n", maxAbs);
+    check(maxAbs > 0.05f, "没有音效时环境音单独出声");
+    check(maxAbs < 0.5f, "环境音峰值留有余量（不占满动态范围）");
+}
+
+// ---------------- 13. 环境音：回绕 ----------------
+static void testAmbientWraps() {
+    std::printf("\n[测试 13] 环境音循环回绕\n");
+
+    audio::Mixer m;
+    m.setClips(std::vector<audio::Clip>(audio::kSfxCount));
+    m.setDeviceSampleRate(audio::kSampleRate);
+
+    // 用极短素材（0.05 秒）以便快速跨过循环点
+    const audio::Clip amb = audio::makeAmbient(0.05f, audio::kSampleRate);
+    m.setAmbient(amb, 0.35f);
+
+    const int oneLoop = static_cast<int>(amb.frames());
+    // 故意多播半轮：若取整轮，进度会恰好回到 0，那个 0 是巧合不是证据。
+    const int total = oneLoop * 3 + oneLoop / 2;
+    std::vector<float> buf(static_cast<size_t>(total));
+    m.render(buf.data(), total);
+
+    const float p = m.ambientProgress();
+    const double loops = static_cast<double>(total) / static_cast<double>(oneLoop);
+    std::printf("  播 %d 帧（%.2f 轮）后进度 %.4f\n", total, loops, p);
+    check(p >= 0.0f && p < 1.0f, "回绕后进度落在 [0,1)");
+
+    // 关键断言：3.5 轮之后位置必须约等于 0.5，而不是 3.5 或 0。
+    // 这条同时证明「会回绕」和「回绕后从正确的位置继续」。
+    checkNear(p, 0.5f, 0.02f, "3.5 轮后位置 ≈ 0.5（回绕后位置正确）");
+
+    // 跨回绕点前后各取一小段，波形必须连续（不是断成两截）。
+    // 回绕发生在第 oneLoop 帧、第 2*oneLoop 帧、第 3*oneLoop 帧。
+    float worstJump = 0.0f;
+    for (int r = 1; r <= 3; ++r) {
+        const int at = oneLoop * r;
+        if (at <= 0 || at >= total) continue;
+        worstJump = std::max(worstJump, std::fabs(buf[at] - buf[at - 1]));
+    }
+    // 与段内平均跳变比较：回绕处不该出现尖峰
+    double sum = 0.0;
+    for (int i = 1; i < total; ++i) sum += std::fabs(buf[i] - buf[i - 1]);
+    const double meanDiff = sum / static_cast<double>(total - 1);
+    std::printf("  回绕点最大跳变 %.6f，段内平均跳变 %.6f\n", worstJump, meanDiff);
+    check(worstJump < meanDiff * 8.0 + 0.002f, "回绕点波形连续（无咔哒声）");
+}
+
+// ---------------- 14. 环境音：确定性 ----------------
+static void testAmbientDeterminism() {
+    std::printf("\n[测试 14] 环境音可重现\n");
+
+    const auto a = audio::makeAmbient(6.0f, audio::kSampleRate);
+    const auto b = audio::makeAmbient(6.0f, audio::kSampleRate);
+    check(a.frames() == b.frames(), "两次长度一致");
+
+    size_t diff = 0;
+    for (size_t i = 0; i < a.frames() && i < b.frames(); ++i) {
+        if (a.samples[i] != b.samples[i]) ++diff;
+    }
+    check(diff == 0, "两次逐样本完全一致");
+}
+
 int main() {
     std::printf("=== 音效合成/混音自检 ===\n");
 
@@ -347,6 +484,10 @@ int main() {
     testVoiceStealing();
     testGain();
     testEmptyClips();
+    testAmbientLoopSeam();
+    testAmbientChannel();
+    testAmbientWraps();
+    testAmbientDeterminism();
 
     std::printf("\n=== 结果：%s（%d 项，失败 %d）===\n",
                 g_fail == 0 ? "PASS" : "FAIL", g_total, g_fail);

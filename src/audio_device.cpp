@@ -41,6 +41,11 @@ public:
         clips_ = makeDefaultClips(kSampleRate);
         mixer_.setClips(clips_);
 
+        // 环境音素材在这里生成一次（48 秒，约 9.2 MB float）。
+        // 生成耗时实测约 200ms（主要是混响），放在设备启动前一次性付清，
+        // 不进音频回调，也不拖慢每一帧。
+        mixer_.setAmbient(makeAmbient(48.0f, kSampleRate), kDefaultAmbientGain);
+
         ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
         cfg.playback.format   = ma_format_f32;
         cfg.playback.channels = kChannels;
@@ -85,6 +90,22 @@ public:
 
     void setMuted(bool m) { muted_ = m; }
     bool muted() const { return muted_; }
+
+    bool setAmbientEnabled(bool on) {
+        if (!started_) return false;
+        mixer_.setAmbientEnabled(on);
+        return mixer_.ambientEnabled();
+    }
+    bool ambientEnabled() const {
+        return const_cast<Engine*>(this)->mixer_.ambientEnabled();
+    }
+    void setAmbientGain(float g) {
+        if (!started_) return;
+        mixer_.setAmbientGain(g);
+    }
+    float ambientGain() const {
+        return const_cast<Engine*>(this)->mixer_.ambientGain();
+    }
 
     Mixer& mixer() { return mixer_; }
 
@@ -153,6 +174,12 @@ bool toggleMuted() {
     engine().setMuted(m);
     return m;
 }
+
+bool setAmbientEnabled(bool on) { return engine().setAmbientEnabled(on); }
+bool ambientEnabled() { return engine().ambientEnabled(); }
+bool toggleAmbient() { return engine().setAmbientEnabled(!engine().ambientEnabled()); }
+float ambientGain() { return engine().ambientGain(); }
+void setAmbientGain(float g) { engine().setAmbientGain(g); }
 
 Mixer& mixer() { return engine().mixer(); }
 

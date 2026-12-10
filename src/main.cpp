@@ -602,6 +602,11 @@ int main(int argc, char** argv) {
     bool useAudio = true;        // --noaudio：不启音频设备，用于对照测试
     bool audioMuted = false;     // --mute：启动时静音
     double audioGain = 0.8;      // --volume <0..1>：总音量
+    bool ambientOn = false;      // --ambient：启动时打开环境音乐（默认关）
+    double ambientGain = audio::kDefaultAmbientGain;   // --ambient-gain <0..1>
+    bool audioSelfTest = false;  // --audiotest：3 秒后报告设备帧数与环境音进度
+    bool audioSelfTestDone = false;
+    bool audioSelfTestPass = false;
 
     // 主循环分段计时累加器（--prof 时才更新，避免无谓的 steady_clock 调用）
     double mainLoopMs_ = 0.0, mainPollMs_ = 0.0;
@@ -652,6 +657,15 @@ int main(int argc, char** argv) {
             useAudio = false;
         } else if (std::strcmp(argv[i], "--mute") == 0) {
             audioMuted = true;
+        } else if (std::strcmp(argv[i], "--ambient") == 0) {
+            ambientOn = true;
+        } else if (std::strcmp(argv[i], "--audiotest") == 0) {
+            audioSelfTest = true;
+            ambientOn = true;   // 自检必须真的开着环境音，否则测不到播放
+            autoExitSeconds = 4.5;
+        } else if (std::strcmp(argv[i], "--ambient-gain") == 0 && i + 1 < argc) {
+            const double v = std::atof(argv[++i]);
+            ambientGain = (v < 0.0) ? 0.0 : (v > 1.0 ? 1.0 : v);
         } else if (std::strcmp(argv[i], "--volume") == 0 && i + 1 < argc) {
             const double v = std::atof(argv[++i]);
             audioGain = (v < 0.0) ? 0.0 : (v > 1.0 ? 1.0 : v);
@@ -1189,6 +1203,13 @@ int main(int argc, char** argv) {
             LOG_INFO << "音频已启动: " << audio::backendName()
                      << " " << audio::deviceSampleRate() << " Hz"
                      << (audioMuted ? "（静音）" : "");
+
+            // 环境音乐：素材在 audio::start() 里已合成好（48 秒无缝循环）。
+            // 这里只决定开不开、多大声。默认关，避免玩家没要求就听见音乐。
+            audio::setAmbientGain(static_cast<float>(ambientGain));
+            const bool amb = audio::setAmbientEnabled(ambientOn);
+            LOG_INFO << "环境音乐: " << (amb ? "开" : "关")
+                     << " 音量 " << audio::ambientGain();
         } else {
             LOG_WARN << "音频启动失败，本次运行无声音";
         }
@@ -1499,6 +1520,7 @@ int main(int argc, char** argv) {
         hs.audioOn = audio::isStarted();
         hs.audioMuted = audio::muted();
         hs.audioVoices = audio::mixer().activeVoices();
+        hs.ambientOn = audio::ambientEnabled();
 
         // 物品栏：拷贝一份快照给渲染线程（不传指针，避免数据竞争）
         hs.hotbarSlots = game::kHotbarSlots;
@@ -1900,6 +1922,28 @@ int main(int argc, char** argv) {
             glfwSetWindowShouldClose(window, GLFW_TRUE);
         }
 
+        // 音频设备自检：报告设备真正拉走了多少帧、环境音播到哪儿。
+        // 「设置成功」不等于「真的出声」——设备可能接受启动但不给回调，
+        // 也可能回调在跑而混音输出是静音。这两个数字合起来才排除了这两种情况。
+        if (audioSelfTest && (now - startTime) >= 3.0 && !audioSelfTestDone) {
+            audioSelfTestDone = true;
+            const uint64_t fr = audio::framesRendered();
+            const float prog = audio::mixer().ambientProgress();
+            std::printf("[audiotest] 3.0 秒内设备拉走 %llu 帧"
+                        "（期望约 %.0f = 3 秒 × %d Hz）\n",
+                        (unsigned long long)fr,
+                        3.0 * audio::deviceSampleRate(), audio::deviceSampleRate());
+            std::printf("[audiotest] 环境音进度 %.4f（0 表示没在播）\n", prog);
+            std::printf("[audiotest] 环境音开关 %s，音量 %.2f\n",
+                        audio::ambientEnabled() ? "开" : "关", audio::ambientGain());
+            const bool framesOk = fr > (uint64_t)(2.0 * audio::deviceSampleRate());
+            const bool progOk = prog > 0.0f;
+            std::printf("[audiotest] 判定: 设备回调%s，环境音%s\n",
+                        framesOk ? "在跑" : "没跑", progOk ? "在播" : "没播");
+            audioSelfTestPass = framesOk && progOk;
+            std::fflush(stdout);
+        }
+
         // 处理控制通道命令
         //
         // 必须放在菜单处理**之前**：菜单打开时下面会 continue 跳过游戏逻辑，
@@ -2263,6 +2307,12 @@ int main(int argc, char** argv) {
                 LOG_INFO << "音频 " << (m ? "已静音" : "已取消静音");
             }
 
+            // 环境音乐开关（N 键）
+            if (inputCtl.takeAmbientToggle()) {
+                const bool a = audio::toggleAmbient();
+                LOG_INFO << "环境音乐 " << (a ? "开" : "关");
+            }
+
             // 填充 HUD 数据（与 capture 路径共用同一个 lambda，避免两处漂移）
             fillHud();
             markHud = msSince();
@@ -2438,9 +2488,8 @@ int main(int argc, char** argv) {
     glfwTerminate();
 
     std::printf("[exit] 正常退出\n");
-    LOG_INFO << "正常退出";
-    // 显式关闭日志文件：Logger 是函数内静态单例，析构顺序不确定，
+    LOG_INFO << "正常退出";    // 显式关闭日志文件：Logger 是函数内静态单例，析构顺序不确定，
     // 不显式 close_file() 时缓冲区里的内容可能不会落盘（实测日志文件 0 字节）。
     logger::Logger::instance().close_file();
-    return 0;
+    return (audioSelfTest && !audioSelfTestPass) ? 1 : 0;
 }

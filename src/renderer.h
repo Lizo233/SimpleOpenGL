@@ -283,6 +283,7 @@ struct HudState {
     bool  audioOn = false;      // 设备是否启动成功
     bool  audioMuted = false;
     int   audioVoices = 0;      // 当前正在播的 voice 数，用于确认音效真的在响
+    bool  ambientOn = false;    // 环境音乐是否在放
 };
 
 // 菜单覆盖层快照。与 HudState 分开持有：
@@ -988,8 +989,9 @@ private:
         // 音频状态。voices 数字会随音效播放跳动，是「确实在发声」的
         // 可见证据——不用耳朵也能确认链路通。
         if (st.audioOn) {
-            std::snprintf(line, sizeof(line), "AUDIO %s  VOICES %d",
-                          st.audioMuted ? "MUTED" : "ON", st.audioVoices);
+            std::snprintf(line, sizeof(line), "AUDIO %s  VOICES %d%s",
+                          st.audioMuted ? "MUTED" : "ON", st.audioVoices,
+                          st.ambientOn ? "  AMB ON" : "");
         } else {
             std::snprintf(line, sizeof(line), "AUDIO OFF");
         }

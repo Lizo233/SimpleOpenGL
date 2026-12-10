@@ -71,3 +71,6 @@ experiments/*.exe
 saves/
 world.db.bak
 output_ore.png
+
+# 自检/验证中间产物
+_out/
