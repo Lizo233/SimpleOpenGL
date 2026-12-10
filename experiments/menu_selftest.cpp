@@ -9,6 +9,7 @@
 // 编译：build_menu_selftest.bat
 #include "../src/menu.h"
 #include "../src/worlds.h"
+#include "../src/menu_hittest.h"   // 鼠标命中测试（纯几何）
 
 #include <cmath>
 #include <cstdio>
@@ -276,6 +277,103 @@ void testEndToEnd() {
     CHECK(!m.blocksGameplay(), "步骤9 关闭后游戏输入恢复");
 }
 
+// 鼠标支持：moveTo 绝对定位
+//
+// 为什么单独测：鼠标点击走的是「渲染层发布行矩形 -> 主线程算出行号 ->
+// moveTo -> activate」这条链。moveTo 是其中唯一的逻辑层环节，
+// 其余都是坐标换算（靠截图/实机验）。它错了会让点击选中错误的项，
+// 而这种错在键盘操作下完全暴露不出来。
+void testMoveTo() {
+    std::printf("\n[test] moveTo 绝对定位（鼠标）\n");
+    game::MenuState m;
+
+    // 暂停菜单 3 项
+    m.open(game::MenuScreen::Pause);
+    CHECK(m.cursor() == 0, "初始光标在第 0 项");
+
+    m.moveTo(2);
+    CHECK(m.cursor() == 2, "moveTo(2) 直接跳到第 2 项");
+
+    m.moveTo(0);
+    CHECK(m.cursor() == 0, "moveTo(0) 跳回第 0 项");
+
+    // 越界应忽略而不是夹紧
+    m.moveTo(99);
+    CHECK(m.cursor() == 0, "moveTo(99) 越界被忽略，光标不变");
+    m.moveTo(-5);
+    CHECK(m.cursor() == 0, "moveTo(-5) 负下标被忽略，光标不变");
+
+    // 设置界面 9 项，测试滚动联动
+    m.open(game::MenuScreen::Settings);
+    CHECK(m.scroll() == 0, "设置界面初始不滚动");
+
+    // 跳到最后一项（kSettingCount-1），滚动应把它带进可见区
+    m.moveTo(game::kSettingCount - 1);
+    CHECK(m.cursor() == game::kSettingCount - 1, "moveTo 到最后一个设置项");
+    const int lastVisible = m.scroll() + game::MenuState::kVisibleRows - 1;
+    CHECK(m.cursor() <= lastVisible, "跳转后光标仍在可见区内");
+
+    // 跳回第一项，滚动应归零
+    m.moveTo(0);
+    CHECK(m.cursor() == 0, "moveTo(0) 回到第一个设置项");
+    CHECK(m.scroll() == 0, "跳回第一项后滚动归零");
+}
+
+// 鼠标命中测试的几何换算（MenuHitTest::rowAt）
+//
+// 这条链是「渲染线程发布行矩形 -> 主线程把光标坐标换成行号 -> moveTo」。
+// rowAt 是唯一的换算点，它错了就会点错行，而键盘操作完全暴露不出来
+// （键盘走 cursor 下标，不经坐标）。所以这里把边界情形逐个钉住。
+//
+// 实际值来自实机：1920x1080、scale=2 时暂停菜单的 hitbox 是
+// x=871 y=523 w=178 h=26（--menu pause 实测）。用它当样本，
+// 断言才有真实依据，不是凭空造的数字。
+void testHitTest() {
+    std::printf("\n[test] 鼠标命中测试几何\n");
+    render::MenuHitTest ht;
+    ht.rowX = 871.0f; ht.rowY = 523.0f; ht.rowW = 178.0f; ht.rowH = 26.0f;
+    ht.rowCount = 3;  ht.firstRowIndex = 0; ht.valid = true;
+
+    // 三行的中心点
+    CHECK(ht.rowAt(960, 523 + 13) == 0, "第 0 行中心 -> 行 0");
+    CHECK(ht.rowAt(960, 523 + 26 + 13) == 1, "第 1 行中心 -> 行 1");
+    CHECK(ht.rowAt(960, 523 + 52 + 13) == 2, "第 2 行中心 -> 行 2");
+
+    // 边界：左/上边界算本行，右/下边界算外面
+    CHECK(ht.rowAt(871, 523) == 0, "左上角 -> 行 0（闭区间）");
+    CHECK(ht.rowAt(871 + 178, 523 + 13) == -1, "右边界外 -> -1（开区间）");
+    CHECK(ht.rowAt(960, 523 + 78) == -1, "底边（第 3 行下方）-> -1");
+
+    // 行与行的分界：第 0 行最后一行像素 vs 第 1 行第一行像素
+    CHECK(ht.rowAt(960, 523 + 25) == 0, "y=548（行 0 最后一像素）-> 行 0");
+    CHECK(ht.rowAt(960, 523 + 26) == 1, "y=549（行 1 第一像素）-> 行 1");
+
+    // 面板外
+    CHECK(ht.rowAt(100, 100) == -1, "面板外左上 -> -1");
+    CHECK(ht.rowAt(1800, 1000) == -1, "面板外右下 -> -1");
+
+    // 未发布（渲染线程还没画过菜单）
+    render::MenuHitTest none;
+    CHECK(none.rowAt(960, 550) == -1, "未发布时任何点都 -> -1");
+
+    // rowCount=0
+    render::MenuHitTest empty = ht;
+    empty.rowCount = 0;
+    CHECK(empty.rowAt(960, 530) == -1, "rowCount=0 时 -> -1");
+
+    // 滚动：firstRowIndex 非 0 时，行号是「相对可见区」的，
+    // 调用方要自己加 firstRowIndex 才是逻辑下标。
+    render::MenuHitTest scrolled = ht;
+    scrolled.firstRowIndex = 5;
+    CHECK(scrolled.rowAt(960, 523 + 13) == 0, "滚动后第 0 可见行仍返回 0");
+    CHECK(scrolled.firstRowIndex + 0 == 5, "调用方加偏移得逻辑下标 5");
+
+    // rowTop：画高亮块和探针比对都用它
+    CHECK(ht.rowTop(0) == 523.0f, "rowTop(0) = 523");
+    CHECK(ht.rowTop(1) == 549.0f, "rowTop(1) = 549");
+    CHECK(ht.rowTop(2) == 575.0f, "rowTop(2) = 575");
+}
+
 } // namespace
 
 int main() {
@@ -289,6 +387,8 @@ int main() {
     testWorldSelect();
     testWorldHelpers();
     testEndToEnd();
+    testMoveTo();
+    testHitTest();
 
     std::printf("\n=== 结果：%s（%d 项，失败 %d）===\n",
                 g_fail == 0 ? "PASS" : "FAIL", g_total, g_fail);

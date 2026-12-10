@@ -377,6 +377,19 @@ private:
         auto* self = static_cast<Controller*>(glfwGetWindowUserPointer(w));
         if (!self) return;
 
+        // 菜单打开时，光标是可见的（GLFW_CURSOR_NORMAL），点击应该选中菜单项，
+        // 不是挖方块。所以菜单态下单独计数，不进 digClicks_。
+        //
+        // 注意位置判断在上一段的 !captured_ 分支之后：菜单打开时
+        // 鼠标必然未捕获，会先走上面那个 return。所以这里要放在
+        // captured_ 检查**之前**，否则菜单点击永远走不到。
+        if (self->menuOpen_) {
+            if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
+                ++self->menuClicks_;
+            }
+            return;
+        }
+
         // 未捕获时左键点击画面 -> 重新捕获（常见 FPS 交互），
         // 这一次点击只用于捕获，不再当作挖掘指令。
         //
@@ -540,7 +553,40 @@ public:
     /// 由主循环设置：菜单是否打开。
     /// 唯一作用是拦住「未捕获时点左键自动重新捕获」，
     /// 否则菜单里一点鼠标光标就被抓走了。
+    // 菜单打开时，左键点击**不**计入挖/放，而是单独记一次「菜单点击」。
+    // 位置在这里现取：主循环处理菜单时读一次就够，不必每帧轮询。
+    //
+    // 为什么不在回调里存坐标：菜单的命中矩形由渲染线程发布，
+    // 主线程处理输入时才知道点到了哪一行；回调里存坐标等于把
+    // 「取位置」和「用位置」拆到两个时刻，中间还隔着一次队列消费，
+    // 一旦同一帧有多次点击就对不上号了。这里只记次数，位置用当时的。
     void setMenuOpen(bool v) { menuOpen_ = v; }
+
+    // 菜单中的左键按下次数（取走即清零）
+    int takeMenuClicks() {
+        const int n = menuClicks_;
+        menuClicks_ = 0;
+        return n;
+    }
+    // 当前光标位置（窗口坐标，左上原点，y 向下）。
+    // 用 glfwGetCursorPos 现取而不是缓存：菜单打开时光标是可见的
+    // （GLFW_CURSOR_NORMAL），位置由系统维护，直接问系统最准。
+    void cursorPos(double& x, double& y) const {
+        glfwGetCursorPos(window_, &x, &y);
+    }
+
+    // ---- 自动化测试用：模拟「把鼠标移到某处再点一下」 ----
+    //
+    // 走真实路径而不是绕过它：先 glfwSetCursorPos 真的把系统光标移过去，
+    // 再累加一次菜单点击。这样 cursorPos() 读到的就是真实位置，
+    // 测的是「命中测试 + 光标读取 + 点击」整条链，而不是只测命中测试。
+    //
+    // 局限：glfwSetCursorPos 在 GLFW_CURSOR_DISABLED 下会被忽略，
+    // 所以只能在菜单打开（光标正常）时用。菜单态下正好符合。
+    void injectMenuClickAt(double x, double y) {
+        glfwSetCursorPos(window_, x, y);
+        ++menuClicks_;
+    }
 
     MenuInput takeMenuInput() {
         MenuInput m;
@@ -654,6 +700,7 @@ private:
     // 菜单是否打开。只影响「点击画面自动重新捕获」这一条：
     // 菜单开着时点左键不应该把鼠标捕获走。
     bool menuOpen_ = false;
+    int  menuClicks_ = 0;      // 菜单态左键按下次数（与 digClicks_ 分开）
 
     float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
     float virtualDx_ = 0.0f, virtualDy_ = 0.0f;

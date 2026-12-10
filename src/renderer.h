@@ -22,6 +22,7 @@
 #include "chunkmesh.h"
 #include "debugcube.h"
 #include "hud.h"
+#include "menu_hittest.h"   // MenuHitTest（纯几何，主线程与自检共用）
 #include "logger.h"
 #include "renderconfig.h"
 #include "frustum.h"
@@ -306,6 +307,18 @@ struct MenuOverlay {
     char  textInput[65] = {};      // 输入框当前内容（最多 64 字节）
     bool  textCaret = false;       // 光标闪烁用
 };
+
+// 菜单每行的屏幕矩形，供主线程做鼠标命中测试。
+//
+// 定义在 menu_hittest.h（纯几何、不依赖 GL），因为主线程的菜单输入
+// 和自检都要用它。这里只说明为什么要由渲染线程发布：
+//
+// 每行的位置取决于面板宽度、字号缩放、滚动偏移、可见行数——这些全在
+// drawMenu 里。主线程若另写一份同样的布局计算，改一处忘另一处，
+// 点击位置就会和画面对不上（而且这种错很隐蔽：只有点偏了几像素才察觉）。
+// 所以让**唯一算布局的地方**把结果发布出来，主线程只做「点在哪个矩形里」。
+//
+// 坐标系：像素，左上原点，y 向下，与 HUD/GLFW 光标一致，不需要翻转。
 
 // ---------------- 截图请求 / 结果 ----------------
 struct CaptureRequest {
@@ -1180,6 +1193,25 @@ private:
             ty += (float)lineH;
         }
 
+        // ---- 发布命中矩形（供主线程做鼠标点击） ----
+        // 用**绘制时算出来的同一组数字**，不另算一份：
+        //   X = 面板左边 + 6*scale（与选中行底色的左边界一致）
+        //   Y = 第一行文字顶 - 2*scale（与选中行底色的上边界一致）
+        //   宽 = 面板宽 - 12*scale，高 = lineH
+        // 也就是说：鼠标落在「高亮块」上就等于点中该行，视觉与行为同一口径。
+        {
+            MenuHitTest ht;
+            ht.rowX = px + (float)(6 * scale);
+            ht.rowY = py + (float)(pad + lineH * 2) - (float)(2 * scale);
+            ht.rowW = (float)(panelW - 12 * scale);
+            ht.rowH = (float)lineH;
+            ht.firstRowIndex = first;
+            ht.rowCount = last - first;
+            ht.valid = true;
+            std::lock_guard<std::mutex> lk(menuMutex_);
+            menuHitTest_ = ht;
+        }
+
         // 滚动提示：上下还有内容时在面板边缘标箭头
         if (first > 0) {
             b.textShadow(px + (float)panelW - (float)(14 * scale),
@@ -1308,6 +1340,13 @@ public:
     bool menuVisible() const {
         std::lock_guard<std::mutex> lk(menuMutex_);
         return menuOverlay_.screen != 0;
+    }
+
+    // 主线程调用：取最近一帧绘制时发布的菜单行矩形，用于鼠标命中测试。
+    // 没有画过菜单时返回 valid=false，调用方据此跳过命中测试。
+    MenuHitTest menuHitTest() const {
+        std::lock_guard<std::mutex> lk(menuMutex_);
+        return menuHitTest_;
     }
 
     // ---------------- HUD ----------------
@@ -1850,6 +1889,8 @@ private:
     // 共用一把锁会让「菜单开着的每帧」也多一次 HUD 拷贝。
     mutable std::mutex menuMutex_;
     MenuOverlay menuOverlay_;
+    // 最近一帧 drawMenu 发布的行矩形（渲染线程写，主线程读，共用 menuMutex_）
+    MenuHitTest menuHitTest_;
     // 显示开关：独立于 hudState_，setHudState 不会覆盖它。
     // 用 atomic 而不是放进 mutex，是因为它只需要单次读/写，没有复合操作。
     std::atomic<bool> hudVisible_{true};

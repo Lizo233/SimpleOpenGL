@@ -125,6 +125,24 @@ public:
     }
     int cursor() const { return cursor_; }
 
+    // 直接跳到某一行（鼠标悬停/点击用）。
+    //
+    // 为什么需要它：moveUp/moveDown 是**相对**移动，循环调用会把中间
+    // 经过的每一行都当成一次「光标经过」。现在没有副作用所以无害，
+    // 但一旦将来给 moveDown 加上音效或预览，鼠标划过 5 行就会连响 5 次。
+    // 绝对定位一次到位，语义也更直白。
+    //
+    // 越界直接忽略而不是夹紧：调用方传进来的下标来自渲染层发布的
+    // 可见行区间，越界说明两侧对不上（渲染刚滚动、逻辑还没同步），
+    // 这时保持原状比夹到一个可能错误的行更安全。
+    void moveTo(int index) {
+        const int n = itemCount();
+        if (n <= 0) return;
+        if (index < 0 || index >= n) return;
+        cursor_ = index;
+        ensureVisible();
+    }
+
     // 可见行数（界面高度有限，设置项超过就得滚动）
     static constexpr int kVisibleRows = 8;
     // 首行始终可见的最大下标：滚动的判据

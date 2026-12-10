@@ -597,6 +597,18 @@ private:
                 }
                 canon = "char";
                 break;   // count 已在循环里处理，别再叠加
+            } else if (key == "click") {
+                // 模拟「把鼠标移到 (x,y) 再点一下」。
+                // 必须给坐标：菜单的命中测试靠光标位置，
+                // 只给点击次数等于点在一个不知道在哪的地方。
+                double xv = 0.0, yv = 0.0;
+                if (!jsonFindNumber(raw, "x", xv) || !jsonFindNumber(raw, "y", yv)) {
+                    return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                           ",\"error\":\"missing_xy\",\"usage\":\"menu key=click x=.. y=..\"}";
+                }
+                input_.injectMenuClickAt(xv, yv);
+                canon = "click";
+                break;   // 点击不需要重复
             } else if (key == "text") {
                 // 直接设置输入框内容（跳过逐字符 char 回调），
                 // 供自动化一步到位填世界名

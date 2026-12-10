@@ -1705,6 +1705,40 @@ int main(int argc, char** argv) {
             }
             std::printf("[menu] 截图界面 = %d（1=暂停 2=选存档 3=设置）\n",
                         menuTestScreen);
+
+            // 打印渲染线程发布的命中矩形。
+            // 这组数字必须和截图里「高亮块」的实际像素位置一致——
+            // 鼠标点击靠它定位，偏了就会点错行。这里只打印，由
+            // experiments/menu_hit_probe 扫 PNG 找高亮块再比对。
+            {
+                const render::MenuHitTest ht = renderer.menuHitTest();
+                if (ht.valid) {
+                    std::printf("[menu] hitbox x=%.1f y=%.1f w=%.1f h=%.1f rows=%d first=%d\n",
+                                ht.rowX, ht.rowY, ht.rowW, ht.rowH,
+                                ht.rowCount, ht.firstRowIndex);
+
+                    // 命中测试自验：把「点击每行中心」换算回行号，
+                    // 必须等于该行本身。这验证的是 rowAt 与发布的矩形
+                    // 自洽（坐标换算的端到端），不依赖窗口或真实鼠标。
+                    if (menuTestScreen == 1) {
+                        bool allOk = true;
+                        for (int i = 0; i < ht.rowCount; ++i) {
+                            const double cx = (double)ht.rowX + (double)ht.rowW * 0.5;
+                            const double cy = (double)ht.rowTop(i) + (double)ht.rowH * 0.5;
+                            const int got = ht.rowAt(cx, cy);
+                            if (got != i) {
+                                std::printf("[menu] 命中自验失败：第 %d 行中心 -> 行 %d\n",
+                                            i, got);
+                                allOk = false;
+                            }
+                        }
+                        std::printf("[menu] 命中自验：%d 行中心点全部命中自身 = %s\n",
+                                    ht.rowCount, allOk ? "是" : "否");
+                    }
+                } else {
+                    std::printf("[menu] hitbox 未发布（渲染线程还没画过菜单）\n");
+                }
+            }
         }
 
         const char* outPath = captureSide ? "output_side.png"
@@ -1911,6 +1945,62 @@ int main(int argc, char** argv) {
             }
 
             if (menu.isOpen()) {
+                // ---------------- 鼠标：悬停高亮 + 点击选中 ----------------
+                // 命中矩形由渲染线程在 drawMenu 里发布（见 render::MenuHitTest），
+                // 主线程不另算一份布局——两份几何必然漂移，点了会偏。
+                //
+                // 处理顺序：先鼠标后键盘。这样同一帧里鼠标点中某行之后，
+                // 键盘的上下移动是在「已经选中」的基础上再挪，符合直觉；
+                // 反过来会让鼠标选中被上一帧的键盘状态覆盖。
+                {
+                    const render::MenuHitTest ht = renderer.menuHitTest();
+                    if (ht.valid && ht.rowCount > 0) {
+                        double mx = 0.0, my = 0.0;
+                        inputCtl.cursorPos(mx, my);
+
+                        // 光标落在第几行（换算逻辑在 MenuHitTest::rowAt，
+                        // 主循环与自检共用同一份，不各写一遍）
+                        const int hoverRow = ht.rowAt(mx, my);
+
+                        // 悬停即移动光标。用 menu.moveTo 而不是循环 moveDown：
+                        // 循环会把中间经过的行都「过一遍」，若将来 moveDown
+                        // 带上音效/副作用就会连响好几声。
+                        if (hoverRow >= 0) {
+                            menu.moveTo(ht.firstRowIndex + hoverRow);
+                        }
+
+                        // 点击：落在哪一行就激活哪一行
+                        const int clicks = inputCtl.takeMenuClicks();
+                        if (clicks > 0 && hoverRow >= 0) {
+                            // 先确保光标在点击的那一行（避免悬停与点击
+                            // 不同帧时点到旧位置）
+                            menu.moveTo(ht.firstRowIndex + hoverRow);
+                            const int act = (menu.screen() == game::MenuScreen::Pause)
+                                          ? menu.activatePause()
+                                          : menu.activate();
+                            if (menu.screen() == game::MenuScreen::Settings) {
+                                if (act == 0)      menu.open(game::MenuScreen::Pause);
+                                else if (act == 1) menu.close();
+                            } else if (menu.screen() == game::MenuScreen::Pause) {
+                                if (act == 1)      menu.open(game::MenuScreen::Settings);
+                                else if (act == 2) {
+                                    LOG_INFO << "菜单：保存并退出";
+                                    glfwSetWindowShouldClose(window, GLFW_TRUE);
+                                } else if (act == 0) {
+                                    menu.close();
+                                }
+                            }
+                            syncMenuCapture();
+                        } else {
+                            // 点在面板外：把点击丢掉，不要漏到游戏输入里
+                            inputCtl.takeMenuClicks();
+                        }
+                    } else {
+                        // 渲染线程还没发布矩形（菜单刚开、还没画过一帧）：
+                        // 点击先攒着不清，下一帧就能用上。
+                    }
+                }
+
                 for (int i = 0; i < mi.up; ++i)   menu.moveUp();
                 for (int i = 0; i < mi.down; ++i) menu.moveDown();
 
