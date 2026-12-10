@@ -70,3 +70,4 @@ experiments/glfw3.dll
 experiments/*.exe
 saves/
 world.db.bak
+output_ore.png

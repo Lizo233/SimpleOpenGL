@@ -97,12 +97,28 @@ inline void generateChunkTerrain(Chunk& chunk, const terrain::Config& cfg) {
                     id = cfg.undergroundBlock;
                 }
 
-                // 洞穴：只挖石头层，不动草/泥土/基岩。
-                // 为什么要限制方块类型而不是只靠 surfaceGuard：
-                // 陡坡处同一列的 hi 在相邻两格可能差十几格，仅按「距地表几格」
-                // 判断会在坡面上开出缺口。直接限定「只挖 undergroundBlock」
-                // 是最稳的约束——草和泥土永远不会被挖掉。
-                if (caves && id == cfg.undergroundBlock &&
+                // 只有石头层可以被动（挖洞、换矿）。草/泥土/基岩是地形骨架，
+                // 一旦允许替换，陡坡处同一列的 hi 在相邻两格可能差十几格，
+                // 坡面上就会开出缺口。限定「只动 undergroundBlock」是最稳的约束。
+                const bool carvable = (id == cfg.undergroundBlock);
+
+                // ---- 第一步：放矿 ----
+                // 顺序很关键，这里是照 Minecraft 的 chunk 生成流水线来的：
+                //   fill（噪声填石头）→ surface（表层 + 矿脉）→ carvers（挖洞）
+                // 矿石在挖洞**之前**写入，所以洞穴会把矿脉一并挖掉一部分，
+                // 于是洞壁上能看到矿石——这正是 MC 里「下洞找矿」的由来。
+                //
+                // 如果反过来先挖洞再放矿，矿只会出现在实心岩石里，
+                // 洞壁上永远干干净净，洞穴就失去了「往下挖的理由」。
+                if (carvable) {
+                    const uint8_t ore = terrain::oreAt(wx, wy, wz, hi, cfg);
+                    if (ore != 0) id = ore;
+                }
+
+                // ---- 第二步：挖洞 ----
+                // 矿和石头一样可被挖穿（carvable 已经涵盖了两者）：
+                // 洞穴挖到矿脉时会吃掉一部分，剩下的矿块就露在洞壁上。
+                if (caves && carvable &&
                     caveField.isCaveAt(lx, ly, lz, hi, cfg)) {
                     id = kBlockAir;
                 }

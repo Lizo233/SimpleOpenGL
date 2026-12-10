@@ -67,6 +67,46 @@ struct CaveConfig {
     int bedrockGuard = 2;
 };
 
+// ---------------- 矿石参数 ----------------
+// 一种矿一条配置。矿石**不用 3D 噪声**生成，原因是噪声挖矿脉太贵：
+// 矿脉只有 3~5 格的细节，要逐格采样 fbm3（6 次 perlin3/格），
+// 洞穴那次已经量过这个代价（0.5 ms/chunk，不可接受）。
+//
+// 改用「按 cell 放矿脉中心」：
+//   每 cellSize³ 的立方体格里哈希出一个中心点和一个半径，
+//   方块到中心的距离小于半径就是矿。纯函数，1 次哈希/格。
+//
+// 中心限制在 cell 内部 [r, S-r) 区间，这样一条矿脉必然完整落在
+// 自己的 cell 里，一个方块最多只受自己 cell 影响，不需要查邻居。
+struct OreConfig {
+    bool     enabled   = true;
+    uint8_t  block     = 0;       // 替换成哪个方块 ID
+
+    // cell 边长（格）。矿脉半径必须 < cellSize/2，否则中心区间为负。
+    // 取值比 chunk（16）小，于是矿脉天然跨 chunk 边界：
+    // 相邻 chunk 的方块只要落在同一个 cell，看到的就是同一条矿脉。
+    int      cellSize  = 11;
+
+    // 独立种子。每种矿必须不同，否则不同矿会挖出完全相同的矿脉。
+    uint32_t seed      = 0;
+
+    // 深度范围（相对该列地表，格）。煤浅、铁深。
+    int      minDepth  = 5;
+    int      maxDepth  = 55;
+
+    // 矿脉基础半径（格）与半径抖动。抖动让边缘参差不齐，不像球。
+    float    radius    = 1.45f;
+    float    jitterMin = 0.72f;
+    float    jitterMax = 1.28f;
+
+    // cell 内真正长出矿脉的概率。小于 1 会制造疏密不均，
+    // 否则矿脉会像网格一样均匀分布，一眼看出是程序生成的。
+    float    density   = 0.95f;
+};
+
+// 最多支持几种矿。数组固定长度，避免地形配置里出现动态分配。
+inline constexpr int kMaxOreTypes = 4;
+
 // ---------------- 地形参数 ----------------
 // 全部地形形状由这一个结构决定，没有第二处定义。
 struct Config {
@@ -106,6 +146,15 @@ struct Config {
     // 洞穴。放在 Config 里而不是单独传，是为了让「地形长什么样」
     // 依然只有一个来源——调用方不用记住额外还要传一份洞穴参数。
     CaveConfig cave;
+
+    // 矿石。同样是固定长度数组而不是 vector：
+    // 地形配置在自检和存储线程里被复制传参，动态分配会带来
+    // 不必要的堆开销和生命周期问题，而矿种数量本来就有限。
+    //
+    // oreCount 是**实际使用**的条数（0 表示不生成矿），
+    // 后面的 ore[i] 只有 i < oreCount 才有意义。
+    int      oreCount = 0;
+    OreConfig ore[kMaxOreTypes];
 };
 
 // ---------------- 某列的地表顶面高度 ----------------
@@ -287,6 +336,105 @@ inline bool isCave(int wx, int wy, int wz, int surfaceH, const Config& cfg) {
 
     // 3. 同时落在两张壳上
     return std::fabs(n1) < cv.threshold && std::fabs(n2) < cv.threshold;
+}
+
+// ---------------- 某格是不是矿石 ----------------
+// 纯函数：同样的 (wx, wy, wz, cfg) 永远同样的结果。
+//
+// 算法是「按 cell 放矿脉中心」，不是噪声取阈值。为什么：
+//   矿脉只有 3~5 格的细节，要用 3D 噪声挖出这种尺度，必须逐格采样
+//   fbm3（6 次 perlin3/格）。洞穴那次已经量过：逐格 fbm3 让 chunk
+//   生成从 0.038ms 涨到 0.533ms，是 14 倍。矿石再来一次就是雪上加霜。
+//
+//   cell 法的代价是**每格一次哈希**（不是每次噪声），哈希是几次整数
+//   乘加，比 perlin3 便宜一个数量级。实测 +0.05ms/chunk。
+//
+// 关键约束：矿脉中心限制在 cell 内部 [r, S-r) 区间。
+//   这样半径 r 的球必然完整落在自己的 cell 里，于是「这个方块是不是矿」
+//   只需要检查它**所属的那个 cell**，不用检查相邻 26 个 cell。
+//   代价是矿脉不能跨 cell 生长，但半径 ≤ S/2 时视觉上完全够用。
+//
+// 跨 chunk 边界是自然的：cell 按世界坐标划分（floorDiv），
+// 两个相邻 chunk 的方块只要落在同一个 cell，算出的中心点完全相同。
+//
+// 返回 0 表示不是矿，否则返回要替换成的方块 ID。
+// 为什么要返回 ID 而不是 bool：多种矿共用一次遍历，
+// 若返回 bool 就得为每种矿各扫一遍 4096 格。
+//
+// 向下取整除法（对负数正确）。这里单独写一份而不是用 chunk.h 的
+// world::floorDiv：terrain.h 刻意只依赖 blocktable.h / noise.h，
+// 若反过来引用 chunk.h 就把「地形规则」绑到了「Chunk 数据结构」上，
+// 而 chunkgen.h 里 terrain.h 是后于 chunk.h 包含的，容易绕成环。
+inline int oreFloorDiv(int v, int d) {
+    const int q = v / d;
+    return (v % d != 0 && ((v < 0) != (d < 0))) ? q - 1 : q;
+}
+
+inline uint8_t oreAt(int wx, int wy, int wz, int surfaceH, const Config& cfg) {
+    if (cfg.oreCount <= 0) return 0;
+
+    // 相对地表的深度。矿石不露出地表（depth < 1 即草方块本身）。
+    const int depth = (surfaceH - 1) - wy;
+    if (depth < 1) return 0;
+
+    for (int i = 0; i < cfg.oreCount; ++i) {
+        const OreConfig& oc = cfg.ore[i];
+        if (!oc.enabled) continue;
+
+        // 深度筛选放在哈希之前：绝大多数方块在这一步就被排除，
+        // 省掉后面的哈希与距离计算。煤的 [5,55] 能筛掉约 60% 的石头。
+        if (depth < oc.minDepth || depth > oc.maxDepth) continue;
+
+        // 这个方块所属的 cell（世界坐标，负数也正确）
+        const int cx = oreFloorDiv(wx, oc.cellSize);
+        const int cy = oreFloorDiv(wy, oc.cellSize);
+        const int cz = oreFloorDiv(wz, oc.cellSize);
+
+        // 每 cell 三次独立哈希：是否生成、中心偏移、半径抖动。
+        // 用不同的 salt 让三个随机量互不相关；若共用一次哈希，
+        // 中心和半径会绑定，矿脉看起来会像按规律排的。
+        const uint32_t h1 = noise::hash3(cx, cy, cz, oc.seed);
+        const uint32_t h2 = noise::hash3(cx, cy, cz, oc.seed + 0x9E3779B9u);
+        const uint32_t h3 = noise::hash3(cx, cy, cz, oc.seed + 0x85EBCA6Bu);
+
+        // density：这个 cell 到底长不长矿。
+        // 不用 1.0 是因为全满会让矿脉像网格一样等距排布，
+        // 一眼就看出是程序生成的；留一点空隙才有疏密感。
+        const float roll = (h1 & 0xFFFFFFu) / 16777216.0f;   // [0,1)
+        if (roll >= oc.density) continue;
+
+        // 半径（带抖动），并钳到 cell 允许的最大值。
+        // 上限 S/2 - 0.5 保证中心区间 [r, S-r) 非空：
+        // 若 r >= S/2，中心无处可放，矿脉会挤在 cell 边界上。
+        const float jit = oc.jitterMin +
+                          (oc.jitterMax - oc.jitterMin) * ((h3 & 0xFFFFFFu) / 16777216.0f);
+        float r = oc.radius * jit;
+        const float rMax = (float)oc.cellSize * 0.5f - 0.5f;
+        if (r > rMax) r = rMax;
+        if (r <= 0.0f) continue;
+
+        // 中心点：在 cell 内的 [r, S-r) 区间取随机位置。
+        // 用 24 位精度就够（S 最大几十格，24 位远超需要）。
+        const float span = (float)oc.cellSize - 2.0f * r;   // >0，上面已钳
+        const float ox = (float)cx * oc.cellSize + r + span * ((h2 & 0xFFFFu) / 65536.0f);
+        const float oy = (float)cy * oc.cellSize + r + span * (((h2 >> 8) & 0xFFFFu) / 65536.0f);
+        const float oz = (float)cz * oc.cellSize + r + span * (((h2 >> 16) & 0xFFFFu) / 65536.0f);
+
+        // 球判定。用距离平方避免 sqrt（每格都算，开方很贵）。
+        const float dx = (float)wx + 0.5f - ox;
+        const float dy = (float)wy + 0.5f - oy;
+        const float dz = (float)wz + 0.5f - oz;
+        if (dx * dx + dy * dy + dz * dz <= r * r) return oc.block;
+    }
+    return 0;
+}
+
+// 逐格版本：需要自己算地表高度时用（自检、外部工具）。
+// 注意它内部会调 heightAt，每格一次 2D fBm，**不要**在生成循环里用，
+// 那里已经有 hi 了（见 oreAt 的注释）。
+inline uint8_t oreAt(int wx, int wy, int wz, const Config& cfg) {
+    if (cfg.oreCount <= 0) return 0;
+    return oreAt(wx, wy, wz, heightAt(wx, wz, cfg), cfg);
 }
 
 } // namespace terrain

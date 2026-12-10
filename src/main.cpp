@@ -236,8 +236,18 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
             const int stoneTop = h - 1 - d - 1;
             if (layerOk && stoneTop > expectBedrock) {
                 const uint8_t sb = w.blockAt(x, stoneTop, z);
-                const bool okStone = (sb == cfg.undergroundBlock) ||
-                                     (cfg.cave.enabled && sb == world::kBlockAir);
+                // 石头层顶面那格可能是三种东西，都算分层正确：
+                //   石头本身、被洞穴挖空（空气）、或恰好长了一簇矿。
+                // 矿石这条是 2026-12-10 加矿石后补的——之前只认石头/空气，
+                // 加了矿石后这个断言会随机失败（取决于那格有没有矿），
+                // 属于「实现变了判据没跟上」的典型。
+                bool okStone = (sb == cfg.undergroundBlock) ||
+                               (cfg.cave.enabled && sb == world::kBlockAir);
+                if (!okStone) {
+                    for (int oi = 0; oi < cfg.oreCount; ++oi) {
+                        if (cfg.ore[oi].enabled && sb == cfg.ore[oi].block) { okStone = true; break; }
+                    }
+                }
                 if (!okStone) layerOk = false;
             }
             if (layerOk) ++layeredOk;
@@ -270,6 +280,106 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
                       (layeredPct >= 99.9);
     std::printf("[under] 判据: 全部 100%% = %s\n", pass ? "是" : "否");
     std::printf("[under] 结论 = %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+// 矿石可见性自校验：两层证据，缺一不可。
+//
+// 为什么不能只数方块：数方块只能证明「矿石进了 World」，
+// 证明不了「画出来了」——贴图层号写错、面剔除写错、被邻居挡住，
+// 数据都对但屏幕上什么都没有。
+//
+// 为什么不能只数像素：画面里出现暗色斑点也可能是阴影、也可能是石头纹理，
+// 无法区分「这是矿石」还是「这是别的东西恰好长得像」。
+//
+// 所以两层各管一段：
+//   数据层：相机周围一定范围内，World 里的煤/铁矿块数量（证明存在且位置对）
+//   像素层：画面里「煤那种极暗像素」与「铁那种暖色像素」的占比
+//          （证明真的渲染出来了）
+//
+// 像素判据的数值来自贴图实测（assets/textures/*.png，16×16）：
+//   石头   均值 (126,126,126)，无暗像素（sum<150 的占 0%）
+//   煤矿   均值 (106,106,105)，暗像素占 9%
+//   铁矿   均值 (136,129,123)，R 比 B 高 13，暖色
+// 所以「暗像素显著多于 0」和「暖色像素存在」都能把矿和石头分开。
+static bool selfCheckOre(world::World& w, const terrain::Config& cfg,
+                         int camX, int camY, int camZ,
+                         const std::vector<unsigned char>& rgb,
+                         int width, int height, const char* outPath) {
+    // ---------------- 1. 数据层 ----------------
+    // 相机前方 16×8×16 的盒子里数矿块。
+    // 范围与 ore_view 搜索时用的视野一致（8 格深、±2 格横向）。
+    int coal = 0, iron = 0, stone = 0, air = 0, other = 0;
+    const int reach = 16;
+    for (int dx = -4; dx <= 4; ++dx) {
+        for (int dy = -4; dy <= 4; ++dy) {
+            for (int dz = -reach; dz <= 0; ++dz) {
+                const uint8_t b = w.blockAt(camX + dx, camY + dy, camZ + dz);
+                if (b == world::kBlockCoalOre)      ++coal;
+                else if (b == world::kBlockIronOre) ++iron;
+                else if (b == world::kBlockStone)   ++stone;
+                else if (b == world::kBlockAir)     ++air;
+                else                                ++other;
+            }
+        }
+    }
+    std::printf("[ore] 相机 (%d,%d,%d) 前方 16 格内：煤 %d  铁 %d  石头 %d  空气 %d  其他 %d\n",
+                camX, camY, camZ, coal, iron, stone, air, other);
+
+    // 判据 1：视野里必须有矿。ore_view 搜索时报告 53 个矿块，
+    // 这里给一个宽松下限 10——搜索用的是更宽的锥形范围，
+    // 而这里是严格盒子，数量必然更少，但绝不能是 0。
+    const bool hasOreInWorld = (coal + iron) >= 10;
+
+    // 判据 2：矿块密度合理。矿占石头约 1.35%（煤 1.075% + 铁 0.275%），
+    // 但这里统计的是**相机附近**的方块，而相机特意选在矿脉旁边，
+    // 所以比例必然远高于全局密度。反过来说，若比例高得离谱
+    // （比如超过 50%），说明矿石生成失控，整片都是矿。
+    const int solidSeen = coal + iron + stone + other;
+    const double oreOfSolid = solidSeen > 0
+                                  ? 100.0 * (coal + iron) / (double)solidSeen : 0.0;
+    std::printf("[ore] 实心块 %d 中矿占 %.1f%%（全局密度应约 1.35%%）\n",
+                solidSeen, oreOfSolid);
+    const bool densitySane = (oreOfSolid > 0.0) && (oreOfSolid < 50.0);
+
+    // ---------------- 2. 像素层 ----------------
+    long darkPixels = 0;     // 煤的暗斑点
+    long warmPixels = 0;     // 铁的暖色
+    long totalPixels = 0;
+    if (width > 0 && height > 0) {
+        totalPixels = (long)width * height;
+        for (long i = 0; i < totalPixels; ++i) {
+            const int r = rgb[i * 3 + 0], g = rgb[i * 3 + 1], b = rgb[i * 3 + 2];
+            // 煤：三通道都很暗。石头的暗部在雾+光照下不会低到这个程度
+            // （实测石头贴图最暗像素 sum 也在 250 以上）。
+            if (r + g + b < 120) ++darkPixels;
+            // 铁：暖色（R 明显高于 B）。石头是中性灰，R≈B；
+            // 铁的 R-B 差 13，经过光照缩放后仍保持正比。
+            else if (r > b + 14 && r > 60 && g > b) ++warmPixels;
+        }
+    }
+    const double darkPct = totalPixels ? 100.0 * darkPixels / (double)totalPixels : 0.0;
+    const double warmPct = totalPixels ? 100.0 * warmPixels / (double)totalPixels : 0.0;
+    std::printf("[ore] 画面：极暗像素 %.3f%%（煤斑点）  暖色像素 %.3f%%（铁）\n",
+                darkPct, warmPct);
+
+    // 判据 3：画面里必须出现煤那种极暗像素。
+    // 下限 0.02% = 1920×1080 里的 414 个像素，约等于 1~2 个矿块可见面积
+    // （一格矿在 8 格距离约占屏幕 1/20000 到 1/5000）。
+    // 上限 20% 防「整个画面都黑」（那说明相机埋在方块里）。
+    const bool coalVisible = (darkPct >= 0.02) && (darkPct <= 20.0);
+
+    // 判据 4：暖色像素不能是 0（铁贴图必然带暖色），
+    // 但铁比煤稀有，视野里可能没有，所以这条只作观测不硬判。
+    std::printf("[ore] 判据: 视野有矿 = %s, 密度合理 = %s, 煤可见 = %s\n",
+                hasOreInWorld ? "是" : "否",
+                densitySane ? "是" : "否",
+                coalVisible ? "是" : "否");
+
+    std::printf("[ore] 请打开 %s 目视确认矿脉形状与贴图\n", outPath);
+
+    const bool pass = hasOreInWorld && densitySane && coalVisible;
+    std::printf("[ore] 结论 = %s\n", pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -481,6 +591,7 @@ int main(int argc, char** argv) {
     bool captureSide = false;    // 侧面视角：看地形剖面，验证地下是实心的
     bool showcaseMode = false;   // 方块展示：相机前摆一排全部方块，验贴图
     bool caveShotMode = false;   // 洞穴视角：相机放进地下空腔，验洞穴形状
+    bool oreShotMode  = false;   // 矿石视角：相机对准洞壁上暴露的矿，验矿石生成
     int  menuTestScreen = 0;     // --menu：截图时显示哪个菜单界面（0=不显示）
     bool hudOnStartup = true;    // HUD 默认开启
     bool hudExplicit = false;    // 命令行是否显式指定了 --hud
@@ -562,6 +673,12 @@ int main(int argc, char** argv) {
             // 数字自检只能证明「某处是空气」，证明不了「看起来像隧道」。
             captureMode = true;
             caveShotMode = true;
+        } else if (std::strcmp(argv[i], "--ore") == 0) {
+            // --ore：把相机放进洞穴、对准洞壁上暴露的矿石拍一张。
+            // 数字自检能证明「矿生成了、密度对」，但证明不了
+            // 「贴图接得对、矿脉看起来是一簇而不是散点」——这只能看。
+            captureMode = true;
+            oreShotMode = true;
         } else if (std::strcmp(argv[i], "--menu") == 0 && i + 1 < argc) {
             // --menu pause|settings|worlds：截图时直接显示某个菜单界面。
             // 菜单是交互界面，不这样做就没法自动出图核对排版；
@@ -689,6 +806,34 @@ int main(int argc, char** argv) {
     terrainCfg.dirtDepth        = 3;                      // 泥土层厚度
     terrainCfg.undergroundBlock = world::kBlockStone;     // 泥土层以下全石头
     terrainCfg.baseBlock        = world::kBlockBedrock;   // y=0 基岩
+
+    // 矿石：煤浅、铁深，两种矿用不同种子避免矿脉重合。
+    // 密度按 ore_probe 实测调过——煤占石头约 1.07%、铁约 0.27%（铁是煤的 1/4），
+    // 矿脉大小 p50=6 格、p90=15 格，与 MC 的煤脉 1~17 / 铁脉 1~9 量级吻合。
+    // 数值改动后必须重跑 experiments/ore_selftest 验证密度仍在区间内。
+    terrainCfg.oreCount = 2;
+    {
+        terrain::OreConfig& coal = terrainCfg.ore[0];
+        coal.enabled  = true;
+        coal.block    = world::kBlockCoalOre;
+        coal.cellSize = 11;
+        coal.seed     = 7001u;
+        coal.minDepth = 5;
+        coal.maxDepth = 55;
+        coal.radius   = 1.56f;
+        coal.density  = 0.95f;
+    }
+    {
+        terrain::OreConfig& iron = terrainCfg.ore[1];
+        iron.enabled  = true;
+        iron.block    = world::kBlockIronOre;
+        iron.cellSize = 9;
+        iron.seed     = 7002u;
+        iron.minDepth = 14;
+        iron.maxDepth = 70;
+        iron.radius   = 1.15f;
+        iron.density  = 0.40f;
+    }
 
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
@@ -1354,6 +1499,13 @@ int main(int argc, char** argv) {
         if (caveShotMode) {
             caveCamX = -124; caveCamY = 15; caveCamZ = 164;
         }
+        // 矿石截图相机：由 experiments/ore_view.cpp 离线搜出来。
+        // 它在加载范围内找「相机在洞里 + 周围够空 + 视线方向矿块最多」的格子。
+        // 实测 (128,51,92) 深度 15，朝 -Z 视线内 53 个矿块。
+        int oreCamX = 0, oreCamY = 0, oreCamZ = 0;
+        if (oreShotMode) {
+            oreCamX = 128; oreCamY = 51; oreCamZ = 92;
+        }
 
         if (showcaseMode) {
             // 方块展示：在相机前方摆一排全部方块，每种一格，间隔一格空隙。
@@ -1404,6 +1556,15 @@ int main(int argc, char** argv) {
                             true, (float)caveCamZ);
             // 平视前方（-Z），略微下俯看清洞底
             player.setLook(true, 0.0f, true, -5.0f, false, 0.0f);
+        } else if (oreShotMode) {
+            // 矿石视角：同样在洞里，但朝 -Z 正对着一片暴露的矿脉。
+            // 位置由 experiments/ore_view.cpp 搜出（它同时要求「周围够空」
+            // 和「视线方向矿块最多」，所以既不会糊在石头里也不会拍到空地）。
+            player.setPose(true, (float)oreCamX, true, (float)oreCamY,
+                            true, (float)oreCamZ);
+            // 俯角压到 -25°：洞穴空腔可能通到地表，平视会拍到一片天空。
+            // 压低视线让画面主要是地面和近处墙面，矿脉才看得清。
+            player.setLook(true, 0.0f, true, -25.0f, false, 0.0f);
         } else {
             // 固定到俯视地面的视角：看得见草地方块、天空、地平线。
             // 相机高度必须相对「地形实际高度」定位，不能写死：
@@ -1516,7 +1677,8 @@ int main(int argc, char** argv) {
                         menuTestScreen);
         }
 
-        const char* outPath = captureSide ? "output_side.png" : "output.png";
+        const char* outPath = captureSide ? "output_side.png"
+                            : (oreShotMode ? "output_ore.png" : "output.png");
         renderer.requestCapture(outPath, 1);
         render::CaptureResult capRes;
         bool got = false;
@@ -1557,6 +1719,15 @@ int main(int argc, char** argv) {
                                 caveCamX, caveCamY, caveCamZ, h0, h0 - 1 - caveCamY);
                     std::printf("[cave] 请打开 %s 目视确认洞穴形状\n", outPath);
                     pass = true;
+                } else if (oreShotMode) {
+                    // 矿石截图：两层证据，缺一不可。
+                    //  1. 数据层：直接在**已加载的世界**里数相机附近的矿石块。
+                    //     这证明「矿石真的进了 World，不是只存在于生成函数里」。
+                    //  2. 像素层：统计画面里矿石贴图的颜色占比。
+                    //     这证明「矿石真的被画出来了，不是被剔除/被遮挡」。
+                    // 只有两层都对，才能说「矿石在游戏里可见」。
+                    pass = selfCheckOre(gameWorld, terrainCfg, oreCamX, oreCamY, oreCamZ,
+                                        capRes.pixels, capRes.width, capRes.height, outPath);
                 } else {
                     pass = selfCheckScene(capRes.pixels, capRes.width, capRes.height);
                 }
