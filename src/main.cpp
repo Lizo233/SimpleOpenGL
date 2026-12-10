@@ -1409,6 +1409,20 @@ int main(int argc, char** argv) {
     // ---------------- HUD 状态填充 ----------------
     // 取数在这里做——只有主线程认识 Player / World / RenderConfig，
     // 渲染器只负责把这些数字画出来（不反向依赖）。
+    // 主循环单轮耗时的平滑值。
+    //
+    // 口径：从「上次填 HUD」到「这次填 HUD」的间隔，也就是一整轮的周期
+    // （含末尾的 sleep_for(1ms)）。为什么在这里测而不是在循环末尾测：
+    // 填 HUD 是每轮必做的一步，两处调用点（菜单分支和正常分支）都覆盖，
+    // 且测出来的值当场就能用，不必等下一轮（否则 HUD 会滞后一帧）。
+    //
+    // 为什么用 EMA 而不是窗口均值：窗口累加器在中途读到的只是窗口内总和，
+    // 会从 0 一路涨上去，看起来像剧烈抖动（DRAW 那次已经踩过这个坑）。
+    // α=0.1 约 10 轮收敛，与渲染线程的 drawMsEma_ 取同一个口径，
+    // 两个数放一起才有可比性。
+    double lastHudFillTime = 0.0;
+    double loopMsEma = 0.0;
+
     // 抽成 lambda 是因为 capture 路径和主循环都需要填同一份数据，
     // 两处各写一遍会漂移（改了一处忘另一处）。
     auto fillHud = [&]() {
@@ -1418,6 +1432,22 @@ int main(int argc, char** argv) {
         // draw 阶段耗时由渲染线程测、这里只是取一份原子快照。
         // 不做平滑：渲染线程那边已经做过指数滑动平均了。
         hs.drawMs = renderer.drawMs();
+
+        // 主循环单轮耗时（主线程侧，本函数自己平滑）
+        {
+            const double t = glfwGetTime();
+            if (lastHudFillTime > 0.0) {
+                const double one = (t - lastHudFillTime) * 1000.0;
+                // 夹紧：首次调用、断点调试、窗口被拖动后会出现巨大的间隔，
+                // 直接喂给 EMA 会让 HUD 上显示一个几十秒的假值，
+                // 之后要几十轮才收敛回来。超过 1 秒的一律按 1000ms 计。
+                const double clamped = (one > 0.0 && one < 1000.0) ? one : 1000.0;
+                loopMsEma += (clamped - loopMsEma) * 0.1;
+            }
+            lastHudFillTime = t;
+        }
+        hs.loopMs = (float)loopMsEma;
+
         hs.px = player.pos().x;
         hs.py = player.pos().y;
         hs.pz = player.pos().z;
@@ -2277,11 +2307,12 @@ int main(int argc, char** argv) {
             if (++mainProfCount_ >= 120) {
                 const auto& ls = loader.stats();
                 std::printf("[mainprof] loop=%.2fms poll=%.2f "
-                            "max=%.2fms long16.7=%d | frame=%lld loops=%lld | "
+                            "max=%.2fms long16.7=%d | loopEma=%.2f | "
+                            "frame=%lld loops=%lld | "
                             "scans=%lld center=%lld(%lld,%lld,%lld) bY=%d "
                             "pending=%d up=%lld/%lld\n",
                             mainLoopMs_ / mainProfCount_, mainPollMs_ / mainProfCount_,
-                            mainMaxMs_, mainLongFrames_,
+                            mainMaxMs_, mainLongFrames_, loopMsEma,
                             renderer.frame(), mainLoopCount,
                             ls.scanBuilds, ls.centerChanges,
                             ls.centerChangesX, ls.centerChangesY, ls.centerChangesZ,

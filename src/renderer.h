@@ -235,6 +235,11 @@ struct HudState {
     // 本帧 draw 阶段耗时（毫秒，渲染线程侧的平滑值）。
     // 只在 HUD 上显示，不参与任何逻辑判断。
     float drawMs = 0.0f;
+    // 主循环单轮耗时（毫秒，主线程侧的平滑值）。
+    // 与 drawMs 是两个线程的两个量：drawMs 是渲染线程「提交绘制」那一段，
+    // loopMs 是主线程从一轮开头到下一轮开头的整段（含事件、命令、
+    // 物理、上传排队、HUD 填充）。两者不能相加也不能互相推断。
+    float loopMs = 0.0f;
 
     // 位置与视角
     float px = 0.0f, py = 0.0f, pz = 0.0f;
@@ -916,6 +921,13 @@ private:
         // draw 阶段耗时。单列一行而不是塞进上一行：FPS 是每秒平均，
         // 看不出单帧的 draw 成本；两个数放一起容易被误读成同一量纲。
         std::snprintf(line, sizeof(line), "DRAW %.2fms", (double)st.drawMs);
+        rows.push_back(line);
+
+        // 主循环单轮耗时。与 DRAW 并列但不同源：
+        //   DRAW = 渲染线程提交绘制的耗时
+        //   LOOP = 主线程一整轮的耗时（事件/命令/物理/排队/HUD 填充）
+        // 两个数各自能独立超标，放一起才能判断「谁在拖」。
+        std::snprintf(line, sizeof(line), "LOOP %.2fms", (double)st.loopMs);
         rows.push_back(line);
 
         std::snprintf(line, sizeof(line), "XYZ %.3f %.3f %.3f",
