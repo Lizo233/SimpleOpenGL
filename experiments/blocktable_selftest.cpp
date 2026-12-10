@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <set>
 
 #include "blocktable.h"
@@ -89,15 +90,57 @@ static void testTint() {
         grass.tint[0] < 0.999f || grass.tint[1] < 0.999f || grass.tint[2] < 0.999f;
     check(grassTinted, "草方块是染色方块");
 
-    // 平原草色应为 #91BD59
+    // 草色 tint 的判据：**不再断言某个固定十六进制值**，而是断言
+    // 「顶面染色后的颜色 == 侧面绿带的颜色」这个真正要满足的性质。
+    //
+    // 为什么改：原来这里写死 #91BD59（MC colormap 的平原草色），但那个值
+    // 配上我们的侧面贴图（已上色的成品图，不经 tint）会让顶面暗 30%，
+    // 接缝处出现一道明显的色差横线。tint 必须由「让两个面相等」反推，
+    // 而不是照抄别处的常量——所以断言也该检查这个等式，不是那个数字。
+    //
+    // 两个输入都是实测常量（experiments/grass_probe 直接从 PNG 算出来）：
+    //   草顶灰度图均值        (147.4, 147.4, 147.4)
+    //   草侧绿带(y=0..2)均值  (110.9, 160.2,  67.0)
+    const double kTopGrayMean   = 147.4;
+    const double kSideGreen[3]  = { 110.9, 160.2, 67.0 };
+
     std::printf("  草色 tint = (%.3f, %.3f, %.3f) ≈ #%02X%02X%02X\n",
                 grass.tint[0], grass.tint[1], grass.tint[2],
                 (int)(grass.tint[0] * 255 + 0.5f),
                 (int)(grass.tint[1] * 255 + 0.5f),
                 (int)(grass.tint[2] * 255 + 0.5f));
-    check((int)(grass.tint[0] * 255 + 0.5f) == 0x91, "R = 0x91");
-    check((int)(grass.tint[1] * 255 + 0.5f) == 0xBD, "G = 0xBD");
-    check((int)(grass.tint[2] * 255 + 0.5f) == 0x59, "B = 0x59");
+
+    // 染色后的顶面颜色
+    const double topTinted[3] = {
+        kTopGrayMean * grass.tint[0],
+        kTopGrayMean * grass.tint[1],
+        kTopGrayMean * grass.tint[2],
+    };
+    std::printf("  顶面染色后 = (%.1f, %.1f, %.1f)，侧面绿带 = (%.1f, %.1f, %.1f)\n",
+                topTinted[0], topTinted[1], topTinted[2],
+                kSideGreen[0], kSideGreen[1], kSideGreen[2]);
+
+    // 欧氏距离 < 8：这是图集层面的口径（不含 mipmap/雾/过滤，
+    // 那些留到截图层的 experiments/grass_seam 去验，那里阈值是 20）。
+    {
+        double d2 = 0.0;
+        for (int c = 0; c < 3; ++c) {
+            const double d = topTinted[c] - kSideGreen[c];
+            d2 += d * d;
+        }
+        const double dist = std::sqrt(d2);
+        std::printf("  欧氏距离 %.2f\n", dist);
+        check(dist < 8.0, "顶面染色后与侧面绿带一致");
+    }
+
+    // 绿色通道必须是最大分量：草是绿的。这条防「tint 抄错行」这类
+    // 会把草染成灰或蓝的低级错误。
+    check(grass.tint[1] > grass.tint[0] && grass.tint[0] > grass.tint[2],
+          "tint 分量满足 G > R > B（草是绿的）");
+
+    // 染色不得把任何像素推出 255：预乘是在 8bit 上做的，溢出会截断成白斑。
+    // 灰度图实测最大值约 200（grass_probe 输出），乘 G 分量后必须仍在界内。
+    check(200.0 * grass.tint[1] <= 255.0, "tint 不会让最亮像素溢出");
 
     // 除草方块外，其余全部不染色。
     // 这条断言保护的是「预乘方案的前提」：只有草顶是灰度图需要染，
