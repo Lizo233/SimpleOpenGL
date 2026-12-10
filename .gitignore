@@ -74,3 +74,6 @@ output_ore.png
 
 # 自检/验证中间产物
 _out/
+
+# 过程目录
+_work/
