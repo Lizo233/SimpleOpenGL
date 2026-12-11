@@ -9,25 +9,40 @@ set "PATH=%MSC%\bin\Hostx64\x64;%SDK%\bin\%SDKVER%\x64;%PATH%"
 set "INCLUDE=%MSC%\include;%SDK%\Include\%SDKVER%\ucrt;%SDK%\Include\%SDKVER%\um;%SDK%\Include\%SDKVER%\shared"
 set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
 
+rem Runtime artifacts live under .local\ (see src\paths.h for the layout).
 if not exist .local\build mkdir .local\build
 
 set "INC=/I src /I src\third_party /I src\third_party\glad /I src\third_party\GLFW /I src\third_party\glm /I src\third_party\sqlite /I src\third_party\miniaudio"
 set "LIBS=/link /LIBPATH:libs glfw3dll.lib opengl32.lib user32.lib gdi32.lib shell32.lib ws2_32.lib winmm.lib ole32.lib"
 
-rem ---- ?????????????? ----
+rem ---- Strip build-machine absolute paths from the binaries ----
 rem
-rem ???? __FILE__?MSVC ??????????**????**???
-rem simplegl.exe ???? C:\Users\<???>\... ???????????
-rem ???????????????????????????????
-rem ??????????????
+rem The logging macros use __FILE__, and MSVC expands it to the ABSOLUTE
+rem path of the header as resolved on disk. That baked strings like
+rem C:\Users\<name>\...\src\renderer.h into simplegl.exe: it leaked the
+rem builder's username and directory layout into the shipped binary, and
+rem made the build non-reproducible across machines.
 rem
-rem /d1trimfile:<??> ????????? __FILE__ ?????????
-rem ???? src\xxx.h??? MSVC ??????/d ?? = ?????
-rem ? cl ???????????
+rem /d1trimfile:<prefix> makes the compiler remove that prefix from
+rem __FILE__, leaving a relative path. It is an undocumented MSVC switch
+rem (/d prefix means "do not advertise"), but cl accepts it and it does
+rem not change any other behaviour.
 rem
-rem ?????????????????????????????
-rem %CD% ?????? cd /d "%~dp0" ???????????
-set "TRIM="/d1trimfile:%CD%""
+rem Two traps, both found by measurement:
+rem
+rem   1. The path contains spaces, so the whole switch must be quoted.
+rem      Unquoted, it is split into two arguments and the compile fails
+rem      with "unrecognized source file type".
+rem
+rem   2. The trailing separator must be written as TWO backslashes. With
+rem      one backslash the trailing \" escapes the closing quote (the
+rem      C runtime quoting rules), the argument is swallowed, and cl
+rem      reports "missing source file name". With none at all the result
+rem      keeps a leading backslash: __FILE__ becomes "\src\renderer.h".
+rem      With \\ the result is exactly "src\renderer.h".
+rem
+rem %CD% is guaranteed to be the repo root by the cd /d above.
+set "TRIM="/d1trimfile:%CD%\\""
 
 rem ---- SQLite amalgamation (compiled and cached separately) ----
 rem sqlite3.c is 9.5MB and takes ~10s to compile. It almost never changes,
@@ -89,7 +104,8 @@ cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /W3 %INC% %TRIM% ^
    /Fe:gctl.exe /Fo:.local\build\ %LIBS%
 if errorlevel 1 (echo CLI_BUILD_FAILED & exit /b 1)
 
-rem ???? DLL ??? exe ??????????? 0xC0000135??? DLL?
+rem Copy the DLL next to the exe, otherwise it fails with 0xC0000135
+rem (STATUS_DLL_NOT_FOUND) before main() runs.
 copy /Y libs\glfw3.dll . >nul
 
 echo BUILD_OK
