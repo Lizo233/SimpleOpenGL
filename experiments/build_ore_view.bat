@@ -10,6 +10,6 @@ set "INCLUDE=%MSC%\include;%SDK%\Include\%SDKVER%\ucrt;%SDK%\Include\%SDKVER%\um
 set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
 if not exist build mkdir build
 echo === building ore_view ===
-cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src ore_view.cpp /Fe:ore_view.exe /Fo:build\
+cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src ore_view.cpp /Fe:ore_view.exe /Fo:..\.local\build\
 if errorlevel 1 (echo ORE_VIEW_BUILD_FAILED & exit /b 1)
 echo ORE_VIEW_BUILD_OK

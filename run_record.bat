@@ -2,15 +2,15 @@
 REM Run the game with per-frame recording. Everything you do is logged to a CSV.
 REM
 REM Usage:
-REM   run_record.bat                  -> fps_normal.csv  (GLFW 普通鼠标模式)
-REM   run_record.bat --rawmouse       -> fps_raw.csv     (原始输入 WM_INPUT)
+REM   run_record.bat                  -> fps_normal.csv  (GLFW ??????)
+REM   run_record.bat --rawmouse       -> fps_raw.csv     (???? WM_INPUT)
 REM
 REM Every other argument is passed through to the game.
 cd /d "%~dp0"
 
-set "OUT=fps_normal.csv"
+set "OUT=.local\work\fps_normal.csv"
 echo %* | find /i "--rawmouse" >nul
-if not errorlevel 1 set "OUT=fps_raw.csv"
+if not errorlevel 1 set "OUT=.local\work\fps_raw.csv"
 
 echo === Mode: %OUT% ===
 simplegl.exe --record %OUT% %*

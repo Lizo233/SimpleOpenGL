@@ -41,6 +41,7 @@
 #include "gctl.h"
 #include "input.h"
 #include "logger.h"
+#include "paths.h"
 #include "player.h"
 #include "renderer.h"
 #include "sky.h"
@@ -580,11 +581,14 @@ int main(int argc, char** argv) {
     // 设置控制台编码集为 UTF-8
     std::locale::global(std::locale("en_US.UTF-8"));
 
-    // 启动日志系统：先确保 log 目录存在，再打开带时间戳的日志文件
-    create_log_directory();
+    // 启动日志系统：先建好整个运行期目录布局，再打开带时间戳的日志文件。
+    // 目录布局集中在 paths.h，不在各处各写一个字符串。
+    const bool layoutOk = paths::ensureLayout();
     logger::Logger::instance().set_level(logger::Level::Debug);
-    logger::Logger::instance().open_file((std::string)"log/" + get_current_time_str() + ".log");
-    LOG_INFO << "日志系统已启动";
+    logger::Logger::instance().open_file(std::string(paths::kLogDir) + "/"
+                                       + get_current_time_str() + ".log");
+    LOG_INFO << "日志系统已启动（数据目录 " << paths::kLocalDir << "，"
+             << (layoutOk ? "布局正常" : "部分目录创建失败") << "）";
 
     bool controlEnabled = false;
     bool captureMode = false;
@@ -1179,7 +1183,9 @@ int main(int argc, char** argv) {
     bool storageOk = false;
     if (useStorage) {
         world::StorageConfig scfg;
-        scfg.dbPath = worldDbPath.empty() ? std::string("world.db") : worldDbPath;
+        scfg.dbPath = worldDbPath.empty()
+                ? (std::string(paths::kSavesDir) + "/" + game::kDbName)
+                : worldDbPath;
         scfg.terrain = terrainCfg;
         storageOk = storage.open(scfg);
         if (storageOk) {
@@ -1763,9 +1769,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        const char* outPath = captureSide ? "output_side.png"
-                            : (oreShotMode ? "output_ore.png" : "output.png");
-        renderer.requestCapture(outPath, 1);
+        const std::string outPath = std::string(paths::kOutDir) + "/"
+                                  + (captureSide ? "output_side.png"
+                                     : (oreShotMode ? "output_ore.png" : "output.png"));
+        renderer.requestCapture(outPath.c_str(), 1);
         render::CaptureResult capRes;
         bool got = false;
         for (int i = 0; i < 300 && !got; ++i) {
@@ -1782,7 +1789,7 @@ int main(int argc, char** argv) {
             std::printf("[verify] 截图: %dx%d frame=%lld\\n",
                         capRes.width, capRes.height, capRes.frame);
             // 读回 PNG 与内存像素逐字节比对，证明编码无损
-            pass = verifyPngRoundTrip(outPath, capRes.pixels, capRes.width, capRes.height);
+            pass = verifyPngRoundTrip(outPath.c_str(), capRes.pixels, capRes.width, capRes.height);
             if (pass) {
                 if (menuTestScreen > 0) {
                     // --menu 截图：菜单把整幅画面压暗了 45%，草地占比必然低于
@@ -1803,7 +1810,7 @@ int main(int argc, char** argv) {
                     const int h0 = terrain::heightAt(caveCamX, caveCamZ, terrainCfg);
                     std::printf("[cave] 相机在 (%d,%d,%d)，地表高度 %d，深度 %d 格\n",
                                 caveCamX, caveCamY, caveCamZ, h0, h0 - 1 - caveCamY);
-                    std::printf("[cave] 请打开 %s 目视确认洞穴形状\n", outPath);
+                    std::printf("[cave] 请打开 %s 目视确认洞穴形状\n", outPath.c_str());
                     pass = true;
                 } else if (oreShotMode) {
                     // 矿石截图：两层证据，缺一不可。
@@ -1813,7 +1820,7 @@ int main(int argc, char** argv) {
                     //     这证明「矿石真的被画出来了，不是被剔除/被遮挡」。
                     // 只有两层都对，才能说「矿石在游戏里可见」。
                     pass = selfCheckOre(gameWorld, terrainCfg, oreCamX, oreCamY, oreCamZ,
-                                        capRes.pixels, capRes.width, capRes.height, outPath);
+                                        capRes.pixels, capRes.width, capRes.height, outPath.c_str());
                 } else {
                     pass = selfCheckScene(capRes.pixels, capRes.width, capRes.height);
                 }

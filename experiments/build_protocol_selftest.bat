@@ -8,7 +8,7 @@ set "SDKVER=10.0.26100.0"
 set "PATH=%MSC%\bin\Hostx64\x64;%SDK%\bin\%SDKVER%\x64;%PATH%"
 set "INCLUDE=%MSC%\include;%SDK%\Include\%SDKVER%\ucrt;%SDK%\Include\%SDKVER%\um;%SDK%\Include\%SDKVER%\shared"
 set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
-cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src protocol_selftest.cpp /Fe:protocol_selftest.exe /Fo:build\
+cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src protocol_selftest.cpp /Fe:protocol_selftest.exe /Fo:..\.local\build\
 if errorlevel 1 ( echo PROTO_BUILD_FAILED & exit /b 1 )
 echo PROTO_BUILD_OK
 protocol_selftest.exe

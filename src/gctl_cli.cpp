@@ -31,6 +31,8 @@
 #include <string>
 #include <vector>
 
+#include "paths.h"
+
 #pragma comment(lib, "ws2_32.lib")
 
 static int readPortFile(const char* path) {
@@ -128,10 +130,12 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 端口发现顺序：--port > --port-file > 默认文件
+    // 端口发现顺序：--port > --port-file > 默认位置
+    // 默认位置从 paths.h 取，不在这里另写字符串；额外再试一次
+    // 上一级目录，方便从 experiments/ 或别的子目录里直接调用。
     if (port <= 0 && !portFile.empty()) port = readPortFile(portFile.c_str());
-    if (port <= 0) port = readPortFile("control/port.txt");
-    if (port <= 0) port = readPortFile("../control/port.txt");
+    if (port <= 0) port = readPortFile((std::string(paths::kControlDir) + "/port.txt").c_str());
+    if (port <= 0) port = readPortFile((std::string("../") + paths::kControlDir + "/port.txt").c_str());
 
     if (port <= 0) {
         std::fprintf(stderr, "{\"ok\":false,\"error\":\"port_not_found\"}\n");

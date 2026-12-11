@@ -10,6 +10,6 @@ set "INCLUDE=%MSC%\include;%SDK%\Include\%SDKVER%\ucrt;%SDK%\Include\%SDKVER%\um
 set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
 if not exist build mkdir build
 echo === building worldloader_selftest ===
-cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src /I ..\src\third_party /I ..\src\third_party\glm worldloader_selftest.cpp /Fe:worldloader_selftest.exe /Fo:build\
+cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src /I ..\src\third_party /I ..\src\third_party\glm worldloader_selftest.cpp /Fe:worldloader_selftest.exe /Fo:..\.local\build\
 if errorlevel 1 (echo LOADER_BUILD_FAILED & exit /b 1)
 echo LOADER_BUILD_OK

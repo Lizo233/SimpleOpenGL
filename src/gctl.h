@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "logger.h"
+#include "paths.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -68,7 +69,7 @@ public:
     Server& operator=(const Server&) = delete;
 
     // 启动监听。enabled=false 时直接返回 true（控制通道关闭）
-    bool start(bool enabled, const char* portFileDir = "control") {
+    bool start(bool enabled, const char* portFileDir = paths::kControlDir) {
         if (!enabled) {
             enabled_ = false;
             return true;

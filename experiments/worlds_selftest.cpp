@@ -101,8 +101,12 @@ void testHelpers() {
     std::printf("\n[2] 路径与格式化\n");
     CHECK(game::joinPath("saves", "a") == "saves\\a", "joinPath 补反斜杠");
     CHECK(game::joinPath("saves\\", "a") == "saves\\a", "已有反斜杠不重复");
-    CHECK(game::worldDir("Foo") == "saves\\Foo", "worldDir");
-    CHECK(game::worldDbPath("Foo") == "saves\\Foo\\world.db", "worldDbPath");
+    // 期望值从常量派生，不写死目录名——目录布局由 paths.h 单源决定，
+    // 写死会让"改布局"看起来像"功能坏了"（实测：搬进 .local/saves 后
+    // 这两条断言失败，但代码是对的）。
+    CHECK(game::worldDir("Foo") == game::joinPath(game::kSavesDir, "Foo"), "worldDir");
+    CHECK(game::worldDbPath("Foo") == game::joinPath(game::joinPath(game::kSavesDir, "Foo"), "world.db"),
+          "worldDbPath");
 
     CHECK(game::stripDbSuffix("world.db") == "world", "world.db -> world");
     CHECK(game::stripDbSuffix("WORLD.DB") == "WORLD", "大写后缀也去掉");

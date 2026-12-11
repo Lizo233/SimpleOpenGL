@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+#include "paths.h"
+
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
@@ -43,7 +45,8 @@
 namespace game {
 
 // ---------------- 固定布局 ----------------
-inline constexpr const char* kSavesDir = "saves";
+// 目录位置统一来自 paths.h，不在这里另写一份字符串。
+inline constexpr const char* kSavesDir = paths::kSavesDir;
 inline constexpr const char* kTrashDir = "回收站";
 inline constexpr const char* kDbName = "world.db";
 

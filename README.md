@@ -48,7 +48,7 @@ build.bat
 simplegl.exe --control              开启控制通道（默认关闭）
 simplegl.exe --control --seconds 60 60 秒后自退
 simplegl.exe --frames 300           300 帧后自退
-simplegl.exe --capture              离屏渲染 + 自校验 + 存 output.png
+simplegl.exe --capture              离屏渲染 + 自校验 + 存 .local/out/output.png
 simplegl.exe --world my.db          指定存档文件（默认 world.db）
 simplegl.exe --nostore              不读写存档，用于对照测试
 simplegl.exe --noaudio              不启音频设备
@@ -61,7 +61,7 @@ simplegl.exe --menu settings        截图时直接显示某个菜单界面（pa
 simplegl.exe --cave                 把相机放进地下洞穴截图（核对隧道形状）
 ```
 
-控制通道启动后把真实端口写入 `control/port.txt`，`gctl.exe` 自动读取。
+控制通道启动后把真实端口写入 `.local/control/port.txt`，`gctl.exe` 自动读取。
 
 ### 存档
 
@@ -1201,7 +1201,7 @@ gctl quit                       # 让游戏自己退出
 
 它跑三条校验链：
 
-1. **PNG 往返校验** — 用 `stb_image_write` 写 `output.png`，再用 `stb_image` 读回，
+1. **PNG 往返校验** — 用 `stb_image_write` 写 `.local/out/output.png`，再用 `stb_image` 读回，
    与内存像素逐字节比对，要求零差异。
 2. **场景自校验** — 统计画面里的草地与天空像素：
    - 草地（偏绿）占比 ≥ 35%（相机俯视 25°，地面应占主要部分）
@@ -1227,7 +1227,7 @@ gctl quit                       # 让游戏自己退出
 
 ## 日志
 
-低频关键节点写入 `log/*.log`，高频逐帧输出保留控制台。
+低频关键节点写入 `.local/log/*.log`，高频逐帧输出保留控制台。
 
 | 类型 | 去向 | 例子 |
 |---|---|---|

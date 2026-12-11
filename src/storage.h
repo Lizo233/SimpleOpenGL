@@ -36,6 +36,7 @@
 #include "chunk.h"
 #include "chunkgen.h"
 #include "terrain.h"
+#include "paths.h"
 
 // SQLite 的 C 接口。用它而不是 winsqlite3.dll：
 //   - 系统自带的 winsqlite3 是 3.43.2，版本随 Windows 更新漂移；
@@ -48,7 +49,8 @@ namespace world {
 // ---------------- 存储配置 ----------------
 struct StorageConfig {
     // 数据库文件路径。相对路径按进程工作目录解析。
-    std::string dbPath = "world.db";
+    // 默认落在存档目录下；目录布局统一由 paths.h 提供。
+    std::string dbPath = std::string(paths::kSavesDir) + "/world.db";
 
     // 地形参数：库里没有这一块时按它现生成。
     // 必须与主线程用的完全一致，否则存档区域与新区接不上。

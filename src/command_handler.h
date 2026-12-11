@@ -20,6 +20,7 @@
 
 #include "gctl.h"
 #include "audio.h"
+#include "paths.h"
 #include "input.h"
 #include "player.h"
 #include "raycast.h"
@@ -194,7 +195,7 @@ private:
         std::string path;
         if (!jsonFindString(raw, "path", path) || path.empty()) {
             char def[128];
-            std::snprintf(def, sizeof(def), "shots/f%06lld.png", renderer_.frame());
+            std::snprintf(def, sizeof(def), "%s/f%06lld.png", paths::kShotsDir, renderer_.frame());
             path = def;
         }
         // 交给渲染线程执行，主线程在 pollCapture 里取结果后再回包

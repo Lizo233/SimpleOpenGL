@@ -10,6 +10,6 @@ set "INCLUDE=%MSC%\include;%SDK%\Include\%SDKVER%\ucrt;%SDK%\Include\%SDKVER%\um
 set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
 if not exist build mkdir build
 echo === building grass_seam ===
-cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src /I ..\src\third_party grass_seam.cpp /Fe:grass_seam.exe /Fo:build\
+cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src /I ..\src\third_party grass_seam.cpp /Fe:grass_seam.exe /Fo:..\.local\build\
 if errorlevel 1 (echo GRASS_SEAM_BUILD_FAILED & exit /b 1)
 echo GRASS_SEAM_BUILD_OK

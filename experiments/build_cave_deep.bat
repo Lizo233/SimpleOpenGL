@@ -10,6 +10,6 @@ set "INCLUDE=%MSC%\include;%SDK%\Include\%SDKVER%\ucrt;%SDK%\Include\%SDKVER%\um
 set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
 if not exist build mkdir build
 echo === building cave_deep ===
-cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src cave_deep.cpp /Fe:cave_deep.exe /Fo:build\
+cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src cave_deep.cpp /Fe:cave_deep.exe /Fo:..\.local\build\
 if errorlevel 1 (echo CAVEDEEP_BUILD_FAILED & exit /b 1)
 echo CAVEDEEP_BUILD_OK

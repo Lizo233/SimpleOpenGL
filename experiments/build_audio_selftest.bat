@@ -12,7 +12,7 @@ set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
 
 rem Pure DSP test: includes audio.h only, links no audio library.
 rem Does not need miniaudio, so this stays FAST to build.
-cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /W3 /I ..\src audio_selftest.cpp /Fe:audio_selftest.exe /Fo:build\
+cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /W3 /I ..\src audio_selftest.cpp /Fe:audio_selftest.exe /Fo:..\.local\build\
 if errorlevel 1 (
   echo AUDIO_BUILD_FAILED
   exit /b 1

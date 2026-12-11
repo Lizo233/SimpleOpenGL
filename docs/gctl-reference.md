@@ -17,7 +17,7 @@ Agent 在**运行时**操控游戏的完整接口。所有命令都经过实测�
 # 1. 启动游戏并开启控制通道
 .\simplegl.exe --control --seconds 300
 
-# 2. 查询状态（gctl.exe 自动从 control/port.txt 读端口）
+# 2. 查询状态（gctl.exe 自动从 .local/control/port.txt 读端口）
 .\gctl.exe state
 
 # 3. 改位姿 + 截图
@@ -37,15 +37,15 @@ Agent 在**运行时**操控游戏的完整接口。所有命令都经过实测�
 游戏启动时绑定 `127.0.0.1:0`（系统分配端口），把真实端口写进：
 
 ```
-control/port.txt      ← 一行纯数字
+.local/control/port.txt  ← 一行纯数字
 ```
 
 `gctl.exe` 按以下顺序查找端口：
 
 1. `--port <数字>`
 2. `--port-file <路径>`
-3. `./control/port.txt`
-4. `../control/port.txt`
+3. `.local/control/port.txt`
+4. `../.local/control/port.txt`
 
 ### 安全边界
 
@@ -426,7 +426,7 @@ ID 越界同样拒绝（`block id out of range` 并带上 `max`）。
 #### `capture` — 截图
 
 ```powershell
-gctl capture                 # 自动命名 shots/f001234.png
+gctl capture                 # 自动命名 .local/shots/f001234.png
 gctl capture shots/a.png     # 指定路径
 ```
 

@@ -1,79 +1,33 @@
+# ---------------------------------------------------------------------------
+# 运行期数据：全部落在 .local/ 下（见 src/paths.h 的布局说明）
+#
+# 目录布局是单源的：代码里所有运行期路径都来自 paths.h，所以这里只需要
+# 一条规则就够，不必再为 log/ shots/ control/ saves/ 各写一行。
+# ---------------------------------------------------------------------------
+.local/
+
 # 构建产物
-build/
-out/
 *.obj
-*.exe
 *.pdb
 *.ilk
 *.lib
 !libs/*.lib
-
-# 运行时产物
-control/
-shots/
-log/
-*.log
-
-# 世界存档（运行时生成，不入库）
-world.db
-world.db-shm
-world.db-wal
-*.db
-*.db-shm
-*.db-wal
-
-# 临时诊断输出
-a.txt
-b.txt
-d.txt
-e1.txt
-e2.txt
-run_out.txt
-run_err.txt
-*_err.txt
-
-# 自校验输出
-output.png
-output_side.png
+*.exe
 
 # 复制到运行目录的 DLL（源在 libs/）
 /glfw3.dll
+experiments/glfw3.dll
+
+# 自检脚本的临时输出
+experiments/_*.txt
+
+# 世界存档（历史遗留位置；新位置在 .local/saves/ 下已被 .local/ 覆盖）
+*.db
+*.db-shm
+*.db-wal
+world.db.bak
 
 # IDE
 .vs/
 CMakeSettings.json
 CMakeUserPresets.json
-
-t# 诊断日志（t1.txt / t2.txt ...）
-t[0-9].txt
-_o.txt
-pout.txt
-
-# 诊断临时输出
-_c1.txt
-_c2.txt
-_fps.txt
-_p.txt
-_n.txt
-_y.txt
-experiments/_fs.txt
-experiments/_o.txt
-experiments/_h.txt
-output_cull_*.png
-
-# 逐帧记录（--record 产物，本地诊断用）
-fps.csv
-fps_*.csv
-_r[0-9]*.txt
-_[a-z0-9]*.txt
-experiments/glfw3.dll
-experiments/*.exe
-saves/
-world.db.bak
-output_ore.png
-
-# 自检/验证中间产物
-_out/
-
-# 过程目录
-_work/

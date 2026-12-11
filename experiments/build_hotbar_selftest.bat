@@ -10,7 +10,7 @@ set "PATH=%MSC%\bin\Hostx64\x64;%SDK%\bin\%SDKVER%\x64;%PATH%"
 set "INCLUDE=%MSC%\include;%SDK%\Include\%SDKVER%\ucrt;%SDK%\Include\%SDKVER%\um;%SDK%\Include\%SDKVER%\shared"
 set "LIB=%MSC%\lib\x64;%SDK%\Lib\%SDKVER%\ucrt\x64;%SDK%\Lib\%SDKVER%\um\x64"
 
-cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src /I ..\src\third_party /I ..\src\third_party\glad /I ..\src\third_party\GLFW /I ..\src\third_party\glm hotbar_selftest.cpp /Fe:hotbar_selftest.exe /Fo:build\
+cl /nologo /std:c++20 /EHsc /utf-8 /MD /O2 /I ..\src /I ..\src\third_party /I ..\src\third_party\glad /I ..\src\third_party\GLFW /I ..\src\third_party\glm hotbar_selftest.cpp /Fe:hotbar_selftest.exe /Fo:..\.local\build\
 if errorlevel 1 (
   echo HOTBAR_BUILD_FAILED
   exit /b 1

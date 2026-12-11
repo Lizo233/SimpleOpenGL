@@ -1,4 +1,4 @@
-﻿
+
 /*
     copyright: Qwen3.8 Max Preview
     time: 2026-07-21 00:01:00
@@ -52,8 +52,7 @@
 namespace fs = std::filesystem;
 
 inline bool create_log_directory() {
-    fs::path log_dir = "log";
-    try {
+    fs::path log_dir = "log";    try {
         if (fs::exists(log_dir)) {
             if (fs::is_directory(log_dir)) {
                 std::cout << "日志目录已存在: " << log_dir << std::endl;

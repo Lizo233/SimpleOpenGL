@@ -24,6 +24,7 @@
 #include "hud.h"
 #include "menu_hittest.h"   // MenuHitTest（纯几何，主线程与自检共用）
 #include "logger.h"
+#include "paths.h"
 #include "renderconfig.h"
 #include "frustum.h"
 #include "sky.h"
@@ -1412,7 +1413,7 @@ private:
         }
 
         // 确保目录存在
-        ::CreateDirectoryA("shots", nullptr);
+        ::CreateDirectoryA(paths::kShotsDir, nullptr);
         const size_t slash = path.find_last_of("/\\");
         if (slash != std::string::npos) {
             ::CreateDirectoryA(path.substr(0, slash).c_str(), nullptr);
