@@ -123,7 +123,8 @@ public:
     //
     // 返回是否本次新建（已存在则覆盖内容，返回 false）。
     bool installChunk(const ChunkPos& p, const uint8_t* blocks,
-                      bool markModified = false) {
+                      bool markModified = false,
+                      bool fromStorage = false) {
         if (!blocks) return false;
         std::lock_guard<std::mutex> lk(chunkMutex_);
 
@@ -141,6 +142,10 @@ public:
             c.version.fetch_add(1, std::memory_order_relaxed);
             c.dirty.store(true, std::memory_order_relaxed);
             if (markModified) c.modified.store(true, std::memory_order_relaxed);
+            // 覆盖成存档内容时，这块也就不再是"原样地形"了。
+            // 只置 true 不清零：一旦来自存档，后续再被覆盖成生成结果
+            // 也不会发生（同一块只会从一个来源装一次），保守保持 true。
+            if (fromStorage) c.fromStorage.store(true, std::memory_order_relaxed);
             markNeighborChunksDirtyLocked(p);
             return false;
         }
@@ -158,6 +163,7 @@ public:
         c->solidCount.store(solid, std::memory_order_relaxed);
         c->dirty.store(true, std::memory_order_relaxed);
         c->modified.store(markModified, std::memory_order_relaxed);
+        c->fromStorage.store(fromStorage, std::memory_order_relaxed);
 
         chunks_.emplace(p, c);
         ++generated_;
@@ -182,6 +188,28 @@ public:
         auto it = chunks_.find(p);
         if (it == chunks_.end()) return false;
         return it->second->modified.load(std::memory_order_relaxed);
+    }
+
+    // 某 chunk 是否来自存档（诊断用）
+    bool isFromStorage(const ChunkPos& p) const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(p);
+        if (it == chunks_.end()) return false;
+        return it->second->fromStorage.load(std::memory_order_relaxed);
+    }
+
+    // 某 chunk 的内容是否不是「本次运行现生成的原样地形」。    //
+    // 判据是 modified || fromStorage：
+    //   modified     本次运行改过
+    //   fromStorage  内容来自存档（以前改过，或至少不是本机生成的结果）
+    // 二者任一为真，就不该拿地形生成规则去断言它。
+    bool isTerrainOriginal(const ChunkPos& p) const {
+        std::lock_guard<std::mutex> lk(chunkMutex_);
+        auto it = chunks_.find(p);
+        if (it == chunks_.end()) return false;
+        const Chunk& c = *it->second;
+        return !c.modified.load(std::memory_order_relaxed) &&
+               !c.fromStorage.load(std::memory_order_relaxed);
     }
 
     // 直接创建一个空 chunk（不生成地形）。

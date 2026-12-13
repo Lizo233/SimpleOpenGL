@@ -573,20 +573,35 @@ public:
     // 当前光标位置（窗口坐标，左上原点，y 向下）。
     // 用 glfwGetCursorPos 现取而不是缓存：菜单打开时光标是可见的
     // （GLFW_CURSOR_NORMAL），位置由系统维护，直接问系统最准。
+    //
+    // 虚拟光标优先：自动化时窗口往往没有焦点，glfwSetCursorPos 会被
+    // 系统忽略（实测注入到 (1023,471) 后读到的是真实鼠标的 (2320,528)，
+    // 三个不同的注入点读到同一个值——这就是"写没生效"的典型特征）。
+    // 有虚拟光标时用它，等价于"我们已经把光标放在了这里"。
     void cursorPos(double& x, double& y) const {
+        if (virtualCursor_) {
+            x = virtualCursorX_;
+            y = virtualCursorY_;
+            return;
+        }
         glfwGetCursorPos(window_, &x, &y);
     }
 
     // ---- 自动化测试用：模拟「把鼠标移到某处再点一下」 ----
     //
-    // 走真实路径而不是绕过它：先 glfwSetCursorPos 真的把系统光标移过去，
-    // 再累加一次菜单点击。这样 cursorPos() 读到的就是真实位置，
-    // 测的是「命中测试 + 光标读取 + 点击」整条链，而不是只测命中测试。
+    // 走真实路径而不是绕过它：位置进 cursorPos()，点击进 takeMenuClicks()，
+    // 命中测试与分发逻辑一个都不跳过。测的是「命中测试 + 光标读取 +
+    // 点击分发」整条链。
     //
-    // 局限：glfwSetCursorPos 在 GLFW_CURSOR_DISABLED 下会被忽略，
-    // 所以只能在菜单打开（光标正常）时用。菜单态下正好符合。
+    // 为什么用虚拟光标而不是 glfwSetCursorPos：
+    //   窗口无焦点时 setCursorPos 会被系统丢弃，读回来还是真实鼠标位置。
+    //   那样测出来的 hoverRow 永远是 -1，等于什么都没测到。
+    //   真实 OS 光标这条路只能在有人真的看着窗口时才能验，
+    //   在自动化里换成"直接设定光标位置"，覆盖面少一层但链路完整。
     void injectMenuClickAt(double x, double y) {
-        glfwSetCursorPos(window_, x, y);
+        virtualCursor_ = true;
+        virtualCursorX_ = x;
+        virtualCursorY_ = y;
         ++menuClicks_;
     }
 
@@ -711,6 +726,13 @@ private:
     // 菜单开着时点左键不应该把鼠标捕获走。
     bool menuOpen_ = false;
     int  menuClicks_ = 0;      // 菜单态左键按下次数（与 digClicks_ 分开）
+
+    // 虚拟光标：仅自动化用。为 true 时 cursorPos() 返回它而不是问系统。
+    // 为什么需要：窗口无焦点时 glfwSetCursorPos 被系统丢弃，
+    // 注入的坐标读不回来，命中测试永远拿到真实鼠标位置（→ hoverRow=-1）。
+    bool   virtualCursor_ = false;
+    double virtualCursorX_ = 0.0;
+    double virtualCursorY_ = 0.0;
 
     float pendingDx_ = 0.0f, pendingDy_ = 0.0f;
     float virtualDx_ = 0.0f, virtualDy_ = 0.0f;

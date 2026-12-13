@@ -1078,12 +1078,24 @@ private:
         std::string title;
         int cursorLine = -1;     // lines 里哪一行是该高亮的（-1 = 无）
 
+        // 每行的可交互信息。下标与 lines 对齐（不是与可见行对齐），
+        // 发布命中矩形时再按 first 平移。记的是**字符下标**而不是像素，
+        // 因为像素要等面板宽度定下来才能算；字符下标与布局无关，更稳。
+        struct RowMeta {
+            RowStyle style = RowStyle::None;
+            int lessChar  = -1;   // '<' 在字符串里的字符下标
+            int moreChar  = -1;   // '>' 的字符下标
+            int valueChar = -1;   // 开关值 "[" 的字符下标
+        };
+        std::vector<RowMeta> meta;
+
         if (st.screen == 1) {
             // 暂停菜单
             title = "PAUSED";
             static const char* kPause[] = { "Resume", "Settings", "Save and Quit" };
             for (int i = 0; i < 3; ++i) {
                 lines.push_back(kPause[i]);
+                meta.push_back(RowMeta{});
                 if (i == st.cursor) cursorLine = (int)lines.size() - 1;
             }
         } else if (st.screen == 2) {
@@ -1093,6 +1105,7 @@ private:
             // 列表（0=列表模式时显示，其余模式作为背景保留）
             if (st.worldCount <= 0) {
                 lines.push_back("(no world yet - press N to create)");
+                meta.push_back(RowMeta{});
             } else {
                 for (int i = 0; i < st.worldCount && i < 8; ++i) {
                     std::string s = st.worldNames[i];
@@ -1101,6 +1114,7 @@ private:
                         s += st.worldInfo[i];
                     }
                     lines.push_back(s);
+                    meta.push_back(RowMeta{});
                     if (i == st.cursor && st.worldMode == 0) {
                         cursorLine = (int)lines.size() - 1;
                     }
@@ -1110,18 +1124,22 @@ private:
             // 输入 / 确认模式：在列表下面加一块提示区
             if (st.worldMode == 1 || st.worldMode == 2) {
                 lines.push_back("");
+                meta.push_back(RowMeta{});
                 std::string in = "Name: ";
                 in += st.textInput;
                 if (st.textCaret) in += "_";
                 lines.push_back(in);
+                meta.push_back(RowMeta{});
                 cursorLine = (int)lines.size() - 1;
             } else if (st.worldMode == 3 || st.worldMode == 4) {
                 lines.push_back("");
+                meta.push_back(RowMeta{});
                 const std::string target = (st.cursor >= 0 && st.cursor < st.worldCount)
                                          ? std::string(st.worldNames[st.cursor])
                                          : std::string("");
                 const std::string q = std::string("  ") + target + "  ?";
                 lines.push_back(q);
+                meta.push_back(RowMeta{});
                 cursorLine = (int)lines.size() - 1;
             }
         } else {
@@ -1133,19 +1151,34 @@ private:
                 const char* nm = settingName(i);
                 const int kind = settingKind(i);
                 char buf[128];
+                RowMeta rm;
                 if (kind == 3) {                       // Action
                     std::snprintf(buf, sizeof(buf), "%s", nm);
                 } else if (kind == 2) {                // Toggle
                     std::snprintf(buf, sizeof(buf), "%s   %s", nm,
                                   st.values[i] >= 0.5f ? "[ ON  ]" : "[ OFF ]");
+                    rm.style = RowStyle::Toggle;
+                    // 值区从名字后那三个空格之后开始
+                    rm.valueChar = (int)std::strlen(nm) + 3;
                 } else if (kind == 0) {                // Int
                     std::snprintf(buf, sizeof(buf), "%s   < %d >", nm,
                                   (int)(st.values[i] + 0.5f));
+                    rm.style = RowStyle::Arrows;
                 } else {                               // Float
                     std::snprintf(buf, sizeof(buf), "%s   < %.2f >", nm,
                                   (double)st.values[i]);
+                    rm.style = RowStyle::Arrows;
+                }
+                // 箭头行的 '<' '>' 下标直接扫字符串：数字位数会变，
+                // 硬算下标（比如 name+3）在值为负数或多位时就会错。
+                if (rm.style == RowStyle::Arrows) {
+                    for (int c = 0; buf[c]; ++c) {
+                        if (buf[c] == '<' && rm.lessChar < 0) rm.lessChar = c;
+                        else if (buf[c] == '>') rm.moreChar = c;
+                    }
                 }
                 lines.push_back(buf);
+                meta.push_back(rm);
                 if (i == st.cursor) cursorLine = (int)lines.size() - 1;
             }
         }
@@ -1210,7 +1243,27 @@ private:
             ht.rowH = (float)lineH;
             ht.firstRowIndex = first;
             ht.rowCount = last - first;
+            ht.glyphW = (float)((hud::kGlyphW + 1) * scale);
             ht.valid = true;
+
+            // 逐行发布 '<' '>' 的像素位置。
+            // 文字起点与逐行绘制时用的完全一致：
+            //   px + pad + 4*scale
+            // 字形步进 = (kGlyphW + 1) * scale（含 1 像素字距）。
+            // 不用 textWidth 反推，因为它算的是整串宽度，取单字位置还得再减。
+            const float textX = px + (float)(pad + 4 * scale);
+            const int   vis   = last - first;
+            for (int i = 0; i < vis && i < MenuHitTest::kRowsMax; ++i) {
+                const int li = first + i;
+                if (li < 0 || li >= (int)meta.size()) continue;
+                const RowMeta& rm = meta[li];
+                ht.style[i] = rm.style;
+                const float step = ht.glyphW;
+                if (rm.lessChar >= 0) ht.lessX[i] = textX + step * (float)rm.lessChar;
+                if (rm.moreChar >= 0) ht.moreX[i] = textX + step * (float)rm.moreChar;
+                if (rm.valueChar >= 0) ht.valueX[i] = textX + step * (float)rm.valueChar;
+            }
+
             std::lock_guard<std::mutex> lk(menuMutex_);
             menuHitTest_ = ht;
         }

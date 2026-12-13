@@ -98,6 +98,20 @@ struct Chunk {
     // 而玩家明明「定」过它）。这个区别只有写入时才知道，事后比不出来。
     std::atomic<bool> modified{false};
 
+    // 这块内容来自存档（玩家以前改过），而不是本次运行刚生成的。
+    //
+    // 与 modified 的区别：
+    //   modified   「本次运行需要写回存档」——从库里读回来的块是 false，
+    //              因为内容已经和库里一致，再写一遍是浪费
+    //   fromStorage「内容不是地形生成的原样」——读回来的块是 true
+    //
+    // 为什么必须分开：地形校验（selfCheckUnderground）要判断「这列是否
+    // 还符合生成规则」，它问的是后者。用 modified 会漏判——库里读回来的
+    // 块 modified=false，校验就以为它是没动过的原始地形，于是把玩家挖的
+    // 洞当成"地形生成有 bug"。实测过：主存档 40 个改动块让分层正确率
+    // 掉到 91.4%，看着像回归。
+    std::atomic<bool> fromStorage{false};
+
     Chunk() = default;
     Chunk(const Chunk&) = delete;
     Chunk& operator=(const Chunk&) = delete;

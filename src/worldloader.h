@@ -294,8 +294,9 @@ public:
     // 数据到齐后由调用方调：把一块数据装进 World 并解除 pending。
     // 返回 true 表示本次真的装了（false = 已经被别的路径装过了）。
     bool install(const world::ChunkPos& p, const uint8_t* blocks,
-                 world::World& world, bool modified = false) {
-        const bool created = world.installChunk(p, blocks, modified);
+                 world::World& world, bool modified = false,
+                 bool fromStorage = false) {
+        const bool created = world.installChunk(p, blocks, modified, fromStorage);
         pending_.erase(p);
         return created;
     }

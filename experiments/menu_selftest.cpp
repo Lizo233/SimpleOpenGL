@@ -372,6 +372,79 @@ void testHitTest() {
     CHECK(ht.rowTop(0) == 523.0f, "rowTop(0) = 523");
     CHECK(ht.rowTop(1) == 549.0f, "rowTop(1) = 549");
     CHECK(ht.rowTop(2) == 575.0f, "rowTop(2) = 575");
+
+    // ---------------- 鼠标调值：'<' '>' / 开关的命中 ----------------
+    //
+    // 这里验的是「点在哪算点到箭头」。用渲染线程发布的真实几何口径：
+    //   glyphW = (kGlyphW + 1) * scale，scale=2 时 = 12 像素
+    // 行文字 "Render Distance   < 16 >"：
+    //   字符下标  0..14  "Render Distance"
+    //            15..17  "   "
+    //            18      '<'
+    //            19      ' '
+    //            20..21  "16"
+    //            22      ' '
+    //            23      '>'
+    // 文字起点 textX = 100，字形步进 12。
+    {
+        std::printf("\n[test] 鼠标调值命中（<' '>' / 开关）\n");
+        render::MenuHitTest a;
+        a.rowX = 0.0f; a.rowY = 0.0f; a.rowW = 600.0f; a.rowH = 30.0f;
+        a.rowCount = 2; a.firstRowIndex = 0; a.valid = true;
+        a.glyphW = 12.0f;
+        const float textX = 100.0f;
+        // 第 0 行：箭头行，'<' 在字符 18、'>' 在字符 23
+        a.style[0] = render::RowStyle::Arrows;
+        a.lessX[0] = textX + 12.0f * 18.0f;   // 316
+        a.moreX[0] = textX + 12.0f * 23.0f;   // 376
+        // 第 1 行：开关行，值区从字符 18 开始
+        a.style[1] = render::RowStyle::Toggle;
+        a.valueX[1] = textX + 12.0f * 18.0f;  // 316
+
+        CHECK(a.lessX[0] == 316.0f, "lessX 算出 316");
+        CHECK(a.moreX[0] == 376.0f, "moreX 算出 376");
+
+        // 命中 '<'
+        CHECK(a.adjustAt(0, 316.0) == -1, "点在 '<' 左边缘 -> -1（减小）");
+        CHECK(a.adjustAt(0, 327.9) == -1, "点在 '<' 右边缘内 -> -1");
+        CHECK(a.adjustAt(0, 328.0) == 0, "刚过 '<' 字格 -> 0（不算命中）");
+
+        // 命中 '>'
+        CHECK(a.adjustAt(0, 376.0) == +1, "点在 '>' 左边缘 -> +1（增大）");
+        CHECK(a.adjustAt(0, 387.9) == +1, "点在 '>' 右边缘内 -> +1");
+
+        // 点在数字上（316 与 376 之间）：不改值，应该走"选中该行"
+        CHECK(a.adjustAt(0, 340.0) == 0, "点在数字中间 -> 0（不改值）");
+        // 点在行尾空白
+        CHECK(a.adjustAt(0, 500.0) == 0, "点在行尾空白 -> 0");
+
+        // 开关行：adjustAt 不管开关，toggledAt 管
+        CHECK(a.adjustAt(1, 316.0) == 0, "开关行 adjustAt 恒为 0");
+        CHECK(a.toggledAt(1, 316.0), "点在开关值区 -> 命中切换");
+        CHECK(a.toggledAt(1, 500.0), "点在开关值区右侧仍算命中（整段可点）");
+        CHECK(!a.toggledAt(1, 200.0), "点在名字上 -> 不切换");
+
+        // 行号越界不能崩
+        CHECK(a.adjustAt(-1, 316.0) == 0, "行号 -1 -> 0");
+        CHECK(a.adjustAt(99, 316.0) == 0, "行号越界 -> 0");
+        CHECK(!a.toggledAt(-1, 316.0), "开关行号 -1 -> false");
+        CHECK(!a.toggledAt(99, 316.0), "开关行号越界 -> false");
+
+        // 非箭头行不会被当成箭头
+        render::MenuHitTest none;
+        none.rowCount = 1; none.valid = true; none.glyphW = 12.0f;
+        none.style[0] = render::RowStyle::None;
+        none.lessX[0] = 316.0f; none.moreX[0] = 376.0f;
+        CHECK(none.adjustAt(0, 316.0) == 0, "None 行即使坐标命中也不改值");
+        CHECK(!none.toggledAt(0, 316.0), "None 行不会被当成开关");
+
+        // glyphW=0（渲染线程还没发布）时任何点都不命中，不能除零或误判
+        render::MenuHitTest zero;
+        zero.rowCount = 1; zero.valid = true; zero.glyphW = 0.0f;
+        zero.style[0] = render::RowStyle::Arrows;
+        zero.lessX[0] = 316.0f;
+        CHECK(zero.adjustAt(0, 316.0) == 0, "glyphW=0 时 -> 0（未发布）");
+    }
 }
 
 } // namespace

@@ -48,6 +48,7 @@
 #include "terrain.h"
 #include "world.h"
 #include "hotbar.h"
+#include "savestate.h"
 #include "menu.h"         // 菜单状态机（纯逻辑，不碰 GL）
 #include "worlds.h"       // 存档目录扫描
 #include "storage.h"
@@ -173,6 +174,31 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
             // 与 WorldLoader::inLoadRange 完全一致的判定
             if (cx * cx + cz * cz > R * R) continue;
 
+            // 跳过内容不是「本次现生成的原样地形」的 chunk。
+            //
+            // 为什么必须跳：这条断言验的是**地形生成规则**（草/泥/石/基岩
+            // 各就各位）。玩家挖过的 chunk、以及从存档读回来的 chunk 里，
+            // 那些格子本来就不该还在原位，拿生成规则去断言它们是自相矛盾的
+            // ——它必然失败，而失败说明不了任何代码问题。
+            //
+            // 实测过一次：主存档 40 个改动过的 chunk 让分层正确率掉到
+            // 91.4%，看着像回归，其实是判据用错了对象。
+            // 全新存档是 100%，那才是这条断言该看的样本。
+            //
+            // 注意不能只看 isModified：从库里读回来的块 modified=false
+            // （内容已与库一致，不需要回写），但它确实不是原样地形。
+            // 这也是为什么加了 fromStorage 这个独立标记。
+            {
+                // 注意：ChunkPos 是 {x,y,z} 三元组，采样列属于哪个 chunk
+                // 要看它的 y 落在哪一层。写成 ChunkPos{cx, cz} 会把 cz
+                // 塞进 y、z 变 0，查的是脚下基岩那一层——永远查不到改动，
+                // 等于这段跳过逻辑从来没生效过（实测踩过这个坑）。
+                const int hProbe = terrain::heightAt(cx * world::kChunkSize + 8,
+                                                     cz * world::kChunkSize + 8, cfg);
+                const world::ChunkPos cp{ cx, hProbe / world::kChunkSize, cz };
+                if (!w.isTerrainOriginal(cp)) continue;
+            }
+
             // 每个 chunk 内取一个代表列（中心附近），避免逐格全扫
             const int x = cx * world::kChunkSize + 8;
             const int z = cz * world::kChunkSize + 8;
@@ -259,6 +285,40 @@ static bool selfCheckUnderground(world::World& w, const terrain::Config& cfg,
             if (cfg.cave.enabled) {
                 for (int y = expectBedrock + cfg.cave.bedrockGuard; y < h - guard; ++y) {
                     if (w.blockAt(x, y, z) == world::kBlockAir) { ++caveCols; break; }
+                }
+            }
+        }
+    }
+
+    // 跳过了所有被改动的 chunk 之后可能一列都不剩（小半径存档被挖遍），
+    // 这时没有样本可判——报「无样本」而不是拿 0/0 得到 NaN 再当成失败。
+    if (columnsChecked == 0) {
+        std::printf("[under] 采样范围内没有被改动过的 chunk，无样本可判（跳过）\n");
+        return true;
+    }
+    // 诊断：把不满足的列打出来（前 12 个）。
+    // 只报汇总数字的话，"分层正确 90.5%" 无法判断是玩家改动漏判、
+    // 还是 chunk 根本没加载（没加载时 blockAt 返回空气，也会算失败）。
+    if (layeredOk < columnsChecked) {
+        int shown = 0;
+        for (int cx = -R; cx <= R && shown < 12; ++cx) {
+            for (int cz = -R; cz <= R && shown < 12; ++cz) {
+                if (cx * cx + cz * cz > R * R) continue;
+                const int x = cx * world::kChunkSize + 8;
+                const int z = cz * world::kChunkSize + 8;
+                const int h = terrain::heightAt(x, z, cfg);
+                const world::ChunkPos cp{ cx, h / world::kChunkSize, cz };
+                if (!w.isTerrainOriginal(cp)) continue;
+                const uint8_t top = w.blockAt(x, h - 1, z);
+                if (top != world::kBlockGrass) {
+                    std::printf("[under]   不符列 chunk(%d,%d) x=%d z=%d h=%d 顶层=%u"
+                                "（期望草=%u，空气=%u） 存在=%d mod=%d storage=%d\n",
+                                cx, cz, x, z, h, (unsigned)top,
+                                (unsigned)world::kBlockGrass, (unsigned)world::kBlockAir,
+                                w.contains(cp) ? 1 : 0,
+                                w.isModified(cp) ? 1 : 0,
+                                w.isFromStorage(cp) ? 1 : 0);
+                    ++shown;
                 }
             }
         }
@@ -611,6 +671,8 @@ int main(int argc, char** argv) {
     bool audioSelfTest = false;  // --audiotest：3 秒后报告设备帧数与环境音进度
     bool audioSelfTestDone = false;
     bool audioSelfTestPass = false;
+    bool menuMouseTest = false;  // --menumouse：在主循环里验鼠标点箭头能改值
+    bool menuMousePass = true;   // 上述自验的结论
 
     // 主循环分段计时累加器（--prof 时才更新，避免无谓的 steady_clock 调用）
     double mainLoopMs_ = 0.0, mainPollMs_ = 0.0;
@@ -706,6 +768,10 @@ int main(int argc, char** argv) {
             if (std::strcmp(a, "settings") == 0)     menuTestScreen = 3;
             else if (std::strcmp(a, "worlds") == 0) menuTestScreen = 2;
             else                                    menuTestScreen = 1;
+        } else if (std::strcmp(argv[i], "--menumouse") == 0) {
+            // --menumouse：在主循环里验「鼠标点 '<' '>' 能改值」。
+            // 纯几何自检证明不了接线，这条走真实输入分发。
+            menuMouseTest = true;
         } else if (std::strcmp(argv[i], "--cube") == 0 && i + 1 < argc) {            // --cube on|off：调试立方体显示开关（等价 gctl debugcube on|off）
             const char* a = argv[++i];
             debugcube::setEnabled(std::strcmp(a, "off") != 0 && std::strcmp(a, "0") != 0);
@@ -1318,23 +1384,54 @@ int main(int argc, char** argv) {
             //  收到一个「当前范围外」的结果）。丢弃即可，
             //  下次进入范围会重新请求。
             if (!loader.isPending(r.pos)) continue;
-            loader.install(r.pos, r.blocks, gameWorld, false);
+            // fromStorage = 来自数据库：这块内容不是本次现生成的地形，
+            // 地形校验不该拿生成规则去断言它（见 World::isTerrainOriginal）。
+            loader.install(r.pos, r.blocks, gameWorld, false, r.fromDb);
             renderer.requestLoad(r.pos);   // 清除「已卸载」标记
         }
     };
 
-    // ---------------- 玩家位置：从存档恢复 ----------------
-    // 没有存档或读不到时退回出生点。读的是上一次退出时写下的值。
+    // ---------------- 玩家状态：从存档恢复 ----------------
+    //
+    // 存的是完整状态（位置/视角/飞行/快捷栏/视距），不只是位置。
+    // 只存位置的后果很具体：在飞行途中退出，重进会从半空自由落体；
+    // 挖了一堆方块重进，物品栏跳回默认的第一个槽。
+    //
+    // 兼容：老存档里只有一个 "x,y,z" 字符串，savestate::parse 认识
+    // 两种格式，所以升级不会丢老位置。
     {
         bool restored = false;
         if (storageOk) {
             std::string v;
-            if (storage.getMeta("player_pos", v)) {
+            if (storage.getMeta("player_state", v)) {
+                game::PlayerSave sv;
+                // 先把当前值作为默认值填进去：解析时读不到的字段会保留它们
+                sv.slot = hotbar.selected;
+                for (int i = 0; i < game::kSaveHotbarSlots; ++i) sv.hotbar[i] = hotbar.slots[i];
+
+                if (game::parse(v, sv)) {
+                    player.spawn(sv.x, sv.y, sv.z);
+                    player.setLook(true, sv.yaw, true, sv.pitch, false, 0.0f);
+                    player.setFlyMode(sv.fly);
+                    hotbar.selected = sv.slot;
+                    for (int i = 0; i < game::kSaveHotbarSlots; ++i) hotbar.slots[i] = sv.hotbar[i];
+                    if (sv.renderDistance > 0) {
+                        renderCfg.renderDistance = sv.renderDistance;
+                    }
+                    restored = true;
+                    LOG_INFO << "从存档恢复玩家状态: (" << sv.x << ", " << sv.y << ", " << sv.z
+                             << ") yaw=" << sv.yaw << " pitch=" << sv.pitch
+                             << " fly=" << (sv.fly ? 1 : 0) << " slot=" << (sv.slot + 1)
+                             << " rd=" << sv.renderDistance;
+                }
+            }
+            // 兼容：老存档只有 player_pos
+            if (!restored && storage.getMeta("player_pos", v)) {
                 float px = 0.0f, py = 0.0f, pz = 0.0f;
                 if (std::sscanf(v.c_str(), "%f,%f,%f", &px, &py, &pz) == 3) {
                     player.spawn(px, py, pz);
                     restored = true;
-                    LOG_INFO << "从存档恢复玩家位置: (" << px << ", " << py << ", " << pz << ")";
+                    LOG_INFO << "从旧存档恢复位置: (" << px << ", " << py << ", " << pz << ")";
                 }
             }
         }
@@ -1426,11 +1523,28 @@ int main(int argc, char** argv) {
         char buf[160];
         std::snprintf(buf, sizeof(buf),
                       "\"menu\":{\"open\":%s,\"screen\":\"%s\",\"cursor\":%d,"
-                      "\"scroll\":%d,\"blocksGameplay\":%s}",
+                      "\"scroll\":%d,\"blocksGameplay\":%s",
                       menu.isOpen() ? "true" : "false", name,
                       menu.cursor(), menu.scroll(),
                       menu.blocksGameplay() ? "true" : "false");
-        return std::string(buf);
+        std::string s(buf);
+
+        // 设置界面把每一项的当前值也报出来。
+        // 为什么必须报：鼠标点 '<' '>' 到底有没有改到值，不能靠看截图
+        // 猜——那既不可靠也没法自动化。把值做成可读数字，注入一次点击
+        // 再读一次，就是可复现的前后对照。
+        if (menu.isOpen() && menu.screen() == game::MenuScreen::Settings) {
+            s += ",\"values\":[";
+            for (int i = 0; i < game::kSettingCount; ++i) {
+                if (i) s += ',';
+                char vb[32];
+                std::snprintf(vb, sizeof(vb), "%.3f", (double)menu.value(i));
+                s += vb;
+            }
+            s += "]";
+        }
+        s += "}";
+        return s;
     });
 
     // ---------------- HUD 状态填充 ----------------
@@ -1763,6 +1877,70 @@ int main(int argc, char** argv) {
                         std::printf("[menu] 命中自验：%d 行中心点全部命中自身 = %s\n",
                                     ht.rowCount, allOk ? "是" : "否");
                     }
+
+                    // 设置界面：验「鼠标点箭头」的几何真的落在 '<' '>' 上。
+                    //
+                    // 判据不是「adjustAt 返回非 0」——那是拿被测函数验自己。
+                    // 真正的判据是：发布的 lessX/moreX 必须等于
+                    // 「该行字符串里 '<' '>' 的字符下标 × 字形步进 + 文字起点」。
+                    // 这里用 rowAt 反推不出字符位置，所以换一种独立口径：
+                    //   把 lessX 换算回字符下标（(lessX - 文字起点)/glyphW），
+                    //   再与"该行文本里 '<' 是第几个字符"比对。
+                    // 文字起点 = rowX + (pad + 4*scale) - 6*scale，但 pad/scale
+                    // 在这里不可见，所以改用相对口径：
+                    //   同一行里 moreX - lessX 必须 = ('>' 下标 - '<' 下标) * glyphW
+                    // 这个式子消掉了文字起点，只要发布的两个位置来自同一次
+                    // 绘制就恒成立；若主线程与渲染线程各算一份，会立刻露馅。
+                    if (menuTestScreen == 3) {
+                        int arrowsRows = 0, toggles = 0, bad = 0;
+                        for (int i = 0; i < ht.rowCount; ++i) {
+                            if (ht.style[i] == render::RowStyle::Arrows) {
+                                ++arrowsRows;
+                                // 可见行下标 -> 设置项下标（渲染层按
+                                // firstRowIndex 平移发布，见 drawMenu）
+                                const int si = ht.firstRowIndex + i;
+
+                                // 用与渲染线程同一套格式重建该行文本，
+                                // 数出 '<' '>' 的字符下标。
+                                char line[128];
+                                const int kind = (si == 0 || si == 1) ? 0
+                                               : (si == 2 || si == 3) ? 1
+                                               : (si >= 4 && si <= 6) ? 2 : 3;
+                                static const char* kNames[9] = {
+                                    "Render Distance", "FPS Cap", "Mouse Sensitivity",
+                                    "Volume", "Mute", "Show HUD", "VSync",
+                                    "Back to Menu", "Close Menu",
+                                };
+                                const char* name = (si >= 0 && si < 9) ? kNames[si] : "";
+                                if (kind == 0) {
+                                    std::snprintf(line, sizeof(line), "%s   < %d >", name,
+                                                  (int)(mo.values[si] + 0.5f));
+                                } else {
+                                    std::snprintf(line, sizeof(line), "%s   < %.2f >", name,
+                                                  (double)mo.values[si]);
+                                }
+                                int lessChar = -1, moreChar = -1;
+                                for (int c = 0; line[c]; ++c) {
+                                    if (line[c] == '<' && lessChar < 0) lessChar = c;
+                                    else if (line[c] == '>') moreChar = c;
+                                }
+                                if (lessChar < 0 || moreChar < 0) continue;
+                                const float expectGap =
+                                    (float)(moreChar - lessChar) * ht.glyphW;
+                                const float gotGap = ht.moreX[i] - ht.lessX[i];
+                                if (std::fabs(gotGap - expectGap) > 0.5f) {
+                                    std::printf("[menu] 箭头几何不符：行 %d 期望间距 %.1f 实得 %.1f\n",
+                                                i, (double)expectGap, (double)gotGap);
+                                    ++bad;
+                                }
+                            } else if (ht.style[i] == render::RowStyle::Toggle) {
+                                ++toggles;
+                            }
+                        }
+                        std::printf("[menu] 设置界面：箭头行 %d、开关行 %d，几何不符 %d 行 = %s\n",
+                                    arrowsRows, toggles, bad,
+                                    bad == 0 ? "自洽" : "错位");
+                    }
                 } else {
                     std::printf("[menu] hitbox 未发布（渲染线程还没画过菜单）\n");
                 }
@@ -1857,11 +2035,19 @@ int main(int argc, char** argv) {
             storage.requestSave(p, buf);
             ++n;
         }
-        // 玩家位置也存一份，下次直接从原地出生
-        const auto pp = player.pos();
-        char pos[96];
-        std::snprintf(pos, sizeof(pos), "%.4f,%.4f,%.4f", pp.x, pp.y, pp.z);
-        storage.setMeta("player_pos", pos);
+        // 玩家状态也存一份，下次直接从原地、原朝向、原物品栏恢复
+        {
+            game::PlayerSave sv;
+            const auto pp = player.pos();
+            sv.x = pp.x; sv.y = pp.y; sv.z = pp.z;
+            sv.yaw = player.yaw();
+            sv.pitch = player.pitch();
+            sv.fly = player.flyMode();
+            sv.slot = hotbar.selected;
+            for (int i = 0; i < game::kSaveHotbarSlots; ++i) sv.hotbar[i] = hotbar.slots[i];
+            sv.renderDistance = renderCfg.renderDistance;
+            storage.setMeta("player_state", game::serialize(sv));
+        }
 
         const bool ok = storage.flush(30000);
         LOG_INFO << "退出落盘: 提交 " << n << " 个改动过的 chunk，"
@@ -1917,6 +2103,88 @@ int main(int argc, char** argv) {
         glfwPollEvents();
         markPoll = msSince();
         ++mainLoopCount;
+
+        // ---------------- 鼠标调值端到端自验（--menumouse） ----------------
+        //
+        // 为什么要在真实主循环里验：menu_hittest 的自检只证明了"给定坐标
+        // 能算出方向"，但那条链路是否真的接到了「打开设置 -> 点箭头 ->
+        // 值改变」上，只有跑真实主循环才知道。截图看不出值变没变。
+        //
+        // 脚本（每步只跑一次，靠 mainLoopCount 定位）：
+        //   f=10  打开设置界面
+        //   f=16  读值 v0，点第 0 行 '<'（渲染线程发布的 lessX）
+        //   f=22  读值 v1 —— 必须比 v0 小一个步进
+        //   f=28  点第 0 行 '>'，恢复到 v0
+        //   f=34  读值 v2 —— 必须回到 v0
+        //   f=40  点第 1 行（FPS Cap）的 '>'，验证不是只有第一行能用
+        //   f=46  读值 v3 —— 第 1 行必须变了，且第 0 行没被带歪
+        //   f=52  退出
+        if (menuMouseTest) {
+            static int checked = 0;
+            static float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
+            static float w0 = 0.0f, w1 = 0.0f;
+            const long long f = mainLoopCount;
+            const render::MenuHitTest htc = renderer.menuHitTest();
+
+            auto clickAt = [&](float gx, int row) {
+                const double cy = (double)htc.rowTop(row) + (double)htc.rowH * 0.5;
+                // 点字形的中心，不点边缘：边缘恰好是开/闭区间的分界，
+                // 用中心才能证明"落在箭头里"这件事本身，而不是在测边界。
+                const double cx = (double)gx + (double)htc.glyphW * 0.5;
+                inputCtl.injectMenuClickAt(cx, cy);
+                std::printf("[menumouse] 注入点击 row=%d x=%.1f y=%.1f\n", row, cx, cy);
+            };
+
+            if (f == 10) {
+                menu.open(game::MenuScreen::Settings);
+                std::printf("[menumouse] 打开设置界面\n");
+            } else if (f == 16) {
+                if (!htc.valid || htc.rowCount < 2) {
+                    std::printf("[menumouse] 失败：hitbox 未发布或行数不足（%d）\n", htc.rowCount);
+                    menuMousePass = false;
+                    glfwSetWindowShouldClose(window, GLFW_TRUE);
+                } else {
+                    checked = 1;
+                    v0 = menu.value(0);
+                    w0 = menu.value(1);
+                    std::printf("[menumouse] 初始 行0=%.1f 行1=%.1f style0=%d\n",
+                                (double)v0, (double)w0, (int)htc.style[0]);
+                    clickAt(htc.lessX[0], 0);
+                }
+            } else if (f == 22 && checked == 1) {
+                checked = 2;
+                v1 = menu.value(0);
+                std::printf("[menumouse] 点 '<' 后 行0=%.1f（期望 %.1f）\n",
+                            (double)v1, (double)(v0 - 1.0f));
+                clickAt(htc.moreX[0], 0);
+            } else if (f == 28 && checked == 2) {
+                checked = 3;
+                v2 = menu.value(0);
+                std::printf("[menumouse] 点 '>' 后 行0=%.1f（期望 %.1f）\n",
+                            (double)v2, (double)v0);
+                clickAt(htc.moreX[1], 1);
+            } else if (f == 34 && checked == 3) {
+                checked = 4;
+                w1 = menu.value(1);
+                const bool decOk = (v1 == v0 - 1.0f);
+                const bool incOk = (v2 == v0);
+                const bool row1Ok = (w1 == w0 + 30.0f);
+                const bool row0Stable = (menu.value(0) == v2);
+                menuMousePass = decOk && incOk && row1Ok && row0Stable;
+                std::printf("[menumouse] 结果：\n");
+                std::printf("[menumouse]   点 '<' 减小一格 : %.0f -> %.0f  %s\n",
+                            (double)v0, (double)v1, decOk ? "PASS" : "FAIL");
+                std::printf("[menumouse]   点 '>' 恢复原值 : %.0f -> %.0f  %s\n",
+                            (double)v1, (double)v2, incOk ? "PASS" : "FAIL");
+                std::printf("[menumouse]   行1 独立生效   : %.0f -> %.0f  %s\n",
+                            (double)w0, (double)w1, row1Ok ? "PASS" : "FAIL");
+                std::printf("[menumouse]   行0 未被带歪   : %.0f  %s\n",
+                            (double)menu.value(0), row0Stable ? "PASS" : "FAIL");
+                std::printf("[menumouse] === %s ===\n",
+                            menuMousePass ? "PASS" : "FAIL");
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+        }
 
         // 自退出
         const double now = glfwGetTime();
@@ -2022,17 +2290,47 @@ int main(int argc, char** argv) {
 
                         // 点击：落在哪一行就激活哪一行
                         const int clicks = inputCtl.takeMenuClicks();
+                        if (menuMouseTest && clicks > 0) {
+                            std::printf("[menumouse]   分发: mx=%.1f my=%.1f hoverRow=%d "
+                                        "lessX0=%.1f moreX0=%.1f glyphW=%.1f\n",
+                                        mx, my, hoverRow,
+                                        (double)ht.lessX[0], (double)ht.moreX[0],
+                                        (double)ht.glyphW);
+                        }
                         if (clicks > 0 && hoverRow >= 0) {
                             // 先确保光标在点击的那一行（避免悬停与点击
                             // 不同帧时点到旧位置）
                             menu.moveTo(ht.firstRowIndex + hoverRow);
-                            const int act = (menu.screen() == game::MenuScreen::Pause)
-                                          ? menu.activatePause()
-                                          : menu.activate();
+
+                            // 设置界面的数字/开关行：点在 '<' '>' 或开关上
+                            // 是「改值」，点在该行其它地方才是「选中该行」。
+                            // 否则鼠标改不了值，还是得回到方向键——那正是
+                            // 这次要解决的问题。
+                            int clickAct = -1;
+                            bool handledAdjust = false;
                             if (menu.screen() == game::MenuScreen::Settings) {
+                                const int adj = ht.adjustAt(hoverRow, mx);
+                                if (adj != 0) {
+                                    // 一次点击改一格。方向由点在 '<' 还是 '>'
+                                    // 决定，与左右键同一套 menu.adjust。
+                                    if (menu.adjust(adj)) menu.pushCurrentAsChange();
+                                    handledAdjust = true;
+                                } else if (ht.toggledAt(hoverRow, mx)) {
+                                    if (menu.adjust(+1)) menu.pushCurrentAsChange();
+                                    handledAdjust = true;
+                                }
+                            }
+
+                            if (!handledAdjust) {
+                                clickAct = (menu.screen() == game::MenuScreen::Pause)
+                                         ? menu.activatePause()
+                                         : menu.activate();
+                            }
+                            const int act = clickAct;
+                            if (menu.screen() == game::MenuScreen::Settings && act >= 0) {
                                 if (act == 0)      menu.open(game::MenuScreen::Pause);
                                 else if (act == 1) menu.close();
-                            } else if (menu.screen() == game::MenuScreen::Pause) {
+                            } else if (menu.screen() == game::MenuScreen::Pause && act >= 0) {
                                 if (act == 1)      menu.open(game::MenuScreen::Settings);
                                 else if (act == 2) {
                                     LOG_INFO << "菜单：保存并退出";
@@ -2498,5 +2796,7 @@ int main(int argc, char** argv) {
     LOG_INFO << "正常退出";    // 显式关闭日志文件：Logger 是函数内静态单例，析构顺序不确定，
     // 不显式 close_file() 时缓冲区里的内容可能不会落盘（实测日志文件 0 字节）。
     logger::Logger::instance().close_file();
-    return (audioSelfTest && !audioSelfTestPass) ? 1 : 0;
+    return (audioSelfTest && !audioSelfTestPass) ? 1
+         : (menuMouseTest && !menuMousePass) ? 1
+         : 0;
 }
