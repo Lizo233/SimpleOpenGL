@@ -942,6 +942,11 @@ int main(int argc, char** argv) {
     // 验收脚本要用 gctl 驱动它（N/C/R/D、输入名字、二次确认）。
     // 放晚了的实测后果：选档阶段 gctl 端口根本没监听，PORT_TIMEOUT。
     gctl::Server ctl;
+    // 选档状态指针：state 命令要把「世界列表 + 光标 + 命中矩形」一并报出来，
+    // 但 picker / worlds 定义在下面的块里。用两个指针桥接：
+    // 非选档阶段为 nullptr，state 只回最小字段。
+    const game::MenuState* pickerPtr = nullptr;
+    const std::vector<game::WorldEntry>* worldsPtr = nullptr;
     // 选档阶段专用：CommandHandler 还没建（它依赖 world/player），
     // 所以这里直接解析 menu 命令，注入到 input 层，复用与真机按键相同的路径。
     // state 命令只回一个「在选档」的最小 JSON，让脚本知道当前阶段。
@@ -971,6 +976,17 @@ int main(int argc, char** argv) {
                                   key[0] == 'd' || key[0] == 'D')) {
                             inputCtl.requestMenuChar((char)std::toupper((unsigned char)key[0]));
                             break;   // count 已在这里处理
+                        } else if (key == "click") {
+                            // 与主循环同一套：移到 (x,y) 再点一下。
+                            // 选档界面也要能鼠标点，否则验收脚本只能走键盘。
+                            double xv = 0.0, yv = 0.0;
+                            if (!game::jsonFindNumber(cmd.raw, "x", xv) ||
+                                !game::jsonFindNumber(cmd.raw, "y", yv)) {
+                                result = "{\"ok\":false,\"error\":\"missing_xy\"}";
+                            } else {
+                                inputCtl.injectMenuClickAt(xv, yv);
+                            }
+                            break;
                         } else if (key == "text") {
                             std::string value;
                             game::jsonFindString(cmd.raw, "value", value);
@@ -988,7 +1004,38 @@ int main(int argc, char** argv) {
                         : "{\"ok\":false,\"error\":\"unknown_key\",\"key\":\"" + key + "\"}";
                 }
             } else if (cmd.verb == "state") {
-                result = "{\"ok\":true,\"phase\":\"world_select\",\"menu\":{\"screen\":\"worlds\"}}";
+                // 选档阶段也报出鼠标命中矩形、世界名与当前光标，
+                // 验收脚本才能不猜坐标地「按发布的几何点中某一行」。
+                // 非选档阶段（pickerPtr 为空）只回最小字段。
+                if (!pickerPtr || !worldsPtr) {
+                    result = "{\"ok\":true,\"phase\":\"world_select\","
+                             "\"menu\":{\"screen\":\"worlds\"}}";
+                } else {
+                    const render::MenuHitTest ht = renderer.menuHitTest();
+                    std::string s;
+                    {
+                        char sb[512];
+                        std::snprintf(sb, sizeof(sb),
+                                      "{\"ok\":true,\"phase\":\"world_select\","
+                                      "\"menu\":{\"screen\":\"worlds\",\"cursor\":%d},\"hit\":{"
+                                      "\"valid\":%s,\"x\":%.1f,\"y\":%.1f,\"w\":%.1f,\"h\":%.1f,"
+                                      "\"rows\":%d,\"first\":%d},\"worlds\":[",
+                                      pickerPtr->cursor(),
+                                      ht.valid ? "true" : "false",
+                                      (double)ht.rowX, (double)ht.rowY,
+                                      (double)ht.rowW, (double)ht.rowH,
+                                      ht.rowCount, ht.firstRowIndex);
+                        s = sb;
+                    }
+                    for (size_t i = 0; i < worldsPtr->size(); ++i) {
+                        if (i) s += ',';
+                        s += '"';
+                        s += (*worldsPtr)[i].name;   // 世界名来自用户目录，仅用于回显
+                        s += '"';
+                    }
+                    s += "]}";
+                    result = s;
+                }
             } else {
                 result = "{\"ok\":false,\"error\":\"not_ready\",\"verb\":\"" + cmd.verb + "\"}";
             }
@@ -1037,12 +1084,20 @@ int main(int argc, char** argv) {
                 return worlds;
             };
             auto worlds = refresh();
+            // 供 gctl state 查询（dispatchControl 在此块之前定义，用指针桥接）
+            pickerPtr = &picker;
+            worldsPtr = &worlds;
 
             LOG_INFO << "世界选择：找到 " << worlds.size() << " 个世界";
 
             // 阻塞式选档循环：此时 gameWorld / storage 都还没建，
             // 不能跑正常主循环，只能自己转一个「只画菜单」的小循环。
             bool chosen = false;
+            // 选档界面是菜单态：光标可见、左键点击算菜单点击。
+            // 不设的话 inputCtl 认为菜单没开，点击会被当成「点窗口进入游戏」，
+            // 直接调 setCapture(true) 把光标锁走——选档界面就点不动了。
+            inputCtl.setMenuOpen(true);
+            if (inputCtl.captured()) inputCtl.setCapture(false);
             while (!glfwWindowShouldClose(window) && !chosen) {
                 glfwPollEvents();
                 // 选档阶段也要分发 gctl 命令，否则自动化工具进不来
@@ -1101,6 +1156,41 @@ int main(int argc, char** argv) {
                 } else {
                     // ---- 非文本态 ----
                     if (wmode == WMode::List) {
+                        // ---- 鼠标：悬停选中 + 点击进入世界 ----
+                        // 命中矩形由渲染线程在 drawMenu 里发布（见 MenuHitTest），
+                        // 这里只做"点在不在里面"的判断，不另算布局。
+                        //
+                        // 与暂停/设置界面的处理顺序一致：先鼠标后键盘，
+                        // 这样同一帧里鼠标选中之后键盘再挪是在新位置基础上。
+                        {
+                            const render::MenuHitTest ht = renderer.menuHitTest();
+                            if (ht.valid && ht.rowCount > 0) {
+                                double mx = 0.0, my = 0.0;
+                                inputCtl.cursorPos(mx, my);
+                                const int hoverRow = ht.rowAt(mx, my);
+                                if (hoverRow >= 0) {
+                                    picker.moveTo(ht.firstRowIndex + hoverRow);
+                                }
+                                const int clicks = inputCtl.takeMenuClicks();
+                                if (clicks > 0) {
+                                    if (hoverRow >= 0) {
+                                        // 点中哪一行就选中并进入哪一行
+                                        picker.moveTo(ht.firstRowIndex + hoverRow);
+                                        const int c = picker.cursor();
+                                        if (c >= 0 && c < (int)worlds.size()) {
+                                            worldDbPath = worlds[c].dbPath;
+                                            LOG_INFO << "进入世界: " << worlds[c].name;
+                                            chosen = true;
+                                        }
+                                    }
+                                }
+                            } else if (inputCtl.takeMenuClicks() > 0) {
+                                // 渲染线程还没发布矩形（菜单刚开、还没画过一帧）：
+                                // 把点击吃掉，别让它漏到下面的键盘/游戏逻辑里。
+                            }
+                        }
+                        if (chosen) break;
+
                         if (mi.toggle) {
                             // 选档界面 ESC：若没有世界则新建默认的，否则退出程序
                             if (worlds.empty()) {
@@ -1239,6 +1329,9 @@ int main(int argc, char** argv) {
             render::MenuOverlay moOff;
             renderer.setMenuOverlay(moOff);
             inputCtl.setTextInput(false);
+            // 选完世界后进入正常游戏：菜单态要撤掉。
+            // 若留着 menuOpen_=true，点击永远算"菜单点击"而不会挖方块。
+            inputCtl.setMenuOpen(false);
         }
     }
 
