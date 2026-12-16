@@ -1702,6 +1702,7 @@ int main(int argc, char** argv) {
             hs.pickBlock = (int)pick.block;
             hs.pickDist = pick.distance;
         }
+        hs.miningProgress = player.miningProgress01(gameWorld);
 
         // 世界统计：一次遍历取三个数（分别调用要遍历三遍）。
         // 再降频——这些量只在加载/卸载/挖放时变化，没必要每帧重算。
@@ -2715,14 +2716,13 @@ int main(int argc, char** argv) {
             fillHud();
             markHud = msSince();
 
-            // 鼠标点击 -> 挖 / 放（真机左键右键，和 Agent 的 dig/place 走同一条链路）
-            for (int n = inputCtl.takeDigClicks(); n > 0; --n) {
-                const std::string r = handler.doDig();
-                if (r.find("\"ok\":false") != std::string::npos) {
-                    LOG_DEBUG << "挖掘失败: " << r;
-                } else {
-                    // 只在真挖到了才响：对着空气点左键不该有声音反馈。
-                    // 音高微随机（0.94~1.06），连续挖同一格不会像复读机。
+            // 鼠标左键按住 -> 挖掘进度（飞行模式瞬间挖；普通模式按方块硬度累积）
+            {
+                const int clicks = inputCtl.takeDigClicks();
+                const bool held = inputCtl.digHeld() || clicks > 0;
+                const bool press = clicks > 0;
+                game::ActOutcome out;
+                if (player.updateMining(gameWorld, held, press, fdt, out)) {
                     sfx(audio::Sfx::Dig, 0.62f,
                         digPitchAlt ? 1.05f : 0.95f);
                     digPitchAlt = !digPitchAlt;

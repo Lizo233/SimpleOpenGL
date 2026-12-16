@@ -579,6 +579,91 @@ static void testViewContract() {
     std::printf("  （ViewParams 只含 eye/yaw/pitch/roll，无物理字段）\n");
 }
 
+// 8b. 方块硬度与挖掘进度：普通模式按硬度累积，飞行模式瞬间挖
+static void testMining() {
+    std::printf("[test] 方块硬度与挖掘进度\n");
+
+    // 普通模式：草方块 hardness=0.6s，按住 0.3s 还没挖掉，0.6s 挖掉
+    {
+        world::World w; makeGround(w);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput look; look.lookDy = 500.0f;
+        p.update(look, 0.0f, w);
+
+        game::ActOutcome out;
+        bool dug = false;
+        // 先按 0.3 秒
+        for (int i = 0; i < 18; ++i) {
+            dug = p.updateMining(w, true, i == 0, 1.0f / 60.0f, out);
+            if (dug) break;
+        }
+        check(!dug, "普通模式按住 0.3s 不应挖掉草方块");
+        const float prog = p.miningProgress01(w);
+        std::printf("  0.3s 进度 = %.2f\n", prog);
+        check(prog > 0.4f && prog < 0.6f, "0.3s 进度应约 0.5");
+
+        // 继续按到 0.7 秒
+        for (int i = 0; i < 24; ++i) {
+            dug = p.updateMining(w, true, false, 1.0f / 60.0f, out);
+            if (dug) break;
+        }
+        check(dug && out.result == game::ActResult::Ok, "按住 0.6s 后应挖掉草方块");
+        check(w.blockAt(out.bx, out.by, out.bz) == world::kBlockAir, "挖后该格应为空气");
+    }
+
+    // 松开左键：进度清零
+    {
+        world::World w; makeGround(w);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput look; look.lookDy = 500.0f;
+        p.update(look, 0.0f, w);
+        game::ActOutcome out;
+        for (int i = 0; i < 10; ++i)
+            p.updateMining(w, true, i == 0, 1.0f / 60.0f, out);
+        check(p.miningProgress01(w) > 0.1f, "按住中应有进度");
+        p.updateMining(w, false, false, 1.0f / 60.0f, out);
+        check(p.miningProgress01(w) == 0.0f, "松开后进度应清零");
+    }
+
+    // 飞行模式：按下沿瞬间挖掉，不看硬度
+    {
+        world::World w; makeGround(w);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        p.setFlyMode(true);
+        game::PlayerInput look; look.lookDy = 500.0f;
+        p.update(look, 0.0f, w);
+        game::ActOutcome out;
+        const bool dug = p.updateMining(w, true, true, 1.0f / 60.0f, out);
+        check(dug && out.result == game::ActResult::Ok, "飞行模式按下沿应瞬间挖掉草方块");
+        check(w.blockAt(out.bx, out.by, out.bz) == world::kBlockAir, "飞行模式挖后该格应为空气");
+    }
+
+    // 不可挖方块（基岩）：普通模式与飞行模式都挖不掉
+    // 注意落点：pitch=-60 时射线命中 (0,-1,-1)，不是脚下正下方。
+    {
+        world::World w;
+        w.setBlockAt(0, -1, -1, world::kBlockBedrock);
+        game::Player p; p.spawn(0.0f, 0.0f, 0.0f);
+        game::PlayerInput look; look.lookDy = 500.0f;
+        p.update(look, 0.0f, w);
+        const world::RayHit hit = p.pick(w);
+        check(hit.hit && hit.block == world::kBlockBedrock, "自检前提：射线应命中基岩");
+        game::ActOutcome out;
+        bool dug = false;
+        for (int i = 0; i < 600; ++i) {
+            dug = p.updateMining(w, true, i == 0, 1.0f / 60.0f, out);
+            if (dug) break;
+        }
+        check(!dug, "普通模式按住 10s 也挖不掉基岩");
+        check(w.blockAt(0, -1, -1) == world::kBlockBedrock, "基岩应还在原地");
+        // 飞行模式同样不能挖基岩
+        p.setFlyMode(true);
+        const bool dugFly = p.updateMining(w, true, true, 1.0f / 60.0f, out);
+        check(!dugFly, "飞行模式也挖不掉基岩");
+        check(w.blockAt(0, -1, -1) == world::kBlockBedrock, "飞行模式后基岩应还在原地");
+    }
+}
+
 int main() {
     std::printf("=== Player 自检 ===\n\n");
     testSpawnAndView(); std::printf("\n");
@@ -590,6 +675,7 @@ int main() {
     testSpeedScale();   std::printf("\n");
     testPick();         std::printf("\n");
     testDig();          std::printf("\n");
+    testMining();       std::printf("\n");
     testPlace();        std::printf("\n");
     testPlaceHonorsBlockId(); std::printf("\n");
     testViewContract();

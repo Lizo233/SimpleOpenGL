@@ -257,6 +257,9 @@ struct HudState {
     int   pickBlock = 0;
     float pickDist = 0.0f;
 
+    // 徒手挖掘进度 0..1（飞行模式恒 0；普通模式按住左键累积）
+    float miningProgress = 0.0f;
+
     // 世界
     int   chunks = 0;
     int   solidBlocks = 0;
@@ -1034,6 +1037,18 @@ private:
             const float th  = (float)scale;   // 线粗
             b.rect(cx - arm, cy - th * 0.5f, arm * 2, th, hud::kCrosshair);
             b.rect(cx - th * 0.5f, cy - arm, th, arm * 2, hud::kCrosshair);
+
+            // 挖掘进度条：只在普通模式按住左键、进度 > 0 时出现
+            if (st.miningProgress > 0.001f) {
+                const float w = 60.0f * scale;
+                const float h = 4.0f * scale;
+                const float bx = cx - w * 0.5f;
+                const float by = cy + arm + 6.0f * scale;
+                b.rect(bx - th, by - th, w + th * 2, h + th * 2,
+                       hud::Color(0.0f, 0.0f, 0.0f, 0.55f));
+                b.rect(bx, by, w * st.miningProgress, h,
+                       hud::Color(0.95f, 0.85f, 0.35f, 1.0f));
+            }
         }
 
         // ---- 底部提示 ----

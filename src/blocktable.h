@@ -114,10 +114,14 @@ inline constexpr float kTintNone[3] = { 1.0f, 1.0f, 1.0f };
 // 空间，却会让「正面」这种第六种情况无处安放。
 //
 // tint 只作用于「用这一面时乘上去的颜色」。当前只有草方块顶面非白。
+//
+// hardness = 徒手挖掉这块需要按住左键的秒数。0 表示瞬间挖掉（空气），
+// 数值越大越硬。飞行模式下不看这个值，一律瞬间挖掉（见 Player::updateMining）。
 struct BlockDef {
     const char* name;
     int   faces[6];
     float tint[3];
+    float hardness;
 };
 
 // 表的下标必须等于方块 ID。用 designated 初始化列表保持顺序可读，
@@ -125,67 +129,67 @@ struct BlockDef {
 inline constexpr BlockDef kBlockDefs[kBlockTypeCount] = {
     // id 0：空气。不会被渲染，但查表要能安全返回，所以占位给 0 层。
     { "air",         { 0, 0, 0, 0, 0, 0 },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 0.0f },
     // id 1：草方块。顶面灰度图 + 染色，侧面已是绿色（不需要染），底面就是泥土。
     { "grass_block", { kLayerGrassTop, kLayerDirt, kLayerGrassSide,
                        kLayerGrassSide, kLayerGrassSide, kLayerGrassSide },
-      { kGrassTint[0], kGrassTint[1], kGrassTint[2] } },
+      { kGrassTint[0], kGrassTint[1], kGrassTint[2] }, 0.6f },
     // id 2：泥土。六面同图。
     { "dirt",        { kLayerDirt, kLayerDirt, kLayerDirt,
                        kLayerDirt, kLayerDirt, kLayerDirt },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 0.5f },
     // id 3：石头
     { "stone",       { kLayerStone, kLayerStone, kLayerStone,
                        kLayerStone, kLayerStone, kLayerStone },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 1.5f },
     // id 4：圆石
     { "cobblestone", { kLayerCobblestone, kLayerCobblestone, kLayerCobblestone,
                        kLayerCobblestone, kLayerCobblestone, kLayerCobblestone },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 2.0f },
     // id 5：沙子
     { "sand",        { kLayerSand, kLayerSand, kLayerSand,
                        kLayerSand, kLayerSand, kLayerSand },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 0.5f },
     // id 6：沙砾
     { "gravel",      { kLayerGravel, kLayerGravel, kLayerGravel,
                        kLayerGravel, kLayerGravel, kLayerGravel },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 0.6f },
     // id 7：橡木原木。顶/底是年轮（同一张），侧面是树皮。
     { "oak_log",     { kLayerOakLogTop, kLayerOakLogTop, kLayerOakLog,
                        kLayerOakLog, kLayerOakLog, kLayerOakLog },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 2.0f },
     // id 8：橡木木板
     { "oak_planks",  { kLayerOakPlanks, kLayerOakPlanks, kLayerOakPlanks,
                        kLayerOakPlanks, kLayerOakPlanks, kLayerOakPlanks },
-      { 1.0f, 1.0f, 1.0f } },
-    // id 9：基岩
+      { 1.0f, 1.0f, 1.0f }, 2.0f },
+    // id 9：基岩。不可挖，硬度取一个很大的值（永远挖不完）。
     { "bedrock",     { kLayerBedrock, kLayerBedrock, kLayerBedrock,
                        kLayerBedrock, kLayerBedrock, kLayerBedrock },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 1e9f },
     // id 10：砂岩。顶面平滑、底面粗糙带竖纹、侧面有层理。
     { "sandstone",   { kLayerSandstoneTop, kLayerSandstoneBottom, kLayerSandstone,
                        kLayerSandstone, kLayerSandstone, kLayerSandstone },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 0.8f },
     // id 11：煤矿石
     { "coal_ore",    { kLayerCoalOre, kLayerCoalOre, kLayerCoalOre,
                        kLayerCoalOre, kLayerCoalOre, kLayerCoalOre },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 3.0f },
     // id 12：铁矿石
     { "iron_ore",    { kLayerIronOre, kLayerIronOre, kLayerIronOre,
                        kLayerIronOre, kLayerIronOre, kLayerIronOre },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 3.0f },
     // id 13：雪块
     { "snow",        { kLayerSnow, kLayerSnow, kLayerSnow,
                        kLayerSnow, kLayerSnow, kLayerSnow },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 0.2f },
     // id 14：红砖
     { "bricks",      { kLayerBricks, kLayerBricks, kLayerBricks,
                        kLayerBricks, kLayerBricks, kLayerBricks },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 2.0f },
     // id 15：石砖
     { "stone_bricks",{ kLayerStoneBricks, kLayerStoneBricks, kLayerStoneBricks,
                        kLayerStoneBricks, kLayerStoneBricks, kLayerStoneBricks },
-      { 1.0f, 1.0f, 1.0f } },
+      { 1.0f, 1.0f, 1.0f }, 2.0f },
 };
 
 // ---------------- 查表 ----------------

@@ -34,6 +34,9 @@ inline constexpr float kLookSensitivity = 0.12f;
 // renderer 原实现夹紧到 89.0，改回才符合「重构行为保持」。
 inline constexpr float kPitchLimit = 89.0f;
 
+// 硬度达到这个值的方块视为「不可挖」（基岩等），徒手永远挖不掉。
+inline constexpr float kUnbreakableHardness = 1e8f;
+
 // 玩家输入。刻意独立定义、不复用 input::State，
 // 这样本头不依赖输入采集层（input.h），依赖保持单向。
 struct PlayerInput {
@@ -53,6 +56,7 @@ enum class ActResult {
     Occupied,          // 放置目标格已被占
     WouldTrapPlayer,   // 放置会把自己卡住
     NoSuchChunk,       // 目标 chunk 不存在（挖时）
+    Unbreakable,       // 方块硬度为「不可挖」（如基岩）
 };
 
 inline const char* actResultName(ActResult r) {
@@ -62,6 +66,7 @@ inline const char* actResultName(ActResult r) {
         case ActResult::Occupied:        return "occupied";
         case ActResult::WouldTrapPlayer: return "would_trap_player";
         case ActResult::NoSuchChunk:     return "chunk_not_found";
+        case ActResult::Unbreakable:     return "unbreakable";
     }
     return "unknown";
 }
@@ -224,7 +229,9 @@ public:
         return world::raycastVoxel(world, eyePos(), forward(), kReachDistance);
     }
 
-    // 挖掉准星指向的方块
+    // 挖掉准星指向的方块。
+    // 飞行模式、或者方块 hardness <= 0 时瞬间挖掉；否则需按住左键累积时间，
+    // 由 updateMining() 推进进度，满了才真正调用这里删方块。
     ActOutcome dig(world::World& world) {
         ActOutcome out;
         const world::RayHit hit = pick(world);
@@ -241,9 +248,79 @@ public:
         out.oldBlock = chunk->get(lx, ly, lz);
         out.newBlock = world::kBlockAir;
 
+        // 不可挖的方块（基岩）两种模式都挖不动；其余方块在飞行模式下无视硬度
+        if (world::blockDef(out.oldBlock).hardness >= kUnbreakableHardness) {
+            out.result = ActResult::Unbreakable;
+            return out;
+        }
+
         world.setBlockAt(hit.bx, hit.by, hit.bz, world::kBlockAir);
         out.result = ActResult::Ok;
         return out;
+    }
+
+    // 徒手按住左键挖掘的进度推进。返回 true 表示这一刻挖掉了方块，
+    // 结果写在 out 里（调用方据此播音效/写存档/更新状态）。
+    // 飞行模式瞬间挖：按下沿（press 标志）就立刻挖掉，不累积进度。
+    bool updateMining(world::World& world, bool held, bool press, float dt,
+                      ActOutcome& out) {
+        // 松开、没指到方块、或目标变了 -> 进度清零
+        if (!held || dt <= 0.0f) {
+            if (!held) { miningProgress_ = 0.0f; miningTarget_ = -1; }
+            return false;
+        }
+        const world::RayHit hit = pick(world);
+        if (!hit.hit) { miningProgress_ = 0.0f; miningTarget_ = -1; return false; }
+
+        const auto key = [](int x, int y, int z) {
+            return (long long)x * 73856093LL ^ (long long)y * 19349663LL ^
+                   (long long)z * 83492791LL;
+        };
+        const long long k = key(hit.bx, hit.by, hit.bz);
+        if (k != miningTarget_) { miningTarget_ = k; miningProgress_ = 0.0f; }
+
+        if (flyMode_) {
+            // 飞行模式：按下沿瞬间挖掉
+            if (!press) return false;
+            out = dig(world);
+            miningProgress_ = 0.0f;
+            return out.result == ActResult::Ok;
+        }
+
+        const float hard = world::blockDef(hit.block).hardness;
+        if (hard <= 0.0f) {
+            // 空气/零硬度：瞬间
+            out = dig(world);
+            miningProgress_ = 0.0f;
+            return out.result == ActResult::Ok;
+        }
+        if (hard >= kUnbreakableHardness) {
+            miningProgress_ = 0.0f;
+            return false;
+        }
+
+        miningProgress_ += dt;
+        if (miningProgress_ >= hard) {
+            out = dig(world);
+            miningProgress_ = 0.0f;
+            miningTarget_ = -1;
+            return out.result == ActResult::Ok;
+        }
+        return false;
+    }
+
+    // 当前挖掘进度 0..1（HUD 用）。无目标时为 0。
+    float miningProgress01(const world::World& world) const {
+        if (miningTarget_ < 0) return 0.0f;
+        const world::RayHit hit = pick(world);
+        if (!hit.hit) return 0.0f;
+        const float hard = world::blockDef(hit.block).hardness;
+        if (hard <= 0.0f) return 0.0f;
+        if (hard >= kUnbreakableHardness) return 0.0f;
+        float p = miningProgress_ / hard;
+        if (p < 0.0f) p = 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        return p;
     }
 
     // 在命中面的外侧放一个方块
@@ -318,6 +395,10 @@ private:
     float roll_ = 0.0f;
     bool onGround_ = false;
     bool flyMode_ = false;
+    // 挖掘进度（普通模式按住左键累积）。miningTarget_ 是当前目标方块的哈希，
+    // -1 表示没有目标；进度随目标变化清零。
+    float miningProgress_ = 0.0f;
+    long long miningTarget_ = -1;
     float moveSpeed_ = 3.0f;              // 基础移动速度（格/秒）
     float speedScale_ = 1.0f;             // 倍率（- / = / 0 键调节）
 

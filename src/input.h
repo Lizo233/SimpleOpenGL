@@ -135,6 +135,7 @@ public:
     void setCapture(bool on) {
         if (!window_) return;
         captured_ = on;
+        if (!on) digHeld_ = false;   // 释放捕获时松手：不再继续挖
         glfwSetInputMode(window_, GLFW_CURSOR,
                          on ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
 
@@ -361,6 +362,7 @@ private:
         if (!focused && self->captured_) {
             glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
             self->captured_ = false;
+            self->digHeld_ = false;   // 失焦同样视为松手
         }
         self->firstMouse_ = true;
     }
@@ -405,11 +407,12 @@ private:
             return;
         }
 
-        if (action != GLFW_PRESS) return;
+        if (action != GLFW_PRESS && action != GLFW_RELEASE) return;
         if (button == GLFW_MOUSE_BUTTON_LEFT) {
-            ++self->digClicks_;      // 左键：挖
+            self->digHeld_ = (action == GLFW_PRESS);
+            if (action == GLFW_PRESS) ++self->digClicks_;      // 左键：挖
         } else if (button == GLFW_MOUSE_BUTTON_RIGHT) {
-            ++self->placeClicks_;    // 右键：放
+            if (action == GLFW_PRESS) ++self->placeClicks_;    // 右键：放
         }
     }
 
@@ -429,6 +432,11 @@ public:
     // 供 Agent 模拟点击（等价于按一次左/右键）
     void queueDigClick()   { ++digClicks_; }
     void queuePlaceClick() { ++placeClicks_; }
+
+    // 左键是否按住（挖掘进度用）。按下/松开由真实鼠标事件驱动，
+    // 菜单打开、释放捕获、失焦时一律复位，避免松手后还继续挖。
+    bool digHeld() const { return digHeld_; }
+    void setDigHeld(bool v) { digHeld_ = v; }
 
     // 飞行模式切换（F 键或 Agent 命令触发，取走即清零）
     bool takeFlyToggle() {
@@ -562,7 +570,7 @@ public:
     // 主线程处理输入时才知道点到了哪一行；回调里存坐标等于把
     // 「取位置」和「用位置」拆到两个时刻，中间还隔着一次队列消费，
     // 一旦同一帧有多次点击就对不上号了。这里只记次数，位置用当时的。
-    void setMenuOpen(bool v) { menuOpen_ = v; }
+    void setMenuOpen(bool v) { menuOpen_ = v; if (v) digHeld_ = false; }
 
     // 菜单中的左键按下次数（取走即清零）
     int takeMenuClicks() {
@@ -699,6 +707,7 @@ private:
 
     int digClicks_ = 0;
     int placeClicks_ = 0;
+    bool digHeld_ = false;       // 左键按住（挖掘进度）
     bool flyToggle_ = false;
     bool jumpRequest_ = false;
     int  speedDelta_ = 0;        // -1 减半 / +1 加倍 / 0 无操作
