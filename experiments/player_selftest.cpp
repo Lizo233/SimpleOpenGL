@@ -638,7 +638,7 @@ static void testMining() {
         check(w.blockAt(out.bx, out.by, out.bz) == world::kBlockAir, "飞行模式挖后该格应为空气");
     }
 
-    // 不可挖方块（基岩）：普通模式与飞行模式都挖不掉
+    // 基岩：普通模式挖不动；飞行模式无视硬度可瞬间挖掉
     // 注意落点：pitch=-60 时射线命中 (0,-1,-1)，不是脚下正下方。
     {
         world::World w;
@@ -656,11 +656,11 @@ static void testMining() {
         }
         check(!dug, "普通模式按住 10s 也挖不掉基岩");
         check(w.blockAt(0, -1, -1) == world::kBlockBedrock, "基岩应还在原地");
-        // 飞行模式同样不能挖基岩
+        // 飞行模式：无视硬度，瞬间挖掉
         p.setFlyMode(true);
         const bool dugFly = p.updateMining(w, true, true, 1.0f / 60.0f, out);
-        check(!dugFly, "飞行模式也挖不掉基岩");
-        check(w.blockAt(0, -1, -1) == world::kBlockBedrock, "飞行模式后基岩应还在原地");
+        check(dugFly && out.result == game::ActResult::Ok, "飞行模式应能瞬间挖掉基岩");
+        check(w.blockAt(0, -1, -1) == world::kBlockAir, "飞行模式挖后基岩应变成空气");
     }
 }
 

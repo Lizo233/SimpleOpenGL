@@ -230,7 +230,7 @@ public:
     }
 
     // 挖掉准星指向的方块。
-    // 飞行模式、或者方块 hardness <= 0 时瞬间挖掉；否则需按住左键累积时间，
+    // 飞行模式无视硬度、瞬间挖掉（包括基岩）；普通模式按方块硬度累积时间，
     // 由 updateMining() 推进进度，满了才真正调用这里删方块。
     ActOutcome dig(world::World& world) {
         ActOutcome out;
@@ -248,8 +248,8 @@ public:
         out.oldBlock = chunk->get(lx, ly, lz);
         out.newBlock = world::kBlockAir;
 
-        // 不可挖的方块（基岩）两种模式都挖不动；其余方块在飞行模式下无视硬度
-        if (world::blockDef(out.oldBlock).hardness >= kUnbreakableHardness) {
+        // 不可挖的方块（基岩）普通模式挖不动；飞行模式无视硬度，连基岩也能瞬间挖掉
+        if (!flyMode_ && world::blockDef(out.oldBlock).hardness >= kUnbreakableHardness) {
             out.result = ActResult::Unbreakable;
             return out;
         }

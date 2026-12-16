@@ -162,7 +162,7 @@ inline constexpr BlockDef kBlockDefs[kBlockTypeCount] = {
     { "oak_planks",  { kLayerOakPlanks, kLayerOakPlanks, kLayerOakPlanks,
                        kLayerOakPlanks, kLayerOakPlanks, kLayerOakPlanks },
       { 1.0f, 1.0f, 1.0f }, 2.0f },
-    // id 9：基岩。不可挖，硬度取一个很大的值（永远挖不完）。
+    // id 9：基岩。普通模式不可挖（硬度取一个很大的值）；飞行模式无视硬度可挖。
     { "bedrock",     { kLayerBedrock, kLayerBedrock, kLayerBedrock,
                        kLayerBedrock, kLayerBedrock, kLayerBedrock },
       { 1.0f, 1.0f, 1.0f }, 1e9f },
