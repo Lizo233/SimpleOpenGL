@@ -273,8 +273,12 @@ public:
         if (!hit.hit) { miningProgress_ = 0.0f; miningTarget_ = -1; return false; }
 
         const auto key = [](int x, int y, int z) {
-            return (long long)x * 73856093LL ^ (long long)y * 19349663LL ^
-                   (long long)z * 83492791LL;
+            // 掩掉符号位：负数哈希会被当成「无目标」(-1) 而每帧清零进度。
+            const unsigned long long h =
+                (unsigned long long)(unsigned int)x * 73856093ULL ^
+                (unsigned long long)(unsigned int)y * 19349663ULL ^
+                (unsigned long long)(unsigned int)z * 83492791ULL;
+            return (long long)(h & 0x7FFFFFFFFFFFFFFFULL);
         };
         const long long k = key(hit.bx, hit.by, hit.bz);
         if (k != miningTarget_) { miningTarget_ = k; miningProgress_ = 0.0f; }

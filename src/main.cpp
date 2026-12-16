@@ -656,6 +656,7 @@ int main(int argc, char** argv) {
     bool showcaseMode = false;   // 方块展示：相机前摆一排全部方块，验贴图
     bool caveShotMode = false;   // 洞穴视角：相机放进地下空腔，验洞穴形状
     bool oreShotMode  = false;   // 矿石视角：相机对准洞壁上暴露的矿，验矿石生成
+bool crackShotMode = false;  // --crack：普通模式按住左键到半程，截图验证裂纹叠加层
     int  menuTestScreen = 0;     // --menu：截图时显示哪个菜单界面（0=不显示）
     bool hudOnStartup = true;    // HUD 默认开启
     bool hudExplicit = false;    // 命令行是否显式指定了 --hud
@@ -759,6 +760,10 @@ int main(int argc, char** argv) {
             // 「贴图接得对、矿脉看起来是一簇而不是散点」——这只能看。
             captureMode = true;
             oreShotMode = true;
+        } else if (std::strcmp(argv[i], "--crack") == 0) {
+            // --crack：普通模式按住左键挖到半程，截图验证裂纹叠加层。
+            captureMode = true;
+            crackShotMode = true;
         } else if (std::strcmp(argv[i], "--menu") == 0 && i + 1 < argc) {
             // --menu pause|settings|worlds：截图时直接显示某个菜单界面。
             // 菜单是交互界面，不这样做就没法自动出图核对排版；
@@ -1831,6 +1836,10 @@ int main(int argc, char** argv) {
             // 俯角压到 -25°：洞穴空腔可能通到地表，平视会拍到一片天空。
             // 压低视线让画面主要是地面和近处墙面，矿脉才看得清。
             player.setLook(true, 0.0f, true, -25.0f, false, 0.0f);
+        } else if (crackShotMode) {
+            // 裂纹截图：站在地表上方两格、垂直向下看，射线稳定命中脚下方块。
+            player.setPose(true, 0.0f, true, (float)(capH + 2), true, 0.0f);
+            player.setLook(true, 0.0f, true, -89.0f, false, 0.0f);
         } else {
             // 固定到俯视地面的视角：看得见草地方块、天空、地平线。
             // 相机高度必须相对「地形实际高度」定位，不能写死：
@@ -1896,6 +1905,29 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 20; ++i) {
             glfwPollEvents();
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        // --crack：普通模式按住左键挖到约半程，让裂纹叠加层出现在目标方块上。
+        // 捕获模式前面统一开了飞行（悬空不动），这里改回普通模式，
+        // 只推进挖掘进度，不推进物理，避免玩家掉下去改变视角。
+        float crackProgress = 0.0f;
+        if (crackShotMode) {
+            player.setFlyMode(false);
+            game::ActOutcome mout;
+            for (int i = 0; i < 120; ++i) {
+                const bool dug = player.updateMining(gameWorld, true, i == 0,
+                                                      1.0f / 60.0f, mout);
+                crackProgress = player.miningProgress01(gameWorld);
+                if (dug || crackProgress >= 0.5f) break;
+            }
+            fillHud();
+            const world::RayHit chit = player.pick(gameWorld);
+            std::printf("[crack] 目标方块 (%d,%d,%d) 类型 %d，挖掘进度 %.2f\n",
+                        chit.bx, chit.by, chit.bz, (int)chit.block, crackProgress);
+            for (int i = 0; i < 6; ++i) {
+                glfwPollEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
         }
 
         // --menu：把菜单铺上去再截图，用于核对排版。
@@ -2043,7 +2075,8 @@ int main(int argc, char** argv) {
 
         const std::string outPath = std::string(paths::kOutDir) + "/"
                                   + (captureSide ? "output_side.png"
-                                     : (oreShotMode ? "output_ore.png" : "output.png"));
+                                     : (oreShotMode ? "output_ore.png"
+                                        : (crackShotMode ? "output_crack.png" : "output.png")));
         renderer.requestCapture(outPath.c_str(), 1);
         render::CaptureResult capRes;
         bool got = false;
@@ -2093,6 +2126,26 @@ int main(int argc, char** argv) {
                     // 只有两层都对，才能说「矿石在游戏里可见」。
                     pass = selfCheckOre(gameWorld, terrainCfg, oreCamX, oreCamY, oreCamZ,
                                         capRes.pixels, capRes.width, capRes.height, outPath.c_str());
+                } else if (crackShotMode) {
+                    // 裂纹截图：画面中必须出现暗色裂纹像素（接近黑色），
+                    // 且中心区域（目标方块）的暗像素占比要高于挖掘前。
+                    // 这里只做最低限度的像素证据：裂纹颜色 (5,5,5) 左右，
+                    // 贴图里没有纯黑块，所以统计「R<20 && G<20 && B<20」的像素数。
+                    long long dark = 0;
+                    for (int y = 0; y < capRes.height; ++y) {
+                        for (int x = 0; x < capRes.width; ++x) {
+                            const unsigned char* p =
+                                &capRes.pixels[((size_t)y * capRes.width + x) * 3];
+                            if (p[0] < 20 && p[1] < 20 && p[2] < 20) ++dark;
+                        }
+                    }
+                    std::printf("[crack] 暗色像素 %lld / %d（%.4f%%）\n",
+                                dark, capRes.width * capRes.height,
+                                100.0 * (double)dark /
+                                    ((double)capRes.width * capRes.height));
+                    pass = (crackProgress > 0.3f && dark > 100);
+                    std::printf("[crack] 进度 %.2f、暗像素 > 100 = %s\n",
+                                crackProgress, pass ? "是" : "否");
                 } else {
                     pass = selfCheckScene(capRes.pixels, capRes.width, capRes.height);
                 }

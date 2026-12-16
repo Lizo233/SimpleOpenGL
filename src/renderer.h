@@ -20,6 +20,7 @@
 
 #include "chunk.h"
 #include "chunkmesh.h"
+#include "crack.h"
 #include "debugcube.h"
 #include "hud.h"
 #include "menu_hittest.h"   // MenuHitTest（纯几何，主线程与自检共用）
@@ -663,6 +664,52 @@ private:
 
         glEnable(GL_DEPTH_TEST);
         glEnable(GL_MULTISAMPLE);
+
+        // ---------------- 挖掘裂纹叠加层 ----------------
+        // 半透明裂纹立方体，画在目标方块上（略放大避免 z-fighting）。
+        {
+            crackProgram_ = createProgram(crack::kVertexShader, crack::kFragmentShader);
+            if (!crackProgram_) {
+                LOG_ERROR << "裂纹着色器编译失败";
+                return false;
+            }
+            crackUModel_ = glGetUniformLocation(crackProgram_, "uModel");
+            crackUView_ = glGetUniformLocation(crackProgram_, "uView");
+            crackUProj_ = glGetUniformLocation(crackProgram_, "uProjection");
+            crackUCrack_ = glGetUniformLocation(crackProgram_, "uCrack");
+            crackUStage_ = glGetUniformLocation(crackProgram_, "uStage");
+
+            const std::vector<float> cv = crack::buildCubeVertices();
+            glGenVertexArrays(1, &crackVao_);
+            glGenBuffers(1, &crackVbo_);
+            glBindVertexArray(crackVao_);
+            glBindBuffer(GL_ARRAY_BUFFER, crackVbo_);
+            glBufferData(GL_ARRAY_BUFFER,
+                         (GLsizeiptr)(cv.size() * sizeof(float)),
+                         cv.data(), GL_STATIC_DRAW);
+            const GLsizei cstride = crack::kFloatsPerVertex * sizeof(float);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, cstride, (void*)0);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, cstride,
+                                  (void*)(3 * sizeof(float)));
+            glEnableVertexAttribArray(1);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glBindVertexArray(0);
+
+            // 裂纹纹理：RGBA 字节，A 存阶段值；需要逐字节读取所以用 GL_RGBA8
+            const std::vector<uint8_t> tex = crack::buildTexture();
+            glGenTextures(1, &crackTex_);
+            glBindTexture(GL_TEXTURE_2D, crackTex_);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, crack::kSize, crack::kSize, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, tex.data());
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+
         // 背面剔除：chunk 顶点已统一为逆时针（自检 6/6 通过），
         // 开启后 chunk 边缘的重复面只画朝外那一个，光栅化量减半。
         // 天空盒是从内侧看的，绘制时会单独 glDisable，之后必须恢复。
@@ -688,6 +735,10 @@ private:
 
     void destroyGl() {
         hudRenderer_.destroy();
+        if (crackVao_) { glDeleteVertexArrays(1, &crackVao_); crackVao_ = 0; }
+        if (crackVbo_) { glDeleteBuffers(1, &crackVbo_); crackVbo_ = 0; }
+        if (crackTex_) { glDeleteTextures(1, &crackTex_); crackTex_ = 0; }
+        if (crackProgram_) { glDeleteProgram(crackProgram_); crackProgram_ = 0; }
         if (vao_) { glDeleteVertexArrays(1, &vao_); vao_ = 0; }
         if (vbo_) { glDeleteBuffers(1, &vbo_); vbo_ = 0; }
         destroyChunks();
@@ -823,6 +874,9 @@ private:
             glDrawArrays(GL_TRIANGLES, 0, debugcube::kVertexCount);   // 不写死 36
             glBindVertexArray(0);
         }
+
+        // 挖掘裂纹叠加层：目标方块上的半透明裂纹，随进度逐渐出现
+        drawCrackOverlay(view, projection);
 
         // HUD 最后画：它是覆盖层，必须盖在所有 3D 内容之上
         const auto tHudStart = std::chrono::steady_clock::now();
@@ -1037,18 +1091,6 @@ private:
             const float th  = (float)scale;   // 线粗
             b.rect(cx - arm, cy - th * 0.5f, arm * 2, th, hud::kCrosshair);
             b.rect(cx - th * 0.5f, cy - arm, th, arm * 2, hud::kCrosshair);
-
-            // 挖掘进度条：只在普通模式按住左键、进度 > 0 时出现
-            if (st.miningProgress > 0.001f) {
-                const float w = 60.0f * scale;
-                const float h = 4.0f * scale;
-                const float bx = cx - w * 0.5f;
-                const float by = cy + arm + 6.0f * scale;
-                b.rect(bx - th, by - th, w + th * 2, h + th * 2,
-                       hud::Color(0.0f, 0.0f, 0.0f, 0.55f));
-                b.rect(bx, by, w * st.miningProgress, h,
-                       hud::Color(0.95f, 0.85f, 0.35f, 1.0f));
-            }
         }
 
         // ---- 底部提示 ----
@@ -1918,6 +1960,45 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
         drawnChunks_.store(drawn, std::memory_order_relaxed);
     }
 
+    // 渲染线程调用：在目标方块上叠加挖掘裂纹。
+    // 进度 0 不画；进度 >0 时把裂纹立方体略放大 0.002 并平移 -0.001，
+    // 覆盖目标方块六面，避免与方块表面 z-fighting。
+    void drawCrackOverlay(const glm::mat4& view, const glm::mat4& projection) {
+        if (!crackProgram_ || !crackTex_) return;
+        HudState st;
+        {
+            std::lock_guard<std::mutex> lk(hudMutex_);
+            st = hudState_;
+        }
+        if (st.miningProgress <= 0.001f || st.pickX < 0) return;
+
+        glUseProgram(crackProgram_);
+        glm::mat4 m(1.0f);
+        m = glm::translate(m, glm::vec3((float)st.pickX - 0.001f,
+                                        (float)st.pickY - 0.001f,
+                                        (float)st.pickZ - 0.001f));
+        m = glm::scale(m, glm::vec3(1.002f));
+        glUniformMatrix4fv(crackUModel_, 1, GL_FALSE, glm::value_ptr(m));
+        glUniformMatrix4fv(crackUView_, 1, GL_FALSE, glm::value_ptr(view));
+        glUniformMatrix4fv(crackUProj_, 1, GL_FALSE, glm::value_ptr(projection));
+        glUniform1f(crackUStage_, st.miningProgress * (float)crack::kMaxStage);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, crackTex_);
+        glUniform1i(crackUCrack_, 0);
+
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthFunc(GL_LEQUAL);
+        glDisable(GL_CULL_FACE);
+        glBindVertexArray(crackVao_);
+        glDrawArrays(GL_TRIANGLES, 0, crack::kVertexCount);
+        glBindVertexArray(0);
+        glEnable(GL_CULL_FACE);
+        glDepthFunc(GL_LESS);
+        glDisable(GL_BLEND);
+    }
+
     void destroyChunks() {
         for (auto& kv : chunkGpu_) {
             if (kv.second.vao) glDeleteVertexArrays(1, &kv.second.vao);
@@ -2013,6 +2094,17 @@ private:
     GLint uFogStart_ = -1;
     GLint uFogEnd_ = -1;
     GLint uEyePos_ = -1;
+
+    // 挖掘裂纹叠加层（目标方块上的半透明裂纹）
+    GLuint crackProgram_ = 0;
+    GLuint crackVao_ = 0;
+    GLuint crackVbo_ = 0;
+    GLuint crackTex_ = 0;
+    GLint crackUModel_ = -1;
+    GLint crackUView_ = -1;
+    GLint crackUProj_ = -1;
+    GLint crackUCrack_ = -1;
+    GLint crackUStage_ = -1;
 };
 
 } // namespace render
