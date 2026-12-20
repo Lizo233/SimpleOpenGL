@@ -253,8 +253,11 @@ struct HudState {
     float vy = 0.0f;
     float speedScale = 1.0f;
 
-    // 准星指向（-1 表示没指到方块）
-    int   pickX = -1, pickY = -1, pickZ = -1;
+    // 准星指向（pickValid=false 表示没指到方块）
+    // 注意：不能再用 pickX=-1 当「没指到」的哨兵——方块坐标可以是负数，
+    // 世界在负坐标区时 pickX<0 会被误判成没瞄准（HUD 显示 AIM NONE、裂纹不画）。
+    bool  pickValid = false;
+    int   pickX = 0, pickY = 0, pickZ = 0;
     int   pickBlock = 0;
     float pickDist = 0.0f;
 
@@ -696,18 +699,42 @@ private:
             glBindBuffer(GL_ARRAY_BUFFER, 0);
             glBindVertexArray(0);
 
-            // 裂纹纹理：RGBA 字节，A 存阶段值；需要逐字节读取所以用 GL_RGBA8
-            const std::vector<uint8_t> tex = crack::buildTexture();
-            glGenTextures(1, &crackTex_);
-            glBindTexture(GL_TEXTURE_2D, crackTex_);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, crack::kSize, crack::kSize, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, tex.data());
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glBindTexture(GL_TEXTURE_2D, 0);
+            // 裂纹贴图：Minecraft 经典 destroy_stage_0..9（16x16），做成
+            // 纹理数组 10 层；着色器按进度选层。由 main.cpp 用 stb_image
+            // 加载后经 setCrackTextures 注入（与方块贴图同一条路）。
+            {
+                std::vector<TextureData> stages;
+                {
+                    std::lock_guard<std::mutex> lk(crackTexMutex_);
+                    stages = std::move(crackTexPending_);
+                }
+                if ((int)stages.size() != crack::kStageCount) {
+                    LOG_WARN << "裂纹贴图数量不对: " << (int)stages.size()
+                             << "（期望 " << crack::kStageCount << "），跳过裂纹";
+                } else {
+                    glGenTextures(1, &crackTex_);
+                    glBindTexture(GL_TEXTURE_2D_ARRAY, crackTex_);
+                    glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8,
+                                   crack::kSize, crack::kSize, crack::kStageCount);
+                    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                    for (int i = 0; i < crack::kStageCount; ++i) {
+                        const TextureData& t = stages[i];
+                        if (t.width != crack::kSize || t.height != crack::kSize ||
+                            t.pixels.size() != (size_t)crack::kSize * crack::kSize * 4) {
+                            LOG_ERROR << "裂纹贴图尺寸不符: " << t.name;
+                            continue;
+                        }
+                        glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, i,
+                                        crack::kSize, crack::kSize, 1,
+                                        GL_RGBA, GL_UNSIGNED_BYTE, t.pixels.data());
+                    }
+                    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+                }
+            }
         }
 
         // 背面剔除：chunk 顶点已统一为逆时针（自检 6/6 通过），
@@ -1020,7 +1047,7 @@ private:
         rows.push_back(line);
 
         // 准星指向
-        if (st.pickX >= 0) {
+        if (st.pickValid) {
             std::snprintf(line, sizeof(line), "AIM %d %d %d  BLK %d  %.2f",
                           st.pickX, st.pickY, st.pickZ,
                           st.pickBlock, st.pickDist);
@@ -1624,6 +1651,12 @@ private:
     };
 
 public:
+    // 主线程调用（start 之前）：提供裂纹贴图（destroy_stage_0..9）
+    void setCrackTextures(std::vector<TextureData> texs) {
+        std::lock_guard<std::mutex> lk(crackTexMutex_);
+        crackTexPending_ = std::move(texs);
+    }
+
     // 主线程调用（start 之前）：提供贴图数据，渲染线程创建上下文后上传
     void setAtlas(std::vector<TextureData> texs) {
         std::lock_guard<std::mutex> lk(atlasMutex_);
@@ -1970,7 +2003,7 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
             std::lock_guard<std::mutex> lk(hudMutex_);
             st = hudState_;
         }
-        if (st.miningProgress <= 0.001f || st.pickX < 0) return;
+        if (st.miningProgress <= 0.001f || !st.pickValid) return;
 
         glUseProgram(crackProgram_);
         glm::mat4 m(1.0f);
@@ -1981,10 +2014,10 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
         glUniformMatrix4fv(crackUModel_, 1, GL_FALSE, glm::value_ptr(m));
         glUniformMatrix4fv(crackUView_, 1, GL_FALSE, glm::value_ptr(view));
         glUniformMatrix4fv(crackUProj_, 1, GL_FALSE, glm::value_ptr(projection));
-        glUniform1f(crackUStage_, st.miningProgress * (float)crack::kMaxStage);
+        glUniform1f(crackUStage_, st.miningProgress * (float)crack::kStageCount);
 
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, crackTex_);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, crackTex_);
         glUniform1i(crackUCrack_, 0);
 
         glEnable(GL_BLEND);
@@ -2100,6 +2133,8 @@ private:
     GLuint crackVao_ = 0;
     GLuint crackVbo_ = 0;
     GLuint crackTex_ = 0;
+    std::mutex crackTexMutex_;
+    std::vector<TextureData> crackTexPending_;
     GLint crackUModel_ = -1;
     GLint crackUView_ = -1;
     GLint crackUProj_ = -1;

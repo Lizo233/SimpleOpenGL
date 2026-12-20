@@ -636,6 +636,26 @@ static bool loadBlockAtlas(std::vector<render::TextureData>& out) {
     return true;
 }
 
+// 加载 Minecraft 经典挖掘裂纹贴图 destroy_stage_0..9（16x16，10 层）。
+// 文件名按 stage 序号递增，层号 = 进度刻度。
+static bool loadCrackTextures(std::vector<render::TextureData>& out) {
+    out.resize(crack::kStageCount);
+    for (int i = 0; i < crack::kStageCount; ++i) {
+        char path[160];
+        std::snprintf(path, sizeof(path),
+                      "assets/textures/crack/destroy_stage_%d.png", i);
+        render::TextureData tex;
+        if (!loadTextureRgba(path, tex)) return false;
+        if (tex.width != crack::kSize || tex.height != crack::kSize) {
+            std::fprintf(stderr, "[crack] 贴图尺寸不符 %s: %dx%d\n",
+                         path, tex.width, tex.height);
+            return false;
+        }
+        out[i] = std::move(tex);
+    }
+    return true;
+}
+
 // ---------------- 主程序 ----------------
 int main(int argc, char** argv) {
     // 设置控制台编码集为 UTF-8
@@ -851,6 +871,18 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             return 1;
         }
         renderer.setAtlas(std::move(atlas));
+    }
+
+    // 加载挖掘裂纹贴图（destroy_stage_0..9），同样必须在 start 之前注入
+    {
+        std::vector<render::TextureData> crackTexs;
+        if (!loadCrackTextures(crackTexs)) {
+            std::fprintf(stderr, "裂纹贴图加载失败，无法继续\n");
+            glfwDestroyWindow(window);
+            glfwTerminate();
+            return 1;
+        }
+        renderer.setCrackTextures(std::move(crackTexs));
     }
 
     renderer.setSwapInterval(vsyncInterval);
@@ -1098,6 +1130,9 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             // 阻塞式选档循环：此时 gameWorld / storage 都还没建，
             // 不能跑正常主循环，只能自己转一个「只画菜单」的小循环。
             bool chosen = false;
+            // 5 秒无操作自动进入默认世界（光标默认停在第 0 行 = 最近修改的世界）。
+            // 任何键鼠输入都会重置倒计时，避免用户正在选时被抢走。
+            double lastPickerInput = glfwGetTime();
             // 选档界面是菜单态：光标可见、左键点击算菜单点击。
             // 不设的话 inputCtl 认为菜单没开，点击会被当成「点窗口进入游戏」，
             // 直接调 setCapture(true) 把光标锁走——选档界面就点不动了。
@@ -1108,6 +1143,9 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                 // 选档阶段也要分发 gctl 命令，否则自动化工具进不来
                 dispatchControl();
                 auto mi = inputCtl.takeMenuInput();
+                const bool anyInput = mi.toggle || mi.up || mi.down || mi.confirm ||
+                                      mi.left || mi.right;
+                if (anyInput) lastPickerInput = glfwGetTime();
 
                 // 文本输入态：只有字符 + 退格 + ESC/ENTER 有效，
                 // 方向键不能移动列表光标
@@ -1173,11 +1211,14 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                                 double mx = 0.0, my = 0.0;
                                 inputCtl.cursorPos(mx, my);
                                 const int hoverRow = ht.rowAt(mx, my);
+                                const int beforeHover = picker.cursor();
                                 if (hoverRow >= 0) {
                                     picker.moveTo(ht.firstRowIndex + hoverRow);
                                 }
+                                if (picker.cursor() != beforeHover) lastPickerInput = glfwGetTime();
                                 const int clicks = inputCtl.takeMenuClicks();
                                 if (clicks > 0) {
+                                    lastPickerInput = glfwGetTime();
                                     if (hoverRow >= 0) {
                                         // 点中哪一行就选中并进入哪一行
                                         picker.moveTo(ht.firstRowIndex + hoverRow);
@@ -1228,6 +1269,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                         // 走 gctl 的 menu key=char 注入（见 command_handler.h）
                         // 或真机键盘——GLFW 的 onKey 里已经把这些字母记成 menu 字符。
                         const char op = inputCtl.takeMenuChar();
+                        if (op) lastPickerInput = glfwGetTime();
                         if (op == 'n' || op == 'N') {
                             wmode = WMode::NewName;
                             actionTitle = "NEW WORLD";
@@ -1305,6 +1347,21 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
 
                 if (messageFrames > 0 && --messageFrames == 0) message.clear();
 
+                // 5 秒无操作自动进入默认世界（光标默认停在第 0 行 = 最近修改的世界）。
+                // 只在列表态、非文本输入态生效；任何键鼠操作都会重置 lastPickerInput。
+                if (!chosen && !textActive && wmode == WMode::List && !worlds.empty()) {
+                    const double idle = glfwGetTime() - lastPickerInput;
+                    if (idle >= 5.0) {
+                        const int c = picker.cursor();
+                        if (c >= 0 && c < (int)worlds.size()) {
+                            worldDbPath = worlds[c].dbPath;
+                            LOG_INFO << "5 秒无操作，自动进入默认世界: " << worlds[c].name;
+                            chosen = true;
+                        }
+                    }
+                }
+                if (chosen) break;
+
                 // 把菜单数据交给渲染线程
                 render::MenuOverlay mo;
                 mo.screen = 2;
@@ -1324,6 +1381,16 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                               actionTitle.c_str());
                 std::snprintf(mo.worldMessage, sizeof(mo.worldMessage), "%s",
                               message.c_str());
+                // 列表态空闲时提示倒计时
+                if (message.empty() && !textActive && wmode == WMode::List &&
+                    !worlds.empty() && !chosen) {
+                    const int left = (int)std::ceil(
+                        5.0 - (glfwGetTime() - lastPickerInput));
+                    if (left >= 0 && left <= 5) {
+                        std::snprintf(mo.worldMessage, sizeof(mo.worldMessage),
+                                      "%d 秒后自动进入默认世界", left);
+                    }
+                }
                 std::snprintf(mo.textInput, sizeof(mo.textInput), "%s",
                               inputCtl.text().c_str());
                 mo.textCaret = (textActive && ((int)(glfwGetTime() * 2) % 2 == 0));
@@ -1701,6 +1768,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         // 准星指向：用和 dig / place 完全相同的那条射线
         const world::RayHit pick = player.pick(gameWorld);
         if (pick.hit) {
+            hs.pickValid = true;
             hs.pickX = pick.bx;
             hs.pickY = pick.by;
             hs.pickZ = pick.bz;
@@ -2127,24 +2195,26 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                     pass = selfCheckOre(gameWorld, terrainCfg, oreCamX, oreCamY, oreCamZ,
                                         capRes.pixels, capRes.width, capRes.height, outPath.c_str());
                 } else if (crackShotMode) {
-                    // 裂纹截图：画面中必须出现暗色裂纹像素（接近黑色），
-                    // 且中心区域（目标方块）的暗像素占比要高于挖掘前。
-                    // 这里只做最低限度的像素证据：裂纹颜色 (5,5,5) 左右，
-                    // 贴图里没有纯黑块，所以统计「R<20 && G<20 && B<20」的像素数。
-                    long long dark = 0;
+                    // 裂纹截图：画面中必须出现裂纹像素。
+                    // Minecraft 经典 destroy_stage 贴图是灰色裂纹（RGB 61 或 155，
+                    // 三通道相等），背景像素 alpha 几乎为 0；方块贴图是彩色
+                    // （草/土/石），所以统计「灰色且亮度 40..175」的像素数。
+                    long long gray = 0;
                     for (int y = 0; y < capRes.height; ++y) {
                         for (int x = 0; x < capRes.width; ++x) {
                             const unsigned char* p =
                                 &capRes.pixels[((size_t)y * capRes.width + x) * 3];
-                            if (p[0] < 20 && p[1] < 20 && p[2] < 20) ++dark;
+                            const int r = p[0], g = p[1], b = p[2];
+                            const int d = std::abs(r - g) + std::abs(g - b) + std::abs(r - b);
+                            if (d <= 12 && r >= 40 && r <= 175) ++gray;
                         }
                     }
-                    std::printf("[crack] 暗色像素 %lld / %d（%.4f%%）\n",
-                                dark, capRes.width * capRes.height,
-                                100.0 * (double)dark /
+                    std::printf("[crack] 灰色裂纹像素 %lld / %d（%.4f%%）\n",
+                                gray, capRes.width * capRes.height,
+                                100.0 * (double)gray /
                                     ((double)capRes.width * capRes.height));
-                    pass = (crackProgress > 0.3f && dark > 100);
-                    std::printf("[crack] 进度 %.2f、暗像素 > 100 = %s\n",
+                    pass = (crackProgress > 0.3f && gray > 100);
+                    std::printf("[crack] 进度 %.2f、灰色像素 > 100 = %s\n",
                                 crackProgress, pass ? "是" : "否");
                 } else {
                     pass = selfCheckScene(capRes.pixels, capRes.width, capRes.height);

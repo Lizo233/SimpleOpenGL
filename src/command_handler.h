@@ -252,7 +252,25 @@ private:
                                     up == "FORWARD" || up == "BACK" ||
                                     up == "LEFT" || up == "RIGHT" ||
                                     up == "UP" || up == "DOWN");
-            if (isVirtual) {
+            // 鼠标按键注入：key=MOUSELEFT|LMB / MOUSERIGHT|RMB。
+            // 之前 gctl 只能注入键盘，验证挖掘进度/裂纹/放置只能靠 --crack 的
+            // 直接调用路径；这条让真实主循环也能被驱动。
+            const bool isMouseKey = (up == "MOUSELEFT" || up == "LMB" ||
+                                     up == "MOUSERIGHT" || up == "RMB");
+            if (isMouseKey) {
+                const bool left = (up == "MOUSELEFT" || up == "LMB");
+                if (left) {
+                    if (action == "release") {
+                        input_.setDigHeld(false);
+                    } else {
+                        input_.setDigHeld(true);
+                        input_.queueDigClick();
+                    }
+                } else {
+                    if (action != "release") input_.queuePlaceClick();
+                }
+                detail = "\"key\":\"" + key + "\",\"action\":\"" + action + "\"";
+            } else if (isVirtual) {
                 if (action == "press") {
                     ok = input_.setVirtualKey(key, true);
                 } else if (action == "release") {
