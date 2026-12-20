@@ -6,7 +6,7 @@
 #include <cstdio>
 
 #include "player.h"
-#include "hotbar.h"
+#include "inventory.h"
 
 static int g_fail = 0;
 
@@ -519,9 +519,9 @@ static void testPlaceHonorsBlockId() {
         game::PlayerInput look; look.lookDy = 166.0f;
         p.update(look, 0.0f, w);
 
-        game::Hotbar h;
+        game::Inventory h;
         h.select(1);                       // 按数字键 2
-        check(h.current() == world::kBlockDirt, "Hotbar 第 2 格是泥土");
+        check(h.current() == world::kBlockDirt, "Inventory 第 2 格是泥土");
 
         const game::ActOutcome out = p.place(w, h.current());
         check(out.result == game::ActResult::Ok, "端到端放置成功");
@@ -543,8 +543,8 @@ static void testPlaceHonorsBlockId() {
         // 原来这里写死 h.select(4) 并假设「第 5 格为空」——默认内容一变
         // （2026-12-04 物品栏从 2 格改成 9 格全满）这个测试就假失败了。
         // 测的是「空槽的行为」，就该自己把槽设空，而不是借用默认值。
-        game::Hotbar h;
-        h.slots[4] = world::kBlockAir;
+        game::Inventory h;
+        h.slots[4].clear();
         h.select(4);
         check(h.currentEmpty(), "第 5 格为空，调用方应跳过放置");
 

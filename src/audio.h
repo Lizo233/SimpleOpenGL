@@ -25,6 +25,7 @@ enum class Sfx : int {
     Step,       // 脚步
     Jump,       // 起跳
     Land,       // 落地
+    Pickup,     // 拾取掉落物
     Count
 };
 inline constexpr int kSfxCount = static_cast<int>(Sfx::Count);
@@ -223,6 +224,32 @@ inline Clip makeLand(int sr = kSampleRate) {
         const float s = lp.run(rng.bi()) * 0.55f
                       + 0.75f * std::sin(6.2831853f * 80.0f * t);
         c.samples[i] = s * detail::env(t, 0.002f, 26.0f);
+    }
+    detail::normalizePeak(c);
+    return c;
+}
+
+// 拾取：短促上扬的「啵/叮」一声（类似 Minecraft 捡起物品的 pop）。
+// 用指数上滑音 + 极快衰减：0.09 秒，不会和脚步/挖掘声糊在一起。
+inline Clip makePickup(int sr = kSampleRate) {
+    const float dur = 0.09f;
+    const int n = static_cast<int>(dur * sr);
+    Clip c;
+    c.sampleRate = sr;
+    c.samples.resize(n);
+
+    detail::Lcg rng(0x6B2Du);
+    double phase = 0.0;
+    const double f0 = 520.0, f1 = 1040.0;
+
+    for (int i = 0; i < n; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(sr);
+        const double frac = static_cast<double>(t) / dur;
+        const double f = f0 * std::pow(f1 / f0, frac);
+        phase += 6.283185307179586 * f / sr;
+        const float tone = static_cast<float>(std::sin(phase));
+        const float s = tone * 0.9f + rng.bi() * 0.08f;
+        c.samples[i] = s * detail::env(t, 0.002f, 34.0f);
     }
     detail::normalizePeak(c);
     return c;
@@ -452,6 +479,7 @@ inline std::vector<Clip> makeDefaultClips(int sr = kSampleRate) {
     v[static_cast<int>(Sfx::Step)]  = makeStep(sr);
     v[static_cast<int>(Sfx::Jump)]  = makeJump(sr);
     v[static_cast<int>(Sfx::Land)]  = makeLand(sr);
+    v[static_cast<int>(Sfx::Pickup)] = makePickup(sr);
     return v;
 }
 

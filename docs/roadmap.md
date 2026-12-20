@@ -24,12 +24,12 @@ SQLite 存档；程序化音效 + 环境音乐；HUD；ESC 菜单与选档界面
 
 | 功能 | 现状 | 涉及模块 | 代价 |
 |---|---|---|---|
-| 方块硬度与挖掘时间 | 挖掘瞬间完成（`Player::dig` 一次删一块） | `blocktable.h`、`player.h`、`chunkmesh.h` | 小~中 |
+| 方块硬度与挖掘时间 | 已实现：`blocktable.h` 每方块硬度，普通模式按硬度累积挖掘进度 | `blocktable.h`、`player.h`、`chunkmesh.h` | 已做 |
 | 生命值 / 坠落伤害 / 重生 | 无健康系统 | `player.h`、`physics.h`、HUD | 中 |
-| 物品数量与背包 | `Hotbar` 只存方块 ID，无数量 | `hotbar.h`、`player.h`、`savestate.h` | 中 |
+| 物品数量与背包 | 已实现：36 格物品栏、64 堆叠、掉落物实体、E 背包界面、v3 存档 | `inventory.h`、`drops.h`、`savestate.h` | 已做 |
 | 合成 / 工作台 | 无 | 新增模块 | 大 |
 | 简单生物与 AI | 无 | 新增模块 | 大 |
-| 工具与耐久 | 无 | `hotbar.h`、`blocktable.h`、`player.h` | 中 |
+| 工具与耐久 | 无 | `inventory.h`、`blocktable.h`、`player.h` | 中 |
 
 ## 3. 网络与多人
 

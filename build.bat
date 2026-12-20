@@ -82,6 +82,11 @@ if exist "%AUDIO_OBJ%" (
       if %%~tA GTR %%~tB set "NEED_AUDIO=1"
     )
   )
+  for %%A in ("src\audio.h") do (
+    for %%B in ("%AUDIO_OBJ%") do (
+      if %%~tA GTR %%~tB set "NEED_AUDIO=1"
+    )
+  )
 )
 if "%NEED_AUDIO%"=="1" (
   echo === building audio_device.obj ===

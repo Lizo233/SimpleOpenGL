@@ -189,6 +189,7 @@ private:
         case GLFW_KEY_0:        case GLFW_KEY_KP_0:        return "0";
         case GLFW_KEY_F:        return "F";
         case GLFW_KEY_G:        return "G";
+        case GLFW_KEY_E:        return "E";
         case GLFW_KEY_M:        return "M";
         case GLFW_KEY_N:        return "N";
         case GLFW_KEY_C:        return "C";
@@ -231,6 +232,9 @@ private:
             speedDelta_ = +1;
         } else if (k == "0") {
             speedReset_ = true;
+        } else if (k == "E" && !textInput_) {
+            // 背包开关（E）。输入名字时 E 是名字字符，不收。
+            inventoryToggle_ = true;
         } else if (k == "G") {
             hudToggle_ = true;
         } else if (k == "M") {
@@ -287,7 +291,7 @@ private:
     static const char* keyNameFromString(const std::string& s) {
         static const char* kNames[] = {
             "SPACE","TAB","ENTER","ESC","BACKSPACE","UP","DOWN","LEFT","RIGHT",
-            "MINUS","EQUAL","0","F","G","M","N","C","R","D","W","A","S",
+            "MINUS","EQUAL","0","F","G","M","N","C","R","D","E","W","A","S",
             "1","2","3","4","5","6","7","8","9",
         };
         for (const char* n : kNames) if (s == n) return n;
@@ -390,6 +394,8 @@ private:
         if (self->menuOpen_) {
             if (button == GLFW_MOUSE_BUTTON_LEFT && action == GLFW_PRESS) {
                 ++self->menuClicks_;
+            } else if (button == GLFW_MOUSE_BUTTON_RIGHT && action == GLFW_PRESS) {
+                ++self->menuRightClicks_;
             }
             return;
         }
@@ -578,6 +584,12 @@ public:
         menuClicks_ = 0;
         return n;
     }
+    // 菜单中的右键按下次数（取走即清零）。背包里右键 = 拿一半 / 放一个。
+    int takeMenuRightClicks() {
+        const int n = menuRightClicks_;
+        menuRightClicks_ = 0;
+        return n;
+    }
     // 当前光标位置（窗口坐标，左上原点，y 向下）。
     // 用 glfwGetCursorPos 现取而不是缓存：菜单打开时光标是可见的
     // （GLFW_CURSOR_NORMAL），位置由系统维护，直接问系统最准。
@@ -612,6 +624,13 @@ public:
         virtualCursorY_ = y;
         ++menuClicks_;
     }
+    // 同上，但注入右键（背包里拿一半/放一个）
+    void injectMenuRightClickAt(double x, double y) {
+        virtualCursor_ = true;
+        virtualCursorX_ = x;
+        virtualCursorY_ = y;
+        ++menuRightClicks_;
+    }
 
     MenuInput takeMenuInput() {
         MenuInput m;
@@ -642,9 +661,16 @@ public:
     void requestSpeedDelta(int d) { speedDelta_ = d; }
     void requestSpeedReset() { speedReset_ = true; }
 
+    // 背包开关（E 键的按下沿，取走即清零）
+    bool takeInventoryToggle() {
+        const bool v = inventoryToggle_;
+        inventoryToggle_ = false;
+        return v;
+    }
+    void requestInventoryToggle() { inventoryToggle_ = true; }
+
     // HUD 显示开关（G 键的按下沿）
-    bool takeHudToggle() {
-        const bool v = hudToggle_;
+    bool takeHudToggle() {        const bool v = hudToggle_;
         hudToggle_ = false;
         return v;
     }
@@ -704,6 +730,7 @@ private:
     bool hudToggle_ = false;
     bool muteToggle_ = false;
     bool ambientToggle_ = false;
+    bool inventoryToggle_ = false;
 
     int digClicks_ = 0;
     int placeClicks_ = 0;
@@ -735,6 +762,7 @@ private:
     // 菜单开着时点左键不应该把鼠标捕获走。
     bool menuOpen_ = false;
     int  menuClicks_ = 0;      // 菜单态左键按下次数（与 digClicks_ 分开）
+    int  menuRightClicks_ = 0; // 菜单态右键按下次数（背包拿一半/放一个）
 
     // 虚拟光标：仅自动化用。为 true 时 cursorPos() 返回它而不是问系统。
     // 为什么需要：窗口无焦点时 glfwSetCursorPos 被系统丢弃，

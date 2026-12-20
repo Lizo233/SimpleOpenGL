@@ -47,7 +47,8 @@
 #include "sky.h"
 #include "terrain.h"
 #include "world.h"
-#include "hotbar.h"
+#include "inventory.h"
+#include "drops.h"
 #include "savestate.h"
 #include "menu.h"         // 菜单状态机（纯逻辑，不碰 GL）
 #include "worlds.h"       // 存档目录扫描
@@ -1143,6 +1144,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                 // 选档阶段也要分发 gctl 命令，否则自动化工具进不来
                 dispatchControl();
                 auto mi = inputCtl.takeMenuInput();
+                inputCtl.takeInventoryToggle();   // 选档阶段不响应背包键
                 const bool anyInput = mi.toggle || mi.up || mi.down || mi.confirm ||
                                       mi.left || mi.right;
                 if (anyInput) lastPickerInput = glfwGetTime();
@@ -1478,10 +1480,15 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
     game::Player player;
 
     // ---------------- 物品栏 ----------------
-    // 纯状态机，不依赖 World/Player/GL。数字键与滚轮改 selected，
-    // 放置方块时读 current()。定义在 player 之后、loader 之前，
-    // 因为后面 fillHud 和放置逻辑都要用到它。
-    game::Hotbar hotbar;
+    // 36 格（0..8 快捷栏 + 9..35 背包），每格 ItemStack{id,count}，最大堆叠 64。
+    // 放置消耗数量、拾取合并堆叠、E 背包界面共用这一个模型。
+    game::Inventory inventory;
+    // 掉落物实体（重力/碰撞/拾取）。
+    game::DropSystem drops;
+
+    // 背包界面（E 开关）状态。held 是鼠标「拿着」的那一组（关闭时退回物品栏/掉落）。
+    bool invOpen = false;
+    game::ItemStack invHeld;
 
     // ---------------- 菜单 ----------------
     // MenuState 是纯逻辑层（menu.h），不碰 GL / World / Renderer。
@@ -1512,6 +1519,41 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         } else {
             if (!inputCtl.captured()) inputCtl.setCapture(true);
         }
+    };
+
+    // 关闭背包：把手上拿着的那组退回物品栏；放不下就掉在脚边（不让物品凭空消失）。
+    auto closeInventory = [&]() {
+        if (!invOpen) return;
+        invOpen = false;
+        if (!invHeld.empty()) {
+            const int left = inventory.add(invHeld.id, invHeld.count);
+            if (left > 0) {
+                const auto pp = player.pos();
+                drops.spawn((int)std::floor(pp.x), (int)std::floor(pp.y + 1.0f),
+                            (int)std::floor(pp.z), invHeld.id, (uint8_t)left);
+            }
+            invHeld.clear();
+        }
+        inputCtl.setMenuOpen(false);
+        if (!inputCtl.captured()) inputCtl.setCapture(true);
+    };
+
+    // 把背包界面快照发布给渲染线程（每帧调用，开/关都发布）。
+    auto publishInventory = [&]() {
+        render::InventoryOverlay io;
+        io.open = invOpen;
+        io.selected = inventory.selected;
+        for (int i = 0; i < 36; ++i) {
+            io.ids[i] = inventory.slots[i].id;
+            io.counts[i] = inventory.slots[i].count;
+        }
+        io.heldId = invHeld.id;
+        io.heldCount = invHeld.count;
+        double mx = 0.0, my = 0.0;
+        inputCtl.cursorPos(mx, my);
+        io.cursorX = (float)mx;
+        io.cursorY = (float)my;
+        renderer.setInventoryOverlay(io);
     };
 
     // 把菜单状态写成交给渲染线程的快照。
@@ -1571,15 +1613,22 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             if (storage.getMeta("player_state", v)) {
                 game::PlayerSave sv;
                 // 先把当前值作为默认值填进去：解析时读不到的字段会保留它们
-                sv.slot = hotbar.selected;
-                for (int i = 0; i < game::kSaveHotbarSlots; ++i) sv.hotbar[i] = hotbar.slots[i];
+                sv.slot = inventory.selected;
+                for (int i = 0; i < game::kSaveHotbarSlots; ++i) sv.hotbar[i] = inventory.slots[i].id;
+                for (int i = 0; i < game::kSaveInventorySlots; ++i) {
+                    sv.invId[i] = inventory.slots[i].id;
+                    sv.invCount[i] = inventory.slots[i].count;
+                }
 
                 if (game::parse(v, sv)) {
                     player.spawn(sv.x, sv.y, sv.z);
                     player.setLook(true, sv.yaw, true, sv.pitch, false, 0.0f);
                     player.setFlyMode(sv.fly);
-                    hotbar.selected = sv.slot;
-                    for (int i = 0; i < game::kSaveHotbarSlots; ++i) hotbar.slots[i] = sv.hotbar[i];
+                    inventory.selected = sv.slot;
+                    for (int i = 0; i < game::kSaveInventorySlots; ++i) {
+                        inventory.slots[i].id = sv.invId[i];
+                        inventory.slots[i].count = sv.invCount[i];
+                    }
                     if (sv.renderDistance > 0) {
                         renderCfg.renderDistance = sv.renderDistance;
                     }
@@ -1712,6 +1761,61 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         return s;
     });
 
+    // 掉落物：任何来源的「成功挖掉」（真机 updateMining 或 gctl dig）都走这里。
+    // 真机路径在挖掘成功后自己也 spawn 了一次，这里只给 gctl dig 用。
+    handler.setBlockBrokenCallback([&drops](const game::ActOutcome& o) {
+        if (o.oldBlock != world::kBlockAir) {
+            drops.spawn(o.bx, o.by, o.bz, o.oldBlock, 1);
+        }
+    });
+
+    // gctl inv：报出物品栏与掉落物（验收用，不靠截图猜）
+    handler.setInventoryQuery([&inventory, &drops, &invOpen, &renderer]() {
+        std::string s;
+        s.reserve(1024);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "\"open\":%s,\"selected\":%d,\"slots\":[",
+                      invOpen ? "true" : "false", inventory.selected);
+        s += buf;
+        for (int i = 0; i < game::kInventorySlots; ++i) {
+            if (i) s += ',';
+            std::snprintf(buf, sizeof(buf), "[%u,%u]",
+                          (unsigned)inventory.slots[i].id,
+                          (unsigned)inventory.slots[i].count);
+            s += buf;
+        }
+        s += "],\"drops\":[";
+        for (size_t i = 0; i < drops.drops.size(); ++i) {
+            if (i) s += ',';
+            const game::Drop& d = drops.drops[i];
+            std::snprintf(buf, sizeof(buf), "[%u,%u,%.3f,%.3f,%.3f,%.2f,%.2f]",
+                          (unsigned)d.id, (unsigned)d.count,
+                          (double)d.pos.x, (double)d.pos.y, (double)d.pos.z,
+                          (double)d.age, (double)d.pickupT);
+            s += buf;
+        }
+        s += "]";
+        // 背包 36 格的命中矩形（渲染线程发布，供 gctl 测试点击坐标）
+        const render::InventoryHitTest hit = renderer.inventoryHitTest();
+        std::snprintf(buf, sizeof(buf), ",\"hit\":{\"valid\":%s,\"w\":%.1f,\"h\":%.1f",
+                      hit.valid ? "true" : "false", (double)hit.w, (double)hit.h);
+        s += buf;
+        s += ",\"x\":[";
+        for (int i = 0; i < 36; ++i) {
+            if (i) s += ',';
+            std::snprintf(buf, sizeof(buf), "%.1f", (double)hit.x[i]);
+            s += buf;
+        }
+        s += "],\"y\":[";
+        for (int i = 0; i < 36; ++i) {
+            if (i) s += ',';
+            std::snprintf(buf, sizeof(buf), "%.1f", (double)hit.y[i]);
+            s += buf;
+        }
+        s += "]}";
+        return s;
+    });
+
     // ---------------- HUD 状态填充 ----------------
     // 取数在这里做——只有主线程认识 Player / World / RenderConfig，
     // 渲染器只负责把这些数字画出来（不反向依赖）。
@@ -1811,9 +1915,10 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
 
         // 物品栏：拷贝一份快照给渲染线程（不传指针，避免数据竞争）
         hs.hotbarSlots = game::kHotbarSlots;
-        hs.hotbarSelected = hotbar.selected;
+        hs.hotbarSelected = inventory.selected;
         for (int i = 0; i < game::kHotbarSlots && i < 9; ++i) {
-            hs.hotbarBlocks[i] = hotbar.slots[i];
+            hs.hotbarBlocks[i] = inventory.slots[i].id;
+            hs.hotbarCounts[i] = inventory.slots[i].count;
         }
 
         // 显示开关不在 HudState 里（独立成员），这里不必再读回写回。
@@ -2260,8 +2365,12 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             sv.yaw = player.yaw();
             sv.pitch = player.pitch();
             sv.fly = player.flyMode();
-            sv.slot = hotbar.selected;
-            for (int i = 0; i < game::kSaveHotbarSlots; ++i) sv.hotbar[i] = hotbar.slots[i];
+            sv.slot = inventory.selected;
+            for (int i = 0; i < game::kSaveHotbarSlots; ++i) sv.hotbar[i] = inventory.slots[i].id;
+            for (int i = 0; i < game::kSaveInventorySlots; ++i) {
+                sv.invId[i] = inventory.slots[i].id;
+                sv.invCount[i] = inventory.slots[i].count;
+            }
             sv.renderDistance = renderCfg.renderDistance;
             storage.setMeta("player_state", game::serialize(sv));
         }
@@ -2298,6 +2407,22 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
     // 挖/放的音高交替：同一样本连播会像复读机，一高一低就有节奏感了。
     bool  digPitchAlt   = false;
     bool  placePitchAlt = false;
+    bool  pickupPitchAlt = false;
+
+    // 回收渲染线程产生的截图结果。
+    // 抽成 lambda 是因为菜单/背包打开时会提前 continue，若不在这里也调一次，
+    // 菜单里发出的 capture 永远等不到回包（实测超时 2s）。
+    auto pumpCaptures = [&]() {
+        render::CaptureResult capRes;
+        while (renderer.pollCapture(capRes)) {
+            char res[512];
+            std::snprintf(res, sizeof(res),
+                          "{\"ok\":%s,\"id\":%lld,\"path\":\"%s\",\"w\":%d,\"h\":%d,\"frame\":%lld}",
+                          capRes.ok ? "true" : "false", capRes.id,
+                          capRes.path.c_str(), capRes.width, capRes.height, capRes.frame);
+            ctl.complete(capRes.id, res);
+        }
+    };
 
     while (!glfwWindowShouldClose(window)) {
         // 主循环分段计时（--prof）：FPS 是每秒平均，看不出个别长帧，
@@ -2460,6 +2585,21 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             }
         }
 
+        // ---------------- 背包开关（E） ----------------
+        // 菜单打开时不响应；背包打开时锁鼠标（走菜单那套光标逻辑），
+        // 关闭时把手上的物品退回物品栏或掉在脚边。
+        if (inputCtl.takeInventoryToggle()) {
+            if (!menu.isOpen()) {
+                if (invOpen) {
+                    closeInventory();
+                } else {
+                    invOpen = true;
+                    inputCtl.setMenuOpen(true);
+                    if (inputCtl.captured()) inputCtl.setCapture(false);
+                }
+            }
+        }
+
         // ---------------- 菜单输入 ----------------
         // 菜单按键与游戏输入分开取：菜单开着时只处理菜单，
         // 游戏输入（移动/跳跃/挖放）本轮整段跳过，角色不会边看菜单边走。
@@ -2470,6 +2610,10 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             // 不是直接关菜单——否则改完设置想退出会连菜单一起关掉。
             // 用循环消费次数：一次注入 N 次要真的处理 N 次（测试用）。
             while (mi.toggle-- > 0) {
+                if (invOpen) {
+                    closeInventory();
+                    continue;
+                }
                 if (!menu.isOpen()) {
                     menu.open(game::MenuScreen::Pause);
                 } else if (menu.screen() == game::MenuScreen::Settings) {
@@ -2643,9 +2787,33 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             publishMenu();
         }
 
+        // ---------------- 背包界面（E 打开） ----------------
+        // 与菜单同样：光标可见、点击只作用于格子；游戏输入整段跳过。
+        if (invOpen) {
+            const render::InventoryHitTest ht = renderer.inventoryHitTest();
+            if (ht.valid) {
+                double mx = 0.0, my = 0.0;
+                inputCtl.cursorPos(mx, my);
+                const int slot = ht.slotAt(mx, my);
+                const int lclicks = inputCtl.takeMenuClicks();
+                const int rclicks = inputCtl.takeMenuRightClicks();
+                for (int i = 0; i < lclicks; ++i) {
+                    if (slot >= 0) game::clickInventorySlot(invHeld, inventory.slots[slot], false);
+                }
+                for (int i = 0; i < rclicks; ++i) {
+                    if (slot >= 0) game::clickInventorySlot(invHeld, inventory.slots[slot], true);
+                }
+            } else {
+                // 渲染线程还没发布命中矩形（背包刚开）：点击先丢掉
+                inputCtl.takeMenuClicks();
+                inputCtl.takeMenuRightClicks();
+            }
+        }
+        publishInventory();
+
         // 菜单打开时整段跳过游戏输入：不推进物理、不挖、不放、不捕获鼠标。
         // 注意仍要 pump 一次把累计的鼠标增量清掉，否则关菜单瞬间视角会弹。
-        if (menu.blocksGameplay()) {
+        if (menu.blocksGameplay() || invOpen) {
             inputCtl.consumeMouse();
             inputCtl.takeDigClicks();
             inputCtl.takePlaceClicks();
@@ -2654,8 +2822,10 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             inputCtl.takeSpeedDelta();
             inputCtl.takeSpeedReset();
             inputCtl.takeHotbarInput();
+            inputCtl.takeMenuRightClicks();
 
             fillHud();
+            pumpCaptures();
             markPhysics = msSince();
             markChunk = markPhysics;
             markHud = markChunk;
@@ -2846,6 +3016,10 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                 const bool press = clicks > 0;
                 game::ActOutcome out;
                 if (player.updateMining(gameWorld, held, press, fdt, out)) {
+                    // 挖掉后 1:1 掉落原方块（进掉落物实体，走近自动拾取）
+                    if (out.oldBlock != world::kBlockAir) {
+                        drops.spawn(out.bx, out.by, out.bz, out.oldBlock, 1);
+                    }
                     sfx(audio::Sfx::Dig, 0.62f,
                         digPitchAlt ? 1.05f : 0.95f);
                     digPitchAlt = !digPitchAlt;
@@ -2853,14 +3027,15 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             }
             for (int n = inputCtl.takePlaceClicks(); n > 0; --n) {
                 // 放的是物品栏当前选中的方块；空槽直接跳过（不放东西）
-                if (hotbar.currentEmpty()) {
-                    LOG_DEBUG << "物品栏第 " << (hotbar.selected + 1) << " 格为空，不放置";
+                if (inventory.currentEmpty()) {
+                    LOG_DEBUG << "物品栏第 " << (inventory.selected + 1) << " 格为空，不放置";
                     continue;
                 }
-                const std::string r = handler.doPlace(hotbar.current());
+                const std::string r = handler.doPlace(inventory.current());
                 if (r.find("\"ok\":false") != std::string::npos) {
                     LOG_DEBUG << "放置失败: " << r;
                 } else {
+                    inventory.consumeSelected(1);
                     sfx(audio::Sfx::Place, 0.55f,
                         placePitchAlt ? 1.04f : 0.97f);
                     placePitchAlt = !placePitchAlt;
@@ -2870,12 +3045,33 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             // 物品栏选择：数字键（绝对定位）优先于滚轮（相对滚动）
             if (const input::Controller::HotbarInput hb = inputCtl.takeHotbarInput(); hb.any()) {
                 if (hb.select >= 0) {
-                    hotbar.select(hb.select);
+                    inventory.select(hb.select);
                 } else {
-                    hotbar.scroll(hb.scroll);
+                    inventory.scroll(hb.scroll);
                 }
-                LOG_DEBUG << "物品栏选中第 " << (hotbar.selected + 1)
-                          << " 格，方块 ID " << (int)hotbar.current();
+                LOG_DEBUG << "物品栏选中第 " << (inventory.selected + 1)
+                          << " 格，方块 ID " << (int)inventory.current();
+            }
+
+            // 掉落物：物理 + 自动拾取 + 过期清理，然后发布渲染快照
+            {
+                const int picked = drops.update(gameWorld, player.pos(), fdt, inventory);
+                if (picked > 0) {
+                    // 拾取音效：一高一低交替，避免连续拾取像复读机
+                    sfx(audio::Sfx::Pickup, 0.55f,
+                        pickupPitchAlt ? 1.06f : 0.96f);
+                    pickupPitchAlt = !pickupPitchAlt;
+                }
+                std::vector<render::DropView> dv;
+                dv.reserve(drops.drops.size());
+                for (const game::Drop& d : drops.drops) {
+                    render::DropView v;
+                    v.x = d.pos.x; v.y = d.pos.y; v.z = d.pos.z;
+                    v.id = d.id; v.age = d.age;
+                    v.scale = (d.pickupT >= 0.0f) ? (1.0f - d.pickupT) : 1.0f;
+                    dv.push_back(v);
+                }
+                renderer.setDrops(dv);
             }
 
             if (inputCtl.quitRequested()) {
@@ -2885,15 +3081,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         }
 
         // 回收渲染线程产生的截图结果
-        render::CaptureResult capRes;
-        while (renderer.pollCapture(capRes)) {
-            char res[512];
-            std::snprintf(res, sizeof(res),
-                          "{\"ok\":%s,\"id\":%lld,\"path\":\"%s\",\"w\":%d,\"h\":%d,\"frame\":%lld}",
-                          capRes.ok ? "true" : "false", capRes.id,
-                          capRes.path.c_str(), capRes.width, capRes.height, capRes.frame);
-            ctl.complete(capRes.id, res);
-        }
+        pumpCaptures();
 
         // 处理控制通道命令
         // （已上移到菜单处理之前，见那里的说明）

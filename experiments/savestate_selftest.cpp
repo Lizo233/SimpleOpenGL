@@ -37,6 +37,10 @@ static void testRoundTrip() {
     a.fly = true;
     a.slot = 4;
     for (int i = 0; i < game::kSaveHotbarSlots; ++i) a.hotbar[i] = (uint8_t)(i + 1);
+    for (int i = 0; i < game::kSaveInventorySlots; ++i) {
+        a.invId[i] = (uint8_t)((i % 15) + 1);
+        a.invCount[i] = (uint8_t)((i % 64) + 1);
+    }
     a.renderDistance = 20;
 
     const std::string s = game::serialize(a);
@@ -58,6 +62,27 @@ static void testRoundTrip() {
         if (b.hotbar[i] != a.hotbar[i]) hotbarSame = false;
     }
     check(hotbarSame, "快捷栏九格全部一致");
+
+    bool invSame = true;
+    for (int i = 0; i < game::kSaveInventorySlots; ++i) {
+        if (b.invId[i] != a.invId[i] || b.invCount[i] != a.invCount[i]) invSame = false;
+    }
+    check(invSame, "完整物品栏 36 格 id/count 全部一致");
+    check(s.find("v=3") != std::string::npos, "序列化版本为 v=3");
+    check(s.find(" inv=") != std::string::npos, "序列化含 inv= 字段");
+}
+
+// ---------------- 1b. v2 存档迁移 ----------------
+static void testV2Migration() {
+    std::printf("\n[1b] v2 存档（hotbar 列表）迁移\n");
+    game::PlayerSave s;
+    // 模拟旧存档：只有 hotbar，没有 inv
+    const bool ok = game::parse("v=2 x=1 y=2 z=3 slot=2 hotbar=1,2,3,4,5,8,7,14,15 rd=16", s);
+    check(ok, "v2 解析成功");
+    check(s.slot == 2, "slot 读到");
+    check(s.invId[0] == 1 && s.invCount[0] == 64, "第 1 格迁移成方块 1 满堆叠");
+    check(s.invId[5] == 8 && s.invCount[5] == 64, "第 6 格迁移成方块 8 满堆叠");
+    check(s.invId[9] == 0 && s.invCount[9] == 0, "背包格保持空");
 }
 
 // ---------------- 2. 旧格式兼容 ----------------
@@ -151,6 +176,7 @@ int main() {
     std::printf("=== 存档格式自检 ===\n");
 
     testRoundTrip();
+    testV2Migration();
     testLegacyFormat();
     testRobustness();
     testDeterminism();

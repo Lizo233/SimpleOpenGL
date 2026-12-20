@@ -232,7 +232,7 @@ gctl input mdx=50 mdy=0            # 鼠标增量
    `LEFT` `RIGHT` `UP` `DOWN` `FAST`）——用 `press`/`release` 改变按住状态，
    `tap` 按一帧后自动抬起。写进与真实键盘相同的输入状态。
 2. **按下沿键**——`F`（飞行）`G`（HUD）`M`（静音）`TAB`（捕获）`ESC`（菜单）
-   `UP/DOWN/LEFT/RIGHT`（菜单导航）`ENTER` `BACKSPACE` `MINUS`/`EQUAL`（速度）
+   `E`（背包）`UP/DOWN/LEFT/RIGHT`（菜单导航）`ENTER` `BACKSPACE` `MINUS`/`EQUAL`（速度）
    `0`（恢复速度）`1`–`9`（选物品栏）`N/C/R/D`（世界管理快捷键）。
    只认 `tap`，走的是**与真机按键完全相同的 `applyKeyPress` 路径**——
    所以模拟按键能真正验证按键绑定，而不是绕过它。
@@ -612,6 +612,32 @@ gctl menu key=enter                # 确认
 
 移动屏蔽实测：菜单关闭时按住 W 一秒，`z` 从 0 变到 -3.094；
 打开菜单后再按住 W 两秒，`z` 仍是 -3.094（完全不动）。
+
+**鼠标点击注入**：`menu key=click x=.. y=..` 左键、`menu key=rclick x=.. y=..` 右键。
+坐标是屏幕像素（左上原点），命中矩形由渲染线程发布，所以要先等一帧。
+选档界面与背包界面都用它做点击测试；背包的格子坐标可从 `gctl inv` 的
+`hit.{x,y,w,h}` 读到（布局只由渲染线程算一次，主线程与测试共用同一份）。
+
+#### `inv` — 查询物品栏与掉落物（验收用）
+
+```powershell
+gctl inv
+```
+
+返回示例：
+
+```json
+{"ok":true,"id":1,"open":false,"selected":0,
+ "slots":[[1,64],[2,64],[3,64], ... 共 36 格 [id,count]],
+ "drops":[[1,1,-29.685,61,44.411,0.63,-1.00]],
+ "hit":{"valid":false,"w":80,"h":80,"x":[...36],"y":[...36]}}
+```
+
+- `slots[i]` 的 `[id,count]`：0 表示空；非空时 count 1..64。
+- `drops` 每项 `[id,count,x,y,z,age,pickupT]`，位置是掉落物底部中心；
+  `pickupT=-1` 表示还没被拾取，`0..1` 表示正在播放吸附动画（物品此时已入包）。
+- `hit` 是背包界面 36 格的命中矩形，只在 `open=true` 且渲染过一帧后有效。
+- 打开背包：`gctl input key=E action=tap`；关闭也是 E（或 `menu key=esc`）。
 
 ---
 

@@ -53,9 +53,12 @@ inline bool jsonFindString(const std::string& s, const char* key, std::string& o
     if (p == std::string::npos) return false;
     p = s.find(':', p + k.size());
     if (p == std::string::npos) return false;
-    p = s.find('"', p);
-    if (p == std::string::npos) return false;
-    size_t e = s.find('"', p + 1);
+    ++p;
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
+    // 值必须是字符串：紧跟的字符不是引号就返回 false。
+    // 否则 "key":3,"action":"press" 会跳过 3 抓到下一个引号里的 "action"。
+    if (p >= s.size() || s[p] != '"') return false;
+    const size_t e = s.find('"', p + 1);
     if (e == std::string::npos) return false;
     out = s.substr(p + 1, e - p - 1);
     return true;
@@ -116,6 +119,7 @@ public:
         if (cmd.verb == "renderdist")  return cmdRenderDist(raw, id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
         if (cmd.verb == "menu")        return cmdMenu(raw, id);
+        if (cmd.verb == "inv")         return cmdInv(id);
         if (cmd.verb == "quit")        return cmdQuit(id);
 
         return "{\"ok\":false,\"id\":" + std::to_string(id) +
@@ -142,6 +146,15 @@ public:
     // 注入一个只读回调，state 命令就能报出菜单开没开——
     // 这是验证「ESC 真的打开了菜单」的唯一客观依据，不能靠看截图猜。
     void setMenuQuery(std::function<std::string()> fn) { menuQuery_ = std::move(fn); }
+
+    // 方块被成功挖掉时回调（主循环接上去生成掉落物）。
+    // gctl 的 dig 与真机挖掘共用这一条，保证两边掉落一致。
+    void setBlockBrokenCallback(std::function<void(const game::ActOutcome&)> fn) {
+        blockBrokenCb_ = std::move(fn);
+    }
+
+    // 物品栏/掉落物查询回调（主循环持有 Inventory/DropSystem，CommandHandler 不引它们）
+    void setInventoryQuery(std::function<std::string()> fn) { inventoryQuery_ = std::move(fn); }
 
 private:
     // ---------------- set：设相机位姿 ----------------
@@ -466,10 +479,22 @@ private:
         return res;
     }
 
+    // ---------------- inv：查询物品栏与掉落物（调试/验收用） ----------------
+    std::string cmdInv(long long id) {
+        if (!inventoryQuery_) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"no_inventory_query\"}";
+        }
+        return "{\"ok\":true,\"id\":" + std::to_string(id) + "," +
+               inventoryQuery_() + "}";
+    }
+
     // ---------------- dig：挖掉准星指向的方块 ----------------
     // 逻辑在 Player::dig()，这里只做协议转换。
     std::string cmdDig(long long id) {
-        return digJson(player_.dig(world_), id);
+        const game::ActOutcome o = player_.dig(world_);
+        if (o.result == game::ActResult::Ok && blockBrokenCb_) blockBrokenCb_(o);
+        return digJson(o, id);
     }
 
     // ---------------- place：在命中面外侧放方块 ----------------
@@ -628,6 +653,16 @@ private:
                 input_.injectMenuClickAt(xv, yv);
                 canon = "click";
                 break;   // 点击不需要重复
+            } else if (key == "rclick") {
+                // 右键点击（背包里拿一半/放一个）
+                double xv = 0.0, yv = 0.0;
+                if (!jsonFindNumber(raw, "x", xv) || !jsonFindNumber(raw, "y", yv)) {
+                    return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                           ",\"error\":\"missing_xy\",\"usage\":\"menu key=rclick x=.. y=..\"}";
+                }
+                input_.injectMenuRightClickAt(xv, yv);
+                canon = "rclick";
+                break;
             } else if (key == "text") {
                 // 直接设置输入框内容（跳过逐字符 char 回调），
                 // 供自动化一步到位填世界名
@@ -676,6 +711,7 @@ private:
             {"step",  audio::Sfx::Step},
             {"jump",  audio::Sfx::Jump},
             {"land",  audio::Sfx::Land},
+            {"pickup", audio::Sfx::Pickup},
         };
 
         std::string want;
@@ -694,7 +730,7 @@ private:
             if (!known) {
                 return "{\"ok\":false,\"id\":" + std::to_string(id) +
                        ",\"error\":\"unknown_sfx\",\"name\":\"" + want + "\"" +
-                       ",\"known\":[\"dig\",\"place\",\"step\",\"jump\",\"land\"]}";
+                       ",\"known\":[\"dig\",\"place\",\"step\",\"jump\",\"land\",\"pickup\"]}";
             }
             for (const auto& e : kNames) {
                 if (want == e.name) {
@@ -857,6 +893,8 @@ private:
     bool tapReleasePending_ = false;
     // 菜单状态只读回调（由 main 注入），state 命令用它报 menu 字段
     std::function<std::string()> menuQuery_;
+    std::function<void(const game::ActOutcome&)> blockBrokenCb_;
+    std::function<std::string()> inventoryQuery_;
 };
 
 } // namespace game

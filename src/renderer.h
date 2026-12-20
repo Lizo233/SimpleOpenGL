@@ -282,6 +282,7 @@ struct HudState {
     int     hotbarSlots = 0;                       // 实际格数（0 = 不画）
     int     hotbarSelected = 0;
     uint8_t hotbarBlocks[9] = {};                  // 方块 ID，长度与 kHotbarSlots 一致
+    uint8_t hotbarCounts[9] = {};                  // 每格数量（0 或 1 时不显示数字）
 
     // 提示
     bool  debugcube = true;
@@ -315,6 +316,46 @@ struct MenuOverlay {
     char  worldMessage[96] = {};   // 错误提示 / 说明（空=不显示）
     char  textInput[65] = {};      // 输入框当前内容（最多 64 字节）
     bool  textCaret = false;       // 光标闪烁用
+};
+
+// 背包覆盖层快照（E 打开）。与 HudState / MenuOverlay 分开持有。
+struct InventoryOverlay {
+    bool open = false;
+    int  selected = 0;
+    uint8_t ids[36] = {};
+    uint8_t counts[36] = {};
+    uint8_t heldId = 0;
+    uint8_t heldCount = 0;
+    float cursorX = 0.0f;   // 手持物跟随的光标位置（像素）
+    float cursorY = 0.0f;
+};
+
+// 背包 36 格的屏幕矩形，由 drawInventory 发布（与菜单同思路：
+// 布局只在绘制处算一次，主线程做命中测试）。
+struct InventoryHitTest {
+    bool  valid = false;
+    float x[36] = {};
+    float y[36] = {};
+    float w = 0.0f;
+    float h = 0.0f;
+    int slotAt(double mx, double my) const {
+        if (!valid) return -1;
+        for (int i = 0; i < 36; ++i) {
+            if (mx >= (double)x[i] && mx < (double)(x[i] + w) &&
+                my >= (double)y[i] && my < (double)(y[i] + h)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+};
+
+// 掉落物渲染快照（主线程每帧发布，渲染线程读）。
+struct DropView {
+    float x = 0.0f, y = 0.0f, z = 0.0f;   // 底部中心
+    uint8_t id = 0;
+    float age = 0.0f;
+    float scale = 1.0f;                   // 拾取动画期间从 1 缩到 0
 };
 
 // 菜单每行的屏幕矩形，供主线程做鼠标命中测试。
@@ -631,6 +672,26 @@ private:
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindVertexArray(0);
 
+        // 掉落物动态网格：顶点格式与 chunk 相同（pos3 + uv2 + layer1），
+        // 每帧用 glBufferData 重填（掉落物数量少，最多几百个）。
+        glGenVertexArrays(1, &dropVao_);
+        glGenBuffers(1, &dropVbo_);
+        glBindVertexArray(dropVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, dropVbo_);
+        {
+            const GLsizei dstride = 6 * sizeof(float);
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, dstride, (void*)0);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, dstride,
+                                  (void*)(3 * sizeof(float)));
+            glEnableVertexAttribArray(1);
+            glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, dstride,
+                                  (void*)(5 * sizeof(float)));
+            glEnableVertexAttribArray(2);
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+
         // ---------------- 纹理数组 ----------------
         if (!uploadAtlasLocked()) {
             LOG_ERROR << "纹理数组创建失败";
@@ -762,6 +823,8 @@ private:
 
     void destroyGl() {
         hudRenderer_.destroy();
+        if (dropVao_) { glDeleteVertexArrays(1, &dropVao_); dropVao_ = 0; }
+        if (dropVbo_) { glDeleteBuffers(1, &dropVbo_); dropVbo_ = 0; }
         if (crackVao_) { glDeleteVertexArrays(1, &crackVao_); crackVao_ = 0; }
         if (crackVbo_) { glDeleteBuffers(1, &crackVbo_); crackVbo_ = 0; }
         if (crackTex_) { glDeleteTextures(1, &crackTex_); crackTex_ = 0; }
@@ -887,6 +950,8 @@ private:
         // 画所有 chunk（纹理数组着色器；顶点已是世界坐标，用单位矩阵）
         const auto tDrawStart = std::chrono::steady_clock::now();
         drawChunks(view, projection, cam.eye, fogColor, cfg);
+        // 掉落物小立方体（复用 chunk 着色器）
+        drawDrops(view, projection, cam.eye, fogColor, cfg);
         const auto tDrawEnd = std::chrono::steady_clock::now();
 
         // 再画调试立方体（顶点色着色器）。可用 gctl debugcube off 关闭。
@@ -910,6 +975,8 @@ private:
         drawHud(fbw, fbh);
         // 菜单再盖在 HUD 之上：暂停/设置界面要把 HUD 也压暗
         drawMenu(fbw, fbh);
+        // 背包界面（E）盖在最上层
+        drawInventory(fbw, fbh);
         const auto tHudEnd = std::chrono::steady_clock::now();
 
         // 截图必须在 SwapBuffers 之前回读，否则读到已交换的后备缓冲
@@ -1394,6 +1461,151 @@ private:
         hudRenderer_.draw(b, fbw, fbh, atlasTex_);
     }
 
+    // ---------------- 背包界面（渲染线程调用） ----------------
+    // 布局：3 行背包 + 1 行快捷栏（中间留一条缝），每格 slot 像素见方。
+    // 发布 36 格的命中矩形给主线程（与菜单同思路：布局只算一次）。
+    void drawInventory(int fbw, int fbh) {
+        InventoryOverlay st;
+        {
+            std::lock_guard<std::mutex> lk(inventoryMutex_);
+            st = inventoryOverlay_;
+        }
+        if (!st.open) {
+            InventoryHitTest ht;
+            ht.valid = false;
+            std::lock_guard<std::mutex> lk(inventoryMutex_);
+            inventoryHitTest_ = ht;
+            return;
+        }
+
+        hud::Builder b;
+        const int scale = (fbh >= 900) ? 2 : 1;
+        const int slot = 40 * scale;
+        const int gap = 2 * scale;
+        const int pad = 12 * scale;
+        const int titleH = (hud::kGlyphH + 8) * scale;
+        const int extraGap = 10 * scale;   // 背包与快捷栏之间的分隔
+        const int gridW = 9 * slot + 8 * gap;
+        const int gridH = 4 * slot + 3 * gap + extraGap;
+        const int panelW = gridW + 2 * pad;
+        const int panelH = gridH + 2 * pad + titleH;
+        const float px = (fbw - panelW) * 0.5f;
+        const float py = (fbh - panelH) * 0.5f;
+
+        b.rect(0.0f, 0.0f, (float)fbw, (float)fbh,
+               hud::Color(0.0f, 0.0f, 0.0f, 0.55f));
+        b.rect(px, py, (float)panelW, (float)panelH,
+               hud::Color(0.05f, 0.07f, 0.10f, 0.92f));
+        b.border(px, py, (float)panelW, (float)panelH,
+                 (float)(2 * scale), hud::kPanelEdge);
+
+        const char* title = "INVENTORY";
+        const int tw = hud::textWidth(title, scale);
+        b.textShadow(px + (panelW - tw) * 0.5f, py + (float)pad,
+                     title, scale, hud::kTextMain);
+
+        const float gx = px + (float)pad;
+        const float gy = py + (float)pad + (float)titleH;
+
+        auto slotPos = [&](int idx, float& sx, float& sy) {
+            if (idx < 9) {
+                // 快捷栏：最下面一行
+                sx = gx + idx * (slot + gap);
+                sy = gy + 3 * (slot + gap) + extraGap;
+            } else {
+                const int b = idx - 9;
+                const int r = b / 9;
+                const int c = b % 9;
+                sx = gx + c * (slot + gap);
+                sy = gy + r * (slot + gap);
+            }
+        };
+
+        InventoryHitTest ht;
+        ht.valid = true;
+        ht.w = (float)slot;
+        ht.h = (float)slot;
+
+        for (int i = 0; i < 36; ++i) {
+            float sx = 0.0f, sy = 0.0f;
+            slotPos(i, sx, sy);
+            ht.x[i] = sx;
+            ht.y[i] = sy;
+
+            const bool sel = (i == st.selected);
+            b.rect(sx, sy, (float)slot, (float)slot,
+                   sel ? hud::kSlotBg : hud::kPanelBg);
+
+            const uint8_t blk = st.ids[i];
+            if (blk != world::kBlockAir) {
+                const int layer = world::layerForFace(blk, 2);
+                const int ip = 3 * scale;
+                b.texRect(sx + (float)ip, sy + (float)ip,
+                          (float)(slot - ip * 2), (float)(slot - ip * 2),
+                          0.0f, 0.0f, 1.0f, 1.0f,
+                          (float)layer, hud::kWhite);
+            }
+            if (sel) {
+                b.border(sx, sy, (float)slot, (float)slot,
+                         (float)(2 * scale), hud::kSlotSelect);
+            } else {
+                b.border(sx, sy, (float)slot, (float)slot,
+                         (float)scale, hud::kPanelEdge);
+            }
+            const int cnt = (int)st.counts[i];
+            if (cnt > 1) {
+                char cbuf[8];
+                std::snprintf(cbuf, sizeof(cbuf), "%d", cnt);
+                const int cw = hud::textWidth(cbuf, scale);
+                const int chh = hud::kGlyphH * scale;
+                const float cx = sx + (float)slot - (float)(cw + 2 * scale);
+                const float cy = sy + (float)slot - (float)(chh + 2 * scale);
+                b.rect(cx - (float)scale, cy - (float)scale,
+                       (float)(cw + 2 * scale), (float)(chh + 2 * scale),
+                       hud::kNumPlate);
+                b.textShadow(cx, cy, cbuf, scale, hud::kWhite);
+            }
+            if (i < 9) {
+                const int numW = hud::textWidth("1", scale);
+                const int numH = hud::kGlyphH * scale;
+                b.rect(sx + scale, sy + scale,
+                       (float)(numW + 2 * scale), (float)(numH + 2 * scale),
+                       hud::kNumPlate);
+                char num[2] = { (char)('1' + i), 0 };
+                b.textShadow(sx + 2 * scale, sy + 2 * scale, num, scale, hud::kWhite);
+            }
+        }
+
+        // 手持物跟随光标
+        if (st.heldId != 0 && st.heldCount != 0) {
+            const float ix = st.cursorX - (float)(slot * 0.5);
+            const float iy = st.cursorY - (float)(slot * 0.5);
+            const int layer = world::layerForFace(st.heldId, 2);
+            const int ip = 3 * scale;
+            b.texRect(ix + (float)ip, iy + (float)ip,
+                      (float)(slot - ip * 2), (float)(slot - ip * 2),
+                      0.0f, 0.0f, 1.0f, 1.0f,
+                      (float)layer, hud::kWhite);
+            char cbuf[8];
+            std::snprintf(cbuf, sizeof(cbuf), "%d", (int)st.heldCount);
+            b.textShadow(ix + (float)(slot - 16 * scale),
+                         iy + (float)(slot - 10 * scale), cbuf, scale, hud::kWhite);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(inventoryMutex_);
+            inventoryHitTest_ = ht;
+        }
+
+        const char* hint = "LEFT click take/place   RIGHT click split   E/ESC close";
+        const int hw = hud::textWidth(hint, scale);
+        b.textShadow((fbw - hw) * 0.5f,
+                     py + (float)panelH + (float)(8 * scale),
+                     hint, scale, hud::kTextDim);
+
+        hudRenderer_.draw(b, fbw, fbh, atlasTex_);
+    }
+
     static constexpr int kMenuVisibleRows = 8;
 
     // 设置项名字/类型。与 game::menu.h 的 kSettingDefs 一一对应，
@@ -1468,6 +1680,21 @@ private:
                    hud::kNumPlate);
             char num[2] = { (char)('1' + i), 0 };
             b.textShadow(sx + 2 * scale, y0 + 2 * scale, num, scale, hud::kWhite);
+
+            // 右下角数量（>1 才显示，与 Minecraft 一致）
+            const int cnt = (int)st.hotbarCounts[i];
+            if (cnt > 1) {
+                char cbuf[8];
+                std::snprintf(cbuf, sizeof(cbuf), "%d", cnt);
+                const int cw = hud::textWidth(cbuf, scale);
+                const int chh = hud::kGlyphH * scale;
+                const float cx = sx + (float)slot - (float)(cw + 2 * scale);
+                const float cy = y0 + (float)slot - (float)(chh + 2 * scale);
+                b.rect(cx - (float)scale, cy - (float)scale,
+                       (float)(cw + 2 * scale), (float)(chh + 2 * scale),
+                       hud::kNumPlate);
+                b.textShadow(cx, cy, cbuf, scale, hud::kWhite);
+            }
         }
     }
 
@@ -1487,6 +1714,22 @@ public:
     MenuHitTest menuHitTest() const {
         std::lock_guard<std::mutex> lk(menuMutex_);
         return menuHitTest_;
+    }
+
+    // ---------------- 背包覆盖层（主线程写，渲染线程读） ----------------
+    void setInventoryOverlay(const InventoryOverlay& inv) {
+        std::lock_guard<std::mutex> lk(inventoryMutex_);
+        inventoryOverlay_ = inv;
+    }
+    InventoryHitTest inventoryHitTest() const {
+        std::lock_guard<std::mutex> lk(inventoryMutex_);
+        return inventoryHitTest_;
+    }
+
+    // ---------------- 掉落物快照（主线程写，渲染线程读） ----------------
+    void setDrops(const std::vector<DropView>& d) {
+        std::lock_guard<std::mutex> lk(dropMutex_);
+        drops_ = d;
     }
 
     // ---------------- HUD ----------------
@@ -1993,6 +2236,121 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
         drawnChunks_.store(drawn, std::memory_order_relaxed);
     }
 
+    // 渲染线程调用：画掉落物小立方体（复用 chunk 纹理数组着色器）。
+    // 顶点每帧在 CPU 生成（数量少），动态 VBO 上传。
+    void drawDrops(const glm::mat4& view, const glm::mat4& projection,
+                   const glm::vec3& eye, const glm::vec3& fogColor,
+                   const render::RenderConfig& cfg) {
+        if (!chunkProgram_ || !atlasTex_ || !dropVao_ || !dropVbo_) return;
+        std::vector<DropView> ds;
+        {
+            std::lock_guard<std::mutex> lk(dropMutex_);
+            ds = drops_;
+        }
+        if (ds.empty()) return;
+
+        std::vector<float> verts;
+        verts.reserve(ds.size() * 36 * 6);
+
+        for (const DropView& d : ds) {
+            if (d.id == 0 || d.scale <= 0.02f) continue;
+            const float h = 0.125f * d.scale;   // 边长 0.25 的一半 × 拾取缩放
+            const float bob = std::sin(d.age * 2.2f) * 0.04f;
+            const float cy = d.y + 0.125f + bob;
+            const float ang = d.age * 1.8f;
+            const float cs = std::cos(ang);
+            const float sn = std::sin(ang);
+            auto push = [&](float x, float y, float z, float u, float v, float layer) {
+                const float rx = x * cs - z * sn;
+                const float rz = x * sn + z * cs;
+                verts.push_back(d.x + rx);
+                verts.push_back(cy + y);
+                verts.push_back(d.z + rz);
+                verts.push_back(u);
+                verts.push_back(v);
+                verts.push_back(layer);
+            };
+            const float x0 = -h, x1 = h, y0 = -h, y1 = h, z0 = -h, z1 = h;
+            for (int f = 0; f < 6; ++f) {
+                const float layer = (float)world::layerForFace(d.id, f);
+                switch (f) {
+                    case 0:
+                        push(x0, y1, z0, 0.0f, 0.0f, layer);
+                        push(x0, y1, z1, 0.0f, 1.0f, layer);
+                        push(x1, y1, z1, 1.0f, 1.0f, layer);
+                        push(x1, y1, z1, 1.0f, 1.0f, layer);
+                        push(x1, y1, z0, 1.0f, 0.0f, layer);
+                        push(x0, y1, z0, 0.0f, 0.0f, layer);
+                        break;
+                    case 1:
+                        push(x0, y0, z0, 0.0f, 1.0f, layer);
+                        push(x1, y0, z0, 1.0f, 1.0f, layer);
+                        push(x1, y0, z1, 1.0f, 0.0f, layer);
+                        push(x1, y0, z1, 1.0f, 0.0f, layer);
+                        push(x0, y0, z1, 0.0f, 0.0f, layer);
+                        push(x0, y0, z0, 0.0f, 1.0f, layer);
+                        break;
+                    case 2:
+                        push(x1, y0, z1, 1.0f, 1.0f, layer);
+                        push(x1, y0, z0, 0.0f, 1.0f, layer);
+                        push(x1, y1, z0, 0.0f, 0.0f, layer);
+                        push(x1, y1, z0, 0.0f, 0.0f, layer);
+                        push(x1, y1, z1, 1.0f, 0.0f, layer);
+                        push(x1, y0, z1, 1.0f, 1.0f, layer);
+                        break;
+                    case 3:
+                        push(x0, y0, z0, 1.0f, 1.0f, layer);
+                        push(x0, y0, z1, 0.0f, 1.0f, layer);
+                        push(x0, y1, z1, 0.0f, 0.0f, layer);
+                        push(x0, y1, z1, 0.0f, 0.0f, layer);
+                        push(x0, y1, z0, 1.0f, 0.0f, layer);
+                        push(x0, y0, z0, 1.0f, 1.0f, layer);
+                        break;
+                    case 4:
+                        push(x0, y0, z1, 0.0f, 1.0f, layer);
+                        push(x1, y0, z1, 1.0f, 1.0f, layer);
+                        push(x1, y1, z1, 1.0f, 0.0f, layer);
+                        push(x1, y1, z1, 1.0f, 0.0f, layer);
+                        push(x0, y1, z1, 0.0f, 0.0f, layer);
+                        push(x0, y0, z1, 0.0f, 1.0f, layer);
+                        break;
+                    default:
+                        push(x1, y0, z0, 0.0f, 1.0f, layer);
+                        push(x0, y0, z0, 1.0f, 1.0f, layer);
+                        push(x0, y1, z0, 1.0f, 0.0f, layer);
+                        push(x0, y1, z0, 1.0f, 0.0f, layer);
+                        push(x1, y1, z0, 0.0f, 0.0f, layer);
+                        push(x1, y0, z0, 0.0f, 1.0f, layer);
+                        break;
+                }
+            }
+        }
+        if (verts.empty()) return;
+
+        glUseProgram(chunkProgram_);
+        const glm::mat4 identity(1.0f);
+        glUniformMatrix4fv(chunkUModel_, 1, GL_FALSE, glm::value_ptr(identity));
+        glUniformMatrix4fv(chunkUView_, 1, GL_FALSE, glm::value_ptr(view));
+        glUniformMatrix4fv(chunkUProj_, 1, GL_FALSE, glm::value_ptr(projection));
+        glUniform3fv(chunkUFogColor_, 1, glm::value_ptr(fogColor));
+        glUniform1f(chunkUFogStart_, cfg.fogStart);
+        glUniform1f(chunkUFogEnd_, cfg.fogEnd);
+        glUniform3f(chunkUEyePos_, eye.x, eye.y, eye.z);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D_ARRAY, atlasTex_);
+        glUniform1i(chunkUAtlas_, 0);
+
+        glBindVertexArray(dropVao_);
+        glBindBuffer(GL_ARRAY_BUFFER, dropVbo_);
+        glBufferData(GL_ARRAY_BUFFER,
+                     (GLsizeiptr)(verts.size() * sizeof(float)),
+                     verts.data(), GL_DYNAMIC_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 6));
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+        glBindVertexArray(0);
+    }
+
     // 渲染线程调用：在目标方块上叠加挖掘裂纹。
     // 进度 0 不画；进度 >0 时把裂纹立方体略放大 0.002 并平移 -0.001，
     // 覆盖目标方块六面，避免与方块表面 z-fighting。
@@ -2076,6 +2434,17 @@ private:
     MenuOverlay menuOverlay_;
     // 最近一帧 drawMenu 发布的行矩形（渲染线程写，主线程读，共用 menuMutex_）
     MenuHitTest menuHitTest_;
+
+    // 背包覆盖层
+    mutable std::mutex inventoryMutex_;
+    InventoryOverlay inventoryOverlay_;
+    InventoryHitTest inventoryHitTest_;
+
+    // 掉落物渲染
+    mutable std::mutex dropMutex_;
+    std::vector<DropView> drops_;
+    GLuint dropVao_ = 0;
+    GLuint dropVbo_ = 0;
     // 显示开关：独立于 hudState_，setHudState 不会覆盖它。
     // 用 atomic 而不是放进 mutex，是因为它只需要单次读/写，没有复合操作。
     std::atomic<bool> hudVisible_{true};

@@ -32,9 +32,12 @@
 namespace game {
 
 // 当前格式版本。加字段时递增，并在 parse() 里按版本分支。
-inline constexpr int kSaveVersion = 2;
+// v3：新增完整物品栏 inv=id:count,...（36 格）；hotbar 字段继续写，
+//     方便旧程序读到至少前 9 格的方块 ID。
+inline constexpr int kSaveVersion = 3;
 
 inline constexpr int kSaveHotbarSlots = 9;
+inline constexpr int kSaveInventorySlots = 36;
 
 struct PlayerSave {
     // 位置：脚底坐标
@@ -52,6 +55,11 @@ struct PlayerSave {
     // 只存 selected 会在玩家自定义过物品栏后回退成默认值。
     int     slot = 0;
     uint8_t hotbar[kSaveHotbarSlots] = { 0 };
+
+    // 完整物品栏（v3）：36 格，每格 id + count。
+    // 用平行数组而不是 ItemStack 结构，避免 savestate 依赖 inventory.h。
+    uint8_t invId[kSaveInventorySlots] = { 0 };
+    uint8_t invCount[kSaveInventorySlots] = { 0 };
 
     // 渲染距离。属于「本世界的观感设置」，跟着存档走比跟着全局配置走
     // 更符合直觉：低配世界和高配世界可以各自记住自己的视距。
@@ -84,6 +92,14 @@ inline std::string serialize(const PlayerSave& s) {
     for (int i = 0; i < kSaveHotbarSlots; ++i) {
         if (i) out += ',';
         std::snprintf(buf, sizeof(buf), "%u", (unsigned)s.hotbar[i]);
+        out += buf;
+    }
+
+    // 完整物品栏（v3）：id:count 用逗号分隔，空格/冒号都不出现在值里。
+    out += " inv=";
+    for (int i = 0; i < kSaveInventorySlots; ++i) {
+        if (i) out += ',';
+        std::snprintf(buf, sizeof(buf), "%u:%u", (unsigned)s.invId[i], (unsigned)s.invCount[i]);
         out += buf;
     }
 
@@ -190,6 +206,44 @@ inline bool parse(const std::string& line, PlayerSave& out) {
             out.hotbar[i] = (uint8_t)((v > 255) ? 255 : v);
             p = end;
             if (*p == ',') ++p;                  // 跳过分隔符
+        }
+        // v2 兼容：只有 hotbar（方块 ID 列表）时，迁移成快捷栏满堆叠。
+        // 旧版没有数量概念，按满堆叠 64 处理最接近玩家原来的体验。
+        if (!detail::findKey(line, "inv")) {
+            for (int i = 0; i < kSaveHotbarSlots; ++i) {
+                out.invId[i] = out.hotbar[i];
+                out.invCount[i] = (out.hotbar[i] != 0) ? 64 : 0;
+            }
+        }
+        any = true;
+    }
+
+    // 完整物品栏（v3）：id:count 逐项解析；越界/坏项跳过保留默认
+    if (const char* iv = detail::findKey(line, "inv")) {
+        const char* p = iv;
+        for (int i = 0; i < kSaveInventorySlots; ++i) {
+            char* end = nullptr;
+            const long id = std::strtol(p, &end, 10);
+            if (end == p) break;
+            if (id < 0 || id > 255) {
+                if (*end == ':') { ++end; std::strtol(end, &end, 10); }
+                p = end;
+                if (*p == ',') ++p;
+                continue;
+            }
+            long cnt = 0;
+            if (*end == ':') {
+                char* e2 = nullptr;
+                cnt = std::strtol(end + 1, &e2, 10);
+                end = e2;
+            }
+            if (cnt < 0) cnt = 0;
+            if (cnt > 64) cnt = 64;
+            if (id == 0) cnt = 0;
+            out.invId[i] = (uint8_t)id;
+            out.invCount[i] = (uint8_t)cnt;
+            p = end;
+            if (*p == ',') ++p;
         }
         any = true;
     }
