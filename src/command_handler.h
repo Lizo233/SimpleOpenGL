@@ -26,6 +26,7 @@
 #include "raycast.h"
 #include "renderconfig.h"
 #include "renderer.h"
+#include "tools.h"
 #include "world.h"
 #include "worldloader.h"
 
@@ -124,6 +125,7 @@ public:
         if (cmd.verb == "chunks")      return cmdChunks(id);
         if (cmd.verb == "menu")        return cmdMenu(raw, id);
         if (cmd.verb == "inv")         return cmdInv(id);
+        if (cmd.verb == "give")        return cmdGive(raw, id);
         if (cmd.verb == "quit")        return cmdQuit(id);
 
         return "{\"ok\":false,\"id\":" + std::to_string(id) +
@@ -137,7 +139,9 @@ public:
     // 不再提供零参重载——否则调用点漏传参数会静默退回草方块。
     // 直接指定方块 ID（真机右键用，方块来自物品栏当前选中格）。
     std::string doPlace(uint8_t blockId) {
-        return placeJson(player_.place(world_, blockId), 0);
+        const game::ActOutcome o = player_.place(world_, blockId);
+        if (o.result == game::ActResult::Ok && blockPlacedCb_) blockPlacedCb_(o);
+        return placeJson(o, 0);
     }
 
     // ---------------- 供主循环查询的状态 ----------------
@@ -157,8 +161,16 @@ public:
         blockBrokenCb_ = std::move(fn);
     }
 
+    // 方块被成功放置时回调（主循环接上去处理床 → 重生点）。
+    void setBlockPlacedCallback(std::function<void(const game::ActOutcome&)> fn) {
+        blockPlacedCb_ = std::move(fn);
+    }
+
     // 物品栏/掉落物查询回调（主循环持有 Inventory/DropSystem，CommandHandler 不引它们）
     void setInventoryQuery(std::function<std::string()> fn) { inventoryQuery_ = std::move(fn); }
+
+    // gctl give：把物品加入物品栏；返回剩余放不下的数量。
+    void setItemGiver(std::function<int(uint8_t, int, int)> fn) { itemGiver_ = std::move(fn); }
 
 private:
     // ---------------- set：设相机位姿 ----------------
@@ -506,7 +518,37 @@ private:
     std::string cmdPlace(const std::string& raw, long long id) {
         double want = (double)world::kBlockGrass;
         jsonFindNumber(raw, "block", want);
-        return placeJson(player_.place(world_, (uint8_t)(int)want), id);
+        const game::ActOutcome o = player_.place(world_, (uint8_t)(int)want);
+        if (o.result == game::ActResult::Ok && blockPlacedCb_) blockPlacedCb_(o);
+        return placeJson(o, id);
+    }
+
+    // ---------------- give：发放物品（方块或工具） ----------------
+    std::string cmdGive(const std::string& raw, long long id) {
+        if (!itemGiver_) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"no_item_giver\"}";
+        }
+        std::string name;
+        double nid = -1.0;
+        uint8_t item = 0;
+        if (jsonFindString(raw, "item", name)) item = game::itemIdFromName(name.c_str());
+        else if (jsonFindNumber(raw, "id", nid)) item = (uint8_t)(int)nid;
+        if (item == 0) {
+            return "{\"ok\":false,\"id\":" + std::to_string(id) +
+                   ",\"error\":\"bad_item\"}";
+        }
+        double cnt = 1.0, dur = 0.0;
+        jsonFindNumber(raw, "count", cnt);
+        jsonFindNumber(raw, "durability", dur);
+        int c = (int)cnt;
+        if (c < 1) c = 1;
+        const int left = itemGiver_(item, c, (int)dur);
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"id\":%lld,\"item\":%d,\"name\":\"%s\",\"added\":%d,\"left\":%d}",
+                      id, (int)item, game::itemName(item), c - left, left);
+        return buf;
     }
 
     // 把挖掘结果转成协议
@@ -918,7 +960,9 @@ private:
     // 菜单状态只读回调（由 main 注入），state 命令用它报 menu 字段
     std::function<std::string()> menuQuery_;
     std::function<void(const game::ActOutcome&)> blockBrokenCb_;
+    std::function<void(const game::ActOutcome&)> blockPlacedCb_;
     std::function<std::string()> inventoryQuery_;
+    std::function<int(uint8_t, int, int)> itemGiver_;
 };
 
 } // namespace game

@@ -865,8 +865,9 @@ inline constexpr BlockDef kBlockDefs[kBlockTypeCount];
 | 11 | `coal_ore` / 12 `iron_ore` | 六面同图 |
 | 13 | `snow` | 六面同图 |
 | 14 | `bricks` / 15 `stone_bricks` | 六面同图 |
+| 16 | `bed` | 六面同图（`assets/textures/bed.png`）；放下后把重生点设为床顶 |
 
-19 个纹理层（`kLayerCount`），顶点格式 `pos(3) + uv(2) + layer(1)` = 6 float，
+23 个纹理层（`kLayerCount`；19 个方块贴图 + 床 + 木/石/铁镐图标），顶点格式 `pos(3) + uv(2) + layer(1)` = 6 float，
 `layer` 指向纹理层。加方块只需在 `kBlockDefs` 末尾追加一行，
 **`chunkmesh.h` 一行都不用动**。
 
@@ -921,9 +922,9 @@ glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 - `blocktable_selftest`：ID 与下标对齐、层索引不越界、每层都被用到且连续、
   只有草染色、越界 ID 安全回落、名字反查唯一、六面语义正确
 - `blockrender_selftest`：走真实链路 `setBlock -> buildChunkVertices -> 解出层号`，
-  断言 15 种方块每面用的层都等于表里写的；并检查「没有方块回落泥土层」
+  断言 17 种方块每面用的层都等于表里写的；并检查「没有方块回落泥土层」
   （旧行为已消失）、相邻方块隐藏面剔除仍正确
-- `--showcase`：相机前摆一排全部 15 种方块，肉眼核对名字/ID/贴图三者一致
+- `--showcase`：相机前摆一排全部 17 种方块，肉眼核对名字/ID/贴图三者一致
 - `--cave`：把相机放进地下洞穴空腔截图，肉眼核对隧道形状（数字自检证明不了形状）
 - `cave_selftest`：洞穴存在性、地表/基岩保护层完整、隧道连通性（泛洪）、
   纯函数性、开关生效、插值版与精确版形状一致

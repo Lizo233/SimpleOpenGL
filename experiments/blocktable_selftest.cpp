@@ -13,6 +13,7 @@
 #include <set>
 
 #include "blocktable.h"
+#include "tools.h"
 #include "terrain.h"
 #include "chunkgen.h"
 
@@ -70,6 +71,8 @@ static void testLayersInRange() {
     for (int id = 1; id < world::kBlockTypeCount; ++id) {
         for (int f = 0; f < 6; ++f) used.insert(world::kBlockDefs[id].faces[f]);
     }
+    // 工具图标层也占图集层（HUD/背包/掉落物用），不算白加载
+    for (int i = 0; i < game::kToolCount; ++i) used.insert(game::kToolDefs[i].iconLayer);
     std::printf("  实际用到 %d 层（kLayerCount = %d）\n",
                 (int)used.size(), world::kLayerCount);
     check((int)used.size() == world::kLayerCount, "每一层都被用到（没有白加载的图）");

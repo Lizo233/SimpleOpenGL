@@ -2,7 +2,7 @@
 //
 // 物品栏是纯数据（不碰 GL / Player / World），所以这里能把它的
 // 全部行为穷举验证，不需要起窗口。验证：
-//  1. 初始内容：快捷栏 9 格各 64 个方块，背包 27 格空，默认选第 1 格
+//  1. 初始内容：快捷栏 9 格各 64 个方块，背包前 3 格各一把满耐久镐，其余空，默认选第 1 格
 //  2. select / scroll：范围、循环、负数取模
 //  3. current / currentEmpty / consumeSelected
 //  4. 堆叠：add 先合并同 id 未满堆叠再占空格，超上限返回剩余
@@ -53,10 +53,15 @@ static void testInitial() {
     check(noDup, "九格互不重复");
 
     bool backEmpty = true;
-    for (int i = game::kHotbarSlots; i < game::kInventorySlots; ++i) {
+    for (int i = game::kHotbarSlots + 3; i < game::kInventorySlots; ++i) {
         if (!h.slots[i].empty()) backEmpty = false;
     }
-    check(backEmpty, "背包 27 格初始为空");
+    check(backEmpty, "背包其余 24 格初始为空");
+    check(h.slots[9].id == game::kItemWoodenPickaxe && h.slots[9].count == 1 &&
+          h.slots[9].durability == game::maxDurabilityFor(game::kItemWoodenPickaxe),
+          "背包第 1 格是满耐久木镐");
+    check(h.slots[10].id == game::kItemStonePickaxe && h.slots[11].id == game::kItemIronPickaxe,
+          "背包第 2/3 格是石镐/铁镐");
 
     check(h.slots[2].id == world::kBlockStone, "第 3 格是石头");
     check(game::kHotbarSlots == 9, "快捷栏格数 = 9");
@@ -256,6 +261,11 @@ static void testIconLayer() {
     check(grassSide >= 0 && grassSide < world::kLayerCount, "草的侧面层号合法");
     check(dirtSide  >= 0 && dirtSide  < world::kLayerCount, "土的侧面层号合法");
     check(grassSide == world::kLayerGrassSide, "草方块 +X 面取 grass_side 层");
+    check(game::itemIconLayer(world::kBlockGrass) == world::kLayerGrassSide,
+          "方块物品图标取 +X 侧面");
+    check(game::itemIconLayer(game::kItemWoodenPickaxe) == world::kLayerWoodenPickaxe &&
+          game::itemIconLayer(game::kItemIronPickaxe) == world::kLayerIronPickaxe,
+          "工具物品图标取工具图标层");
 }
 
 // 8. 输入接线

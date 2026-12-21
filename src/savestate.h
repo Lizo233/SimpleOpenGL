@@ -29,13 +29,17 @@
 #include <cstring>
 #include <string>
 
+#include "tools.h"
+
 namespace game {
 
 // 当前格式版本。加字段时递增，并在 parse() 里按版本分支。
 // v3：新增完整物品栏 inv=id:count,...（36 格）；hotbar 字段继续写，
 //     方便旧程序读到至少前 9 格的方块 ID。
 // v4：新增生命值 hp=20.0（缺省按满血 20 处理）。
-inline constexpr int kSaveVersion = 4;
+// v5：物品栏每格追加耐久 inv=id:count:durability（旧格式 id:count 仍可读，
+//     工具耐久缺省按满耐久补齐）。
+inline constexpr int kSaveVersion = 5;
 
 inline constexpr int kSaveHotbarSlots = 9;
 inline constexpr int kSaveInventorySlots = 36;
@@ -61,6 +65,8 @@ struct PlayerSave {
     // 用平行数组而不是 ItemStack 结构，避免 savestate 依赖 inventory.h。
     uint8_t invId[kSaveInventorySlots] = { 0 };
     uint8_t invCount[kSaveInventorySlots] = { 0 };
+    uint8_t invDur[kSaveInventorySlots] = { 0 };   // 工具剩余耐久（方块为 0）
+    int version = 0;   // 读到的存档版本（0 = 旧位置格式），供迁移判断
 
     // 渲染距离。属于「本世界的观感设置」，跟着存档走比跟着全局配置走
     // 更符合直觉：低配世界和高配世界可以各自记住自己的视距。
@@ -100,11 +106,13 @@ inline std::string serialize(const PlayerSave& s) {
         out += buf;
     }
 
-    // 完整物品栏（v3）：id:count 用逗号分隔，空格/冒号都不出现在值里。
+    // 完整物品栏（v5）：id:count:durability 用逗号分隔。
     out += " inv=";
     for (int i = 0; i < kSaveInventorySlots; ++i) {
         if (i) out += ',';
-        std::snprintf(buf, sizeof(buf), "%u:%u", (unsigned)s.invId[i], (unsigned)s.invCount[i]);
+        std::snprintf(buf, sizeof(buf), "%u:%u:%u",
+                      (unsigned)s.invId[i], (unsigned)s.invCount[i],
+                      (unsigned)s.invDur[i]);
         out += buf;
     }
 
@@ -182,6 +190,7 @@ inline bool parse(const std::string& line, PlayerSave& out) {
     // ---- 新格式 ----
     int ver = 0;
     if (!detail::getInt(line, "v", ver)) return false;
+    out.version = ver;
 
     bool any = false;
     float f = 0.0f;
@@ -233,7 +242,7 @@ inline bool parse(const std::string& line, PlayerSave& out) {
         any = true;
     }
 
-    // 完整物品栏（v3）：id:count 逐项解析；越界/坏项跳过保留默认
+    // 完整物品栏（v5）：id:count[:durability] 逐项解析；越界/坏项跳过保留默认
     if (const char* iv = detail::findKey(line, "inv")) {
         const char* p = iv;
         for (int i = 0; i < kSaveInventorySlots; ++i) {
@@ -242,21 +251,35 @@ inline bool parse(const std::string& line, PlayerSave& out) {
             if (end == p) break;
             if (id < 0 || id > 255) {
                 if (*end == ':') { ++end; std::strtol(end, &end, 10); }
+                if (*end == ':') { ++end; std::strtol(end, &end, 10); }
                 p = end;
                 if (*p == ',') ++p;
                 continue;
             }
             long cnt = 0;
+            long dur = 0;
             if (*end == ':') {
                 char* e2 = nullptr;
                 cnt = std::strtol(end + 1, &e2, 10);
                 end = e2;
+            }
+            if (*end == ':') {
+                char* e3 = nullptr;
+                dur = std::strtol(end + 1, &e3, 10);
+                end = e3;
             }
             if (cnt < 0) cnt = 0;
             if (cnt > 64) cnt = 64;
             if (id == 0) cnt = 0;
             out.invId[i] = (uint8_t)id;
             out.invCount[i] = (uint8_t)cnt;
+            if (isTool((uint8_t)id) && cnt > 0) {
+                const int maxD = maxDurabilityFor((uint8_t)id);
+                if (dur <= 0 || dur > maxD) dur = maxD;   // 旧存档/坏值 -> 满耐久
+                out.invDur[i] = (uint8_t)dur;
+            } else {
+                out.invDur[i] = 0;
+            }
             p = end;
             if (*p == ',') ++p;
         }

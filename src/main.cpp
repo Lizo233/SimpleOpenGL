@@ -616,6 +616,10 @@ static bool loadBlockAtlas(std::vector<render::TextureData>& out) {
         { "assets/textures/snow.png",                 world::kLayerSnow,            false },
         { "assets/textures/bricks.png",               world::kLayerBricks,          false },
         { "assets/textures/stone_bricks.png",         world::kLayerStoneBricks,     false },
+        { "assets/textures/bed.png",                  world::kLayerBed,             false },
+        { "assets/textures/tools/wooden_pickaxe.png", world::kLayerWoodenPickaxe,   false },
+        { "assets/textures/tools/stone_pickaxe.png",  world::kLayerStonePickaxe,    false },
+        { "assets/textures/tools/iron_pickaxe.png",   world::kLayerIronPickaxe,     false },
     };
 
     out.resize(world::kLayerCount);
@@ -961,6 +965,8 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
     const glm::vec3 worldSpawn(0.0f,
                                (float)terrain::heightAt(0, 0, terrainCfg),
                                0.0f);
+    // 重生点：默认世界出生点；放下床后改为床边（存档 meta "respawn_point"）。
+    glm::vec3 respawnPoint = worldSpawn;
 
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
@@ -1531,7 +1537,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         if (!invOpen) return;
         invOpen = false;
         if (!invHeld.empty()) {
-            const int left = inventory.add(invHeld.id, invHeld.count);
+            const int left = inventory.add(invHeld.id, invHeld.count, invHeld.durability);
             if (left > 0) {
                 const auto pp = player.pos();
                 drops.spawn((int)std::floor(pp.x), (int)std::floor(pp.y + 1.0f),
@@ -1551,9 +1557,11 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         for (int i = 0; i < 36; ++i) {
             io.ids[i] = inventory.slots[i].id;
             io.counts[i] = inventory.slots[i].count;
+            io.durabilities[i] = inventory.slots[i].durability;
         }
         io.heldId = invHeld.id;
         io.heldCount = invHeld.count;
+        io.heldDurability = invHeld.durability;
         double mx = 0.0, my = 0.0;
         inputCtl.cursorPos(mx, my);
         io.cursorX = (float)mx;
@@ -1635,6 +1643,20 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                     for (int i = 0; i < game::kSaveInventorySlots; ++i) {
                         inventory.slots[i].id = sv.invId[i];
                         inventory.slots[i].count = sv.invCount[i];
+                        inventory.slots[i].durability = sv.invDur[i];
+                    }
+                    // 老存档（< v5，没有工具与耐久字段）补一套初始镐，避免老玩家没有工具
+                    if (sv.version > 0 && sv.version < 5) {
+                        bool hasTool = false;
+                        for (int i = 0; i < game::kInventorySlots; ++i) {
+                            if (game::isTool(inventory.slots[i].id)) { hasTool = true; break; }
+                        }
+                        if (!hasTool) {
+                            inventory.add(game::kItemWoodenPickaxe, 1);
+                            inventory.add(game::kItemStonePickaxe, 1);
+                            inventory.add(game::kItemIronPickaxe, 1);
+                            LOG_INFO << "老存档迁移: 补发一套初始镐（木/石/铁）";
+                        }
                     }
                     if (sv.renderDistance > 0) {
                         renderCfg.renderDistance = sv.renderDistance;
@@ -1660,6 +1682,18 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             player.spawn(worldSpawn.x, worldSpawn.y, worldSpawn.z);
             LOG_INFO << "使用默认出生点: (" << worldSpawn.x << ", "
                      << worldSpawn.y << ", " << worldSpawn.z << ")";
+        }
+    }
+
+    // 重生点（床）：存在存档 meta 里，缺省用世界出生点
+    if (storageOk) {
+        std::string rp;
+        if (storage.getMeta("respawn_point", rp)) {
+            float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+            if (std::sscanf(rp.c_str(), "%f,%f,%f", &rx, &ry, &rz) == 3) {
+                respawnPoint = glm::vec3(rx, ry, rz);
+                LOG_INFO << "从存档恢复重生点: (" << rx << ", " << ry << ", " << rz << ")";
+            }
         }
     }
 
@@ -1770,10 +1804,37 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
 
     // 掉落物：任何来源的「成功挖掉」（真机 updateMining 或 gctl dig）都走这里。
     // 真机路径在挖掘成功后自己也 spawn 了一次，这里只给 gctl dig 用。
-    handler.setBlockBrokenCallback([&drops](const game::ActOutcome& o) {
+    handler.setBlockBrokenCallback([&drops, &inventory, &player](const game::ActOutcome& o) {
         if (o.oldBlock != world::kBlockAir) {
             drops.spawn(o.bx, o.by, o.bz, o.oldBlock, 1);
         }
+        // gctl dig 也走耐久规则：非飞行 + 选中工具时扣 1
+        if (!player.flyMode() && game::isTool(inventory.current())) {
+            const uint8_t toolId = inventory.current();
+            if (inventory.damageSelectedTool()) {
+                LOG_INFO << "工具损坏: " << game::itemName(toolId);
+            }
+        }
+    });
+
+    // 放下床 → 把重生点设到床顶；同时写进存档 meta。
+    handler.setBlockPlacedCallback([&respawnPoint, &storage, storageOk](const game::ActOutcome& o) {
+        if (o.result != game::ActResult::Ok || o.newBlock != world::kBlockBed) return;
+        respawnPoint = glm::vec3((float)o.bx + 0.5f, (float)(o.by + 1), (float)o.bz + 0.5f);
+        if (storageOk) {
+            char rb[96];
+            std::snprintf(rb, sizeof(rb), "%.3f,%.3f,%.3f",
+                          (double)respawnPoint.x, (double)respawnPoint.y,
+                          (double)respawnPoint.z);
+            storage.setMeta("respawn_point", rb);
+        }
+        LOG_INFO << "重生点已设置: (" << respawnPoint.x << ", " << respawnPoint.y
+                 << ", " << respawnPoint.z << ")";
+    });
+
+    // gctl give：把物品（方块或工具）加进物品栏
+    handler.setItemGiver([&inventory](uint8_t item, int count, int durability) {
+        return inventory.add(item, count, durability);
     });
 
     // gctl inv：报出物品栏与掉落物（验收用，不靠截图猜）
@@ -1786,9 +1847,10 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         s += buf;
         for (int i = 0; i < game::kInventorySlots; ++i) {
             if (i) s += ',';
-            std::snprintf(buf, sizeof(buf), "[%u,%u]",
+            std::snprintf(buf, sizeof(buf), "[%u,%u,%u]",
                           (unsigned)inventory.slots[i].id,
-                          (unsigned)inventory.slots[i].count);
+                          (unsigned)inventory.slots[i].count,
+                          (unsigned)inventory.slots[i].durability);
             s += buf;
         }
         s += "],\"drops\":[";
@@ -1929,6 +1991,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         for (int i = 0; i < game::kHotbarSlots && i < 9; ++i) {
             hs.hotbarBlocks[i] = inventory.slots[i].id;
             hs.hotbarCounts[i] = inventory.slots[i].count;
+            hs.hotbarDurability[i] = inventory.slots[i].durability;
         }
 
         // 显示开关不在 HudState 里（独立成员），这里不必再读回写回。
@@ -2380,10 +2443,18 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             for (int i = 0; i < game::kSaveInventorySlots; ++i) {
                 sv.invId[i] = inventory.slots[i].id;
                 sv.invCount[i] = inventory.slots[i].count;
+                sv.invDur[i] = inventory.slots[i].durability;
             }
             sv.renderDistance = renderCfg.renderDistance;
             sv.hp = player.health();
             storage.setMeta("player_state", game::serialize(sv));
+            {
+                char rb[96];
+                std::snprintf(rb, sizeof(rb), "%.3f,%.3f,%.3f",
+                              (double)respawnPoint.x, (double)respawnPoint.y,
+                              (double)respawnPoint.z);
+                storage.setMeta("respawn_point", rb);
+            }
         }
 
         const bool ok = storage.flush(30000);
@@ -2858,11 +2929,11 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             inputCtl.takeHotbarInput();
             inputCtl.takeMenuRightClicks();
             if (wantRespawn) {
-                player.spawn(worldSpawn.x, worldSpawn.y, worldSpawn.z);
+                player.spawn(respawnPoint.x, respawnPoint.y, respawnPoint.z);
                 player.resetHealth();
                 player.setFlyMode(false);
-                LOG_INFO << "重生: (" << worldSpawn.x << ", " << worldSpawn.y
-                         << ", " << worldSpawn.z << ") 生命值 " << player.health();
+                LOG_INFO << "重生: (" << respawnPoint.x << ", " << respawnPoint.y
+                         << ", " << respawnPoint.z << ") 生命值 " << player.health();
             }
             renderer.setView(player.view());
             fillHud();
@@ -3068,10 +3139,17 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                 const bool held = inputCtl.digHeld() || clicks > 0;
                 const bool press = clicks > 0;
                 game::ActOutcome out;
-                if (player.updateMining(gameWorld, held, press, fdt, out)) {
+                if (player.updateMining(gameWorld, held, press, fdt, out, inventory.current())) {
                     // 挖掉后 1:1 掉落原方块（进掉落物实体，走近自动拾取）
                     if (out.oldBlock != world::kBlockAir) {
                         drops.spawn(out.bx, out.by, out.bz, out.oldBlock, 1);
+                    }
+                    // 工具耐久：每挖掉一个方块扣 1（飞行模式不扣）；归零损坏消失。
+                    if (!player.flyMode() && game::isTool(inventory.current())) {
+                        const uint8_t toolId = inventory.current();
+                        if (inventory.damageSelectedTool()) {
+                            LOG_INFO << "工具损坏: " << game::itemName(toolId);
+                        }
                     }
                     sfx(audio::Sfx::Dig, 0.62f,
                         digPitchAlt ? 1.05f : 0.95f);
@@ -3082,6 +3160,10 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                 // 放的是物品栏当前选中的方块；空槽直接跳过（不放东西）
                 if (inventory.currentEmpty()) {
                     LOG_DEBUG << "物品栏第 " << (inventory.selected + 1) << " 格为空，不放置";
+                    continue;
+                }
+                if (game::isTool(inventory.current())) {
+                    LOG_DEBUG << "工具不能作为方块放置";
                     continue;
                 }
                 const std::string r = handler.doPlace(inventory.current());

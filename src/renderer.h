@@ -30,6 +30,7 @@
 #include "frustum.h"
 #include "sky.h"
 #include "textures.h"
+#include "tools.h"
 #include "viewparams.h"
 #include "world.h"
 
@@ -287,6 +288,7 @@ struct HudState {
     int     hotbarSelected = 0;
     uint8_t hotbarBlocks[9] = {};                  // 方块 ID，长度与 kHotbarSlots 一致
     uint8_t hotbarCounts[9] = {};                  // 每格数量（0 或 1 时不显示数字）
+    uint8_t hotbarDurability[9] = {};              // 工具剩余耐久（方块为 0）
 
     // 提示
     bool  debugcube = true;
@@ -330,6 +332,8 @@ struct InventoryOverlay {
     uint8_t counts[36] = {};
     uint8_t heldId = 0;
     uint8_t heldCount = 0;
+    uint8_t durabilities[36] = {};
+    uint8_t heldDurability = 0;
     float cursorX = 0.0f;   // 手持物跟随的光标位置（像素）
     float cursorY = 0.0f;
 };
@@ -1482,6 +1486,24 @@ private:
     // ---------------- 背包界面（渲染线程调用） ----------------
     // 布局：3 行背包 + 1 行快捷栏（中间留一条缝），每格 slot 像素见方。
     // 发布 36 格的命中矩形给主线程（与菜单同思路：布局只算一次）。
+    // 工具耐久条：画在格子底部（满耐久不画，避免正常状态多一条线）。
+    void drawDurabilityBar(hud::Builder& b, float sx, float sy, int slot, int scale,
+                           uint8_t itemId, uint8_t dur) {
+        if (!game::isTool(itemId)) return;
+        const int maxD = game::maxDurabilityFor(itemId);
+        if (maxD <= 0 || dur == 0 || dur >= maxD) return;
+        const float barH = 2.0f * scale;
+        const float barX = sx + scale;
+        const float barY = sy + (float)slot - barH - scale;
+        const float barW = (float)slot - 2.0f * scale;
+        b.rect(barX, barY, barW, barH, hud::Color(0.0f, 0.0f, 0.0f, 0.85f));
+        const float frac = (float)dur / (float)maxD;
+        const hud::Color c = (frac > 0.5f) ? hud::Color(0.2f, 0.85f, 0.2f, 1.0f)
+                            : (frac > 0.25f ? hud::Color(0.95f, 0.75f, 0.15f, 1.0f)
+                                            : hud::Color(0.9f, 0.2f, 0.2f, 1.0f));
+        b.rect(barX, barY, barW * frac, barH, c);
+    }
+
     void drawInventory(int fbw, int fbh) {
         InventoryOverlay st;
         {
@@ -1556,13 +1578,14 @@ private:
 
             const uint8_t blk = st.ids[i];
             if (blk != world::kBlockAir) {
-                const int layer = world::layerForFace(blk, 2);
+                const int layer = game::itemIconLayer(blk);
                 const int ip = 3 * scale;
                 b.texRect(sx + (float)ip, sy + (float)ip,
                           (float)(slot - ip * 2), (float)(slot - ip * 2),
                           0.0f, 0.0f, 1.0f, 1.0f,
                           (float)layer, hud::kWhite);
             }
+            drawDurabilityBar(b, sx, sy, slot, scale, blk, st.durabilities[i]);
             if (sel) {
                 b.border(sx, sy, (float)slot, (float)slot,
                          (float)(2 * scale), hud::kSlotSelect);
@@ -1598,12 +1621,13 @@ private:
         if (st.heldId != 0 && st.heldCount != 0) {
             const float ix = st.cursorX - (float)(slot * 0.5);
             const float iy = st.cursorY - (float)(slot * 0.5);
-            const int layer = world::layerForFace(st.heldId, 2);
+            const int layer = game::itemIconLayer(st.heldId);
             const int ip = 3 * scale;
             b.texRect(ix + (float)ip, iy + (float)ip,
                       (float)(slot - ip * 2), (float)(slot - ip * 2),
                       0.0f, 0.0f, 1.0f, 1.0f,
                       (float)layer, hud::kWhite);
+            drawDurabilityBar(b, ix, iy, slot, scale, st.heldId, st.heldDurability);
             char cbuf[8];
             std::snprintf(cbuf, sizeof(cbuf), "%d", (int)st.heldCount);
             b.textShadow(ix + (float)(slot - 16 * scale),
@@ -1672,12 +1696,13 @@ private:
             if (blk != world::kBlockAir) {
                 // 图标取「侧面」贴图，因为侧面对方块最有辨识度：
                 // 草方块侧面有草+土两层，一眼能和泥土区分开。
-                const int layer = world::layerForFace(blk, 2);   // 2 = +X 侧面
+                const int layer = game::itemIconLayer(blk);   // 方块取 +X 侧面，工具取图标层
                 b.texRect(sx + pad, y0 + pad,
                           (float)(slot - pad * 2), (float)(slot - pad * 2),
                           0.0f, 0.0f, 1.0f, 1.0f,
                           (float)layer, hud::kWhite);
             }
+            drawDurabilityBar(b, sx, y0, slot, scale, blk, st.hotbarDurability[i]);
 
             // 描边：选中格用白色粗边，其余用暗边
             if (sel) {
@@ -2324,7 +2349,7 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
             };
             const float x0 = -h, x1 = h, y0 = -h, y1 = h, z0 = -h, z1 = h;
             for (int f = 0; f < 6; ++f) {
-                const float layer = (float)world::layerForFace(d.id, f);
+            const float layer = (float)game::itemIconLayer(d.id);
                 switch (f) {
                     case 0:
                         push(x0, y1, z0, 0.0f, 0.0f, layer);

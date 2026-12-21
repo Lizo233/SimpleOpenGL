@@ -18,6 +18,7 @@
 
 #include "physics.h"
 #include "raycast.h"
+#include "tools.h"
 #include "viewparams.h"
 #include "world.h"
 
@@ -323,7 +324,7 @@ public:
     // 结果写在 out 里（调用方据此播音效/写存档/更新状态）。
     // 飞行模式瞬间挖：按下沿（press 标志）就立刻挖掉，不累积进度。
     bool updateMining(world::World& world, bool held, bool press, float dt,
-                      ActOutcome& out) {
+                      ActOutcome& out, uint8_t toolItemId = 0) {
         // 松开、没指到方块、或目标变了 -> 进度清零
         if (!held || dt <= 0.0f) {
             if (!held) { miningProgress_ = 0.0f; miningTarget_ = -1; }
@@ -363,7 +364,8 @@ public:
             return false;
         }
 
-        miningProgress_ += dt;
+        // 正确工具（镐对石头类方块）按等级加速；徒手/错误工具 1x。
+        miningProgress_ += dt * miningSpeedFor(toolItemId, hit.block);
         if (miningProgress_ >= hard) {
             out = dig(world);
             miningProgress_ = 0.0f;

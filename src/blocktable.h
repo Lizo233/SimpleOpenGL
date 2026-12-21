@@ -54,7 +54,12 @@ inline constexpr int kLayerIronOre       = 15;
 inline constexpr int kLayerSnow          = 16;
 inline constexpr int kLayerBricks        = 17;
 inline constexpr int kLayerStoneBricks   = 18;
-inline constexpr int kLayerCount         = 19;
+inline constexpr int kLayerBed           = 19;
+// 工具图标层（不是方块面，给 HUD / 背包 / 掉落物当 item icon 用）
+inline constexpr int kLayerWoodenPickaxe = 20;
+inline constexpr int kLayerStonePickaxe  = 21;
+inline constexpr int kLayerIronPickaxe   = 22;
+inline constexpr int kLayerCount         = 23;
 
 // ---------------- 方块 ID ----------------
 // 0/1/2 是历史值，不能动（老存档）。
@@ -74,8 +79,9 @@ inline constexpr uint8_t kBlockIronOre     = 12;
 inline constexpr uint8_t kBlockSnow        = 13;
 inline constexpr uint8_t kBlockBricks      = 14;
 inline constexpr uint8_t kBlockStoneBricks = 15;
+inline constexpr uint8_t kBlockBed         = 16;
 
-inline constexpr int kBlockTypeCount = 16;   // 含空气
+inline constexpr int kBlockTypeCount = 17;   // 含空气
 
 // ---------------- 染色常量 ----------------
 // 草色 tint。**不是**直接抄 MC colormap 的 #91BD59，而是由「让顶面与侧面绿带
@@ -190,6 +196,10 @@ inline constexpr BlockDef kBlockDefs[kBlockTypeCount] = {
     { "stone_bricks",{ kLayerStoneBricks, kLayerStoneBricks, kLayerStoneBricks,
                        kLayerStoneBricks, kLayerStoneBricks, kLayerStoneBricks },
       { 1.0f, 1.0f, 1.0f }, 2.0f },
+    // id 16：床（放置后把重生点设为床的位置）
+    { "bed",         { kLayerBed, kLayerBed, kLayerBed,
+                       kLayerBed, kLayerBed, kLayerBed },
+      { 1.0f, 1.0f, 1.0f }, 0.4f },
 };
 
 // ---------------- 查表 ----------------

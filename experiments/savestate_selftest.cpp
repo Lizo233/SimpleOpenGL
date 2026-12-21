@@ -41,6 +41,13 @@ static void testRoundTrip() {
         a.invId[i] = (uint8_t)((i % 15) + 1);
         a.invCount[i] = (uint8_t)((i % 64) + 1);
     }
+    // 工具格：耐久要能往返
+    a.invId[9] = game::kItemWoodenPickaxe;
+    a.invCount[9] = 1;
+    a.invDur[9] = 37;
+    a.invId[10] = game::kItemIronPickaxe;
+    a.invCount[10] = 1;
+    a.invDur[10] = (uint8_t)game::maxDurabilityFor(game::kItemIronPickaxe);
     a.renderDistance = 20;
     a.hp = 13.5f;
 
@@ -67,10 +74,13 @@ static void testRoundTrip() {
 
     bool invSame = true;
     for (int i = 0; i < game::kSaveInventorySlots; ++i) {
-        if (b.invId[i] != a.invId[i] || b.invCount[i] != a.invCount[i]) invSame = false;
+        if (b.invId[i] != a.invId[i] || b.invCount[i] != a.invCount[i] ||
+            b.invDur[i] != a.invDur[i]) invSame = false;
     }
-    check(invSame, "完整物品栏 36 格 id/count 全部一致");
-    check(s.find("v=4") != std::string::npos, "序列化版本为 v=4");
+    check(invSame, "完整物品栏 36 格 id/count/durability 全部一致");
+    check(b.invDur[9] == 37 && b.invDur[10] == game::maxDurabilityFor(game::kItemIronPickaxe),
+          "工具耐久往返一致（木镐 37 / 铁镐满耐久）");
+    check(s.find("v=5") != std::string::npos, "序列化版本为 v=5");
     check(s.find(" inv=") != std::string::npos, "序列化含 inv= 字段");
     check(s.find(" hp=") != std::string::npos, "序列化含 hp= 字段");
 
@@ -79,6 +89,16 @@ static void testRoundTrip() {
         game::PlayerSave old;
         check(game::parse("v=3 x=1 y=2 z=3 hp_missing=1", old), "v3 存档可解析");
         check(feq(old.hp, 20.0f), "缺 hp 字段默认满血 20");
+    }
+    // v4 存档：inv 只有 id:count，没有耐久；工具缺耐久补满耐久
+    {
+        game::PlayerSave old;
+        check(game::parse("v=4 x=1 y=2 z=3 inv=0:0,17:1,18:1:5", old), "v4 物品栏可解析");
+        check(old.invId[1] == game::kItemWoodenPickaxe &&
+              old.invDur[1] == game::maxDurabilityFor(game::kItemWoodenPickaxe),
+              "缺耐久字段的工具补满耐久");
+        check(old.invId[2] == game::kItemStonePickaxe && old.invDur[2] == 5,
+              "带耐久字段的工具按原值读回");
     }
 }
 

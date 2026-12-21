@@ -643,16 +643,30 @@ gctl inv
 
 ```json
 {"ok":true,"id":1,"open":false,"selected":0,
- "slots":[[1,64],[2,64],[3,64], ... 共 36 格 [id,count]],
+ "slots":[[1,64,0],[2,64,0],[3,64,0], ... 共 36 格 [id,count,durability]],
  "drops":[[1,1,-29.685,61,44.411,0.63,-1.00]],
  "hit":{"valid":false,"w":80,"h":80,"x":[...36],"y":[...36]}}
 ```
 
-- `slots[i]` 的 `[id,count]`：0 表示空；非空时 count 1..64。
+- `slots[i]` 的 `[id,count,durability]`：id 0 表示空；非空时 count 1..64（工具为 1）；
+  durability 是工具剩余耐久（方块为 0），工具物品 ID 17=木镐 / 18=石镐 / 19=铁镐，16=床。
 - `drops` 每项 `[id,count,x,y,z,age,pickupT]`，位置是掉落物底部中心；
   `pickupT=-1` 表示还没被拾取，`0..1` 表示正在播放吸附动画（物品此时已入包）。
 - `hit` 是背包界面 36 格的命中矩形，只在 `open=true` 且渲染过一帧后有效。
 - 打开背包：`gctl input key=E action=tap`；关闭也是 E（或 `menu key=esc`）。
+
+#### `give` — 发放物品（方块或工具）
+
+```powershell
+gctl give item=wooden_pickaxe            # 给一把满耐久木镐
+gctl give item=stone_pickaxe durability=10
+gctl give item=bed count=2
+gctl give item=dirt count=64
+```
+
+返回 `{"ok":true,"item":17,"name":"wooden_pickaxe","added":1,"left":0}`：
+`added` 是真正放进物品栏的数量，`left` 是放不下的剩余（物品栏满时 >0）。
+工具按把占格（不可堆叠），方块按 64 堆叠；`item` 也可用 `id=` 传数字。
 
 ---
 
@@ -746,6 +760,7 @@ gctl capture shots/pose_b.png
 | `clearinput` | — | 否 |
 | `jump` | — | 否 |
 | `health` | `set` / `damage` / `heal` / `respawn` | 否 |
+| `give` | `item`（或 `id`）`count` `durability` | 否 |
 | `fly` | `on`（可省略=切换） | 否 |
 | `speed` | `up` / `down` / `reset`（可省略=查询） | 否 |
 | `pick` | — | 否 |
