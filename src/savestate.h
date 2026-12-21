@@ -34,7 +34,8 @@ namespace game {
 // 当前格式版本。加字段时递增，并在 parse() 里按版本分支。
 // v3：新增完整物品栏 inv=id:count,...（36 格）；hotbar 字段继续写，
 //     方便旧程序读到至少前 9 格的方块 ID。
-inline constexpr int kSaveVersion = 3;
+// v4：新增生命值 hp=20.0（缺省按满血 20 处理）。
+inline constexpr int kSaveVersion = 4;
 
 inline constexpr int kSaveHotbarSlots = 9;
 inline constexpr int kSaveInventorySlots = 36;
@@ -64,6 +65,10 @@ struct PlayerSave {
     // 渲染距离。属于「本世界的观感设置」，跟着存档走比跟着全局配置走
     // 更符合直觉：低配世界和高配世界可以各自记住自己的视距。
     int renderDistance = 0;   // 0 = 未存过，用全局默认
+
+    // 生命值（v4）。1 HP = 半颗心，20 HP = 10 颗心。
+    // 缺省 20：v3 及更早的存档没有这个字段，读进来就是满血。
+    float hp = 20.0f;
 
     // 该存档是否真的读到过东西（全默认值的存档等于没有存档）
     bool valid = false;
@@ -104,6 +109,9 @@ inline std::string serialize(const PlayerSave& s) {
     }
 
     std::snprintf(buf, sizeof(buf), " rd=%d", s.renderDistance);
+    out += buf;
+
+    std::snprintf(buf, sizeof(buf), " hp=%.1f", (double)s.hp);
     out += buf;
 
     return out;
@@ -194,6 +202,13 @@ inline bool parse(const std::string& line, PlayerSave& out) {
         any = true;
     }
     if (detail::getInt(line, "rd", n)) { out.renderDistance = n; any = true; }
+    if (detail::getFloat(line, "hp", f)) {
+        // 夹到 0..20：写坏的值不致命，但也不能让血量越界
+        if (f < 0.0f) f = 0.0f;
+        if (f > 20.0f) f = 20.0f;
+        out.hp = f;
+        any = true;
+    }
 
     // 快捷栏：逐项解析，遇到非数字就停（后面全用默认值）
     if (const char* hv = detail::findKey(line, "hotbar")) {

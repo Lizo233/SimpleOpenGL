@@ -957,6 +957,11 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         iron.density  = 0.40f;
     }
 
+    // 世界出生点：默认 (0, 地表, 0)。死亡重生也回到这里。
+    const glm::vec3 worldSpawn(0.0f,
+                               (float)terrain::heightAt(0, 0, terrainCfg),
+                               0.0f);
+
     // 渲染配置：renderDistance 是唯一可调源，雾距/远平面由它派生
     render::RenderConfig renderCfg;
     // 必须走 setRenderDistance —— 直接给 renderDistance 赋值不会触发 recompute()，
@@ -1624,6 +1629,8 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                     player.spawn(sv.x, sv.y, sv.z);
                     player.setLook(true, sv.yaw, true, sv.pitch, false, 0.0f);
                     player.setFlyMode(sv.fly);
+                    if (sv.hp <= 0.0f) player.resetHealth();
+                    else player.setHealth(sv.hp);
                     inventory.selected = sv.slot;
                     for (int i = 0; i < game::kSaveInventorySlots; ++i) {
                         inventory.slots[i].id = sv.invId[i];
@@ -1650,9 +1657,9 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             }
         }
         if (!restored) {
-            const int spawnH = terrain::heightAt(0, 0, terrainCfg);
-            player.spawn(0.0f, (float)spawnH, 0.0f);
-            LOG_INFO << "使用默认出生点: (0, " << spawnH << ", 0)";
+            player.spawn(worldSpawn.x, worldSpawn.y, worldSpawn.z);
+            LOG_INFO << "使用默认出生点: (" << worldSpawn.x << ", "
+                     << worldSpawn.y << ", " << worldSpawn.z << ")";
         }
     }
 
@@ -1868,6 +1875,9 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
         hs.onGround = player.onGround();
         hs.vy = player.vy();
         hs.speedScale = player.speedScale();
+        hs.health = player.health();
+        hs.maxHealth = player.maxHealth();
+        hs.dead = player.dead();
 
         // 准星指向：用和 dig / place 完全相同的那条射线
         const world::RayHit pick = player.pick(gameWorld);
@@ -2372,6 +2382,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                 sv.invCount[i] = inventory.slots[i].count;
             }
             sv.renderDistance = renderCfg.renderDistance;
+            sv.hp = player.health();
             storage.setMeta("player_state", game::serialize(sv));
         }
 
@@ -2823,7 +2834,37 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             inputCtl.takeSpeedReset();
             inputCtl.takeHotbarInput();
             inputCtl.takeMenuRightClicks();
+            inputCtl.takeRespawnRequest();
 
+            fillHud();
+            pumpCaptures();
+            markPhysics = msSince();
+            markChunk = markPhysics;
+            markHud = markChunk;
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            continue;
+        }
+
+        // ---------------- 死亡态：不接受移动/挖放，按 R 重生 ----------------
+        if (player.dead()) {
+            const bool wantRespawn = inputCtl.takeRespawnRequest();
+            inputCtl.consumeMouse();
+            inputCtl.takeDigClicks();
+            inputCtl.takePlaceClicks();
+            inputCtl.takeJumpRequest();
+            inputCtl.takeFlyToggle();
+            inputCtl.takeSpeedDelta();
+            inputCtl.takeSpeedReset();
+            inputCtl.takeHotbarInput();
+            inputCtl.takeMenuRightClicks();
+            if (wantRespawn) {
+                player.spawn(worldSpawn.x, worldSpawn.y, worldSpawn.z);
+                player.resetHealth();
+                player.setFlyMode(false);
+                LOG_INFO << "重生: (" << worldSpawn.x << ", " << worldSpawn.y
+                         << ", " << worldSpawn.z << ") 生命值 " << player.health();
+            }
+            renderer.setView(player.view());
             fillHud();
             pumpCaptures();
             markPhysics = msSince();
@@ -2842,6 +2883,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
 
             inputCtl.pump();
             const input::State st = inputCtl.state();
+            inputCtl.takeRespawnRequest();   // 存活时按 R 不积压，丢弃
 
             // F 键切换飞行模式（按下沿触发）
             if (inputCtl.takeFlyToggle()) {
@@ -2906,6 +2948,16 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             player.update(pin, fdt, gameWorld);
             inputCtl.consumeMouse();
             markPhysics = msSince();
+
+            // 坠落伤害（Player 在 update 里扣血，这里取出来写日志/放音效）
+            if (const float fallDmg = player.takeFallDamage(); fallDmg > 0.0f) {
+                LOG_INFO << "坠落伤害 " << fallDmg << "，生命值 " << player.health();
+                sfx(audio::Sfx::Land, 0.8f, 0.9f);
+            }
+            if (player.dead()) {
+                LOG_INFO << "玩家死亡（生命值 0）";
+                inputCtl.setCapture(false);
+            }
 
             // 落地音效：上一帧在空中、这一帧在地面，且下落速度够大。
             // 阈值 3.0 格/秒：从半格高的台阶走下来不该响，
@@ -3010,6 +3062,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             markHud = msSince();
 
             // 鼠标左键按住 -> 挖掘进度（飞行模式瞬间挖；普通模式按方块硬度累积）
+            if (!player.dead()) {
             {
                 const int clicks = inputCtl.takeDigClicks();
                 const bool held = inputCtl.digHeld() || clicks > 0;
@@ -3073,6 +3126,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
                 }
                 renderer.setDrops(dv);
             }
+            } // !player.dead()
 
             if (inputCtl.quitRequested()) {
                 glfwSetWindowShouldClose(window, GLFW_TRUE);

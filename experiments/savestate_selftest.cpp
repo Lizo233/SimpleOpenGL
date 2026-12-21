@@ -42,6 +42,7 @@ static void testRoundTrip() {
         a.invCount[i] = (uint8_t)((i % 64) + 1);
     }
     a.renderDistance = 20;
+    a.hp = 13.5f;
 
     const std::string s = game::serialize(a);
     std::printf("  序列化结果: %s\n", s.c_str());
@@ -56,6 +57,7 @@ static void testRoundTrip() {
     check(b.fly == a.fly, "飞行状态一致");
     check(b.slot == a.slot, "选中槽位一致");
     check(b.renderDistance == a.renderDistance, "渲染距离一致");
+    check(feq(b.hp, a.hp), "生命值一致");
 
     bool hotbarSame = true;
     for (int i = 0; i < game::kSaveHotbarSlots; ++i) {
@@ -68,8 +70,16 @@ static void testRoundTrip() {
         if (b.invId[i] != a.invId[i] || b.invCount[i] != a.invCount[i]) invSame = false;
     }
     check(invSame, "完整物品栏 36 格 id/count 全部一致");
-    check(s.find("v=3") != std::string::npos, "序列化版本为 v=3");
+    check(s.find("v=4") != std::string::npos, "序列化版本为 v=4");
     check(s.find(" inv=") != std::string::npos, "序列化含 inv= 字段");
+    check(s.find(" hp=") != std::string::npos, "序列化含 hp= 字段");
+
+    // 旧版存档没有 hp 字段：按满血 20 处理
+    {
+        game::PlayerSave old;
+        check(game::parse("v=3 x=1 y=2 z=3 hp_missing=1", old), "v3 存档可解析");
+        check(feq(old.hp, 20.0f), "缺 hp 字段默认满血 20");
+    }
 }
 
 // ---------------- 1b. v2 存档迁移 ----------------

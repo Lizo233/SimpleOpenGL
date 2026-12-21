@@ -252,6 +252,10 @@ struct HudState {
     bool  onGround = false;
     float vy = 0.0f;
     float speedScale = 1.0f;
+    // 生命值（1 HP = 半颗心，20 HP = 10 颗心）
+    float health = 20.0f;
+    float maxHealth = 20.0f;
+    bool  dead = false;
 
     // 准星指向（pickValid=false 表示没指到方块）
     // 注意：不能再用 pickX=-1 当「没指到」的哨兵——方块坐标可以是负数，
@@ -1199,6 +1203,20 @@ private:
         }
 
         // 记录顶点数：HUD 慢的根源是顶点量（text() 逐像素画矩形）
+        // ---- 死亡覆盖层：压暗 + 提示按 R 重生 ----
+        if (st.dead) {
+            b.rect(0.0f, 0.0f, (float)fbw, (float)fbh,
+                   hud::Color(0.0f, 0.0f, 0.0f, 0.58f));
+            const int bigScale = scale * 3;
+            const char* t1 = "YOU DIED";
+            const int w1 = hud::textWidth(t1, bigScale);
+            b.textShadow((fbw - w1) * 0.5f, fbh * 0.5f - (float)(hud::kGlyphH * bigScale),
+                         t1, bigScale, hud::Color(0.95f, 0.25f, 0.25f, 1.0f));
+            const char* t2 = "PRESS R TO RESPAWN";
+            const int w2 = hud::textWidth(t2, scale);
+            b.textShadow((fbw - w2) * 0.5f, fbh * 0.5f + 16.0f * scale,
+                         t2, scale, hud::kTextMain);
+        }
         hudVertCount_.store((long long)(b.vertices().size() / hud::kFloatsPerVertex));
         hudRenderer_.draw(b, fbw, fbh, atlasTex_);
     }
@@ -1694,6 +1712,40 @@ private:
                        (float)(cw + 2 * scale), (float)(chh + 2 * scale),
                        hud::kNumPlate);
                 b.textShadow(cx, cy, cbuf, scale, hud::kWhite);
+            }
+        }
+
+        // ---- 生命值：快捷栏上方一排 10 颗心 ----
+        // 每颗心 = 2 HP；半颗心 = 1 HP。7×6 点阵，缩放与 HUD 一致。
+        {
+            static const char* kHeart[6] = {
+                "0110110",
+                "1111111",
+                "1111111",
+                "0111110",
+                "0011100",
+                "0001000",
+            };
+            const float cell = (float)scale;
+            const float hw = 7.0f * cell;
+            const float hh = 6.0f * cell;
+            const float gapH = 2.0f * cell;
+            const float hy = y0 - hh - 6.0f * scale;
+            const hud::Color kFull(0.86f, 0.13f, 0.13f, 1.0f);
+            const hud::Color kEmpty(0.16f, 0.16f, 0.18f, 0.92f);
+            for (int h = 0; h < 10; ++h) {
+                const float hx = x0 + h * (hw + gapH);
+                const float hp = st.health - h * 2.0f;
+                for (int ry = 0; ry < 6; ++ry) {
+                    for (int rx = 0; rx < 7; ++rx) {
+                        if (kHeart[ry][rx] != '1') continue;
+                        const bool leftHalf = (rx < 4);
+                        const hud::Color& c = (hp >= 2.0f || (hp >= 1.0f && leftHalf))
+                                                  ? kFull
+                                                  : kEmpty;
+                        b.rect(hx + rx * cell, hy + ry * cell, cell, cell, c);
+                    }
+                }
             }
         }
     }

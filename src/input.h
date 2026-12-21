@@ -262,6 +262,9 @@ private:
             // 世界管理快捷键（新建/复制/重命名/删除）。
             // 输入名字时不收：那时 N/C/R/D 是名字的字符。
             menuChars_.push_back(k[0]);
+            // R 同时作为「死亡后重生」的按键。只在死亡时由主循环消费；
+            // 平时主循环也会每帧取走并丢弃，不会积压到下次死亡。
+            if (k == "R") respawnRequest_ = true;
         }
         // W/A/S/D/SHIFT/CTRL 走虚拟键状态，不是按下沿：
         // 真机由 onKey 之外的轮询处理，gctl 用 setVirtualKey 驱动。
@@ -459,6 +462,14 @@ public:
         return v;
     }
     void requestJump() { jumpRequest_ = true; }
+
+    // 重生请求（R 键的按下沿，取走即清零）
+    bool takeRespawnRequest() {
+        const bool v = respawnRequest_;
+        respawnRequest_ = false;
+        return v;
+    }
+    void requestRespawn() { respawnRequest_ = true; }
 
     // 速度倍率调整（- / = / 0 的按下沿）。
     // 返回 -1 表示减半、+1 表示加倍、0 表示无操作。
@@ -737,6 +748,7 @@ private:
     bool digHeld_ = false;       // 左键按住（挖掘进度）
     bool flyToggle_ = false;
     bool jumpRequest_ = false;
+    bool respawnRequest_ = false;
     int  speedDelta_ = 0;        // -1 减半 / +1 加倍 / 0 无操作
     bool speedReset_ = false;    // 恢复默认速度
 

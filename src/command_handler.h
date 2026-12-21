@@ -74,11 +74,14 @@ inline std::string playerJson(const game::Player& p) {
     std::snprintf(buf, sizeof(buf),
                   "\"cam\":{\"yaw\":%.4f,\"pitch\":%.4f,\"roll\":%.4f,"
                   "\"x\":%.4f,\"y\":%.4f,\"z\":%.4f,\"eyeY\":%.4f,"
-                  "\"vy\":%.3f,\"onGround\":%s,\"fly\":%s}",
+                  "\"vy\":%.3f,\"onGround\":%s,\"fly\":%s,"
+                  "\"hp\":%.1f,\"maxHp\":%.1f,\"dead\":%s}",
                   p.yaw(), p.pitch(), p.roll(), pos.x, pos.y, pos.z,
                   p.eyePos().y,
                   p.vy(), p.onGround() ? "true" : "false",
-                  p.flyMode() ? "true" : "false");
+                  p.flyMode() ? "true" : "false",
+                  (double)p.health(), (double)p.maxHealth(),
+                  p.dead() ? "true" : "false");
     return buf;
 }
 
@@ -112,6 +115,7 @@ public:
         if (cmd.verb == "place")       return cmdPlace(raw, id);
         if (cmd.verb == "fly")         return cmdFly(raw, id);
         if (cmd.verb == "jump")        return cmdJump(id);
+        if (cmd.verb == "health")      return cmdHealth(raw, id);
         if (cmd.verb == "debugcube")   return cmdDebugCube(raw, id);
         if (cmd.verb == "sfx")         return cmdSfx(raw, id);
         if (cmd.verb == "hud")         return cmdHud(raw, id);
@@ -587,6 +591,26 @@ private:
     std::string cmdJump(long long id) {
         input_.requestJump();
         return "{\"ok\":true,\"id\":" + std::to_string(id) + "}";
+    }
+
+    // ---------------- health：查询 / 修改生命值 ----------------
+    // health               查询
+    // health set=12        设为 12
+    // health damage=5      扣 5
+    // health heal=5        回 5
+    // health respawn=1     请求重生（与 R 键同一条路径）
+    std::string cmdHealth(const std::string& raw, long long id) {
+        double v = 0.0;
+        if (jsonFindNumber(raw, "set", v))    player_.setHealth((float)v);
+        if (jsonFindNumber(raw, "damage", v)) player_.damage((float)v);
+        if (jsonFindNumber(raw, "heal", v))   player_.heal((float)v);
+        if (jsonFindNumber(raw, "respawn", v) && v != 0.0) input_.requestRespawn();
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "{\"ok\":true,\"id\":%lld,\"hp\":%.1f,\"maxHp\":%.1f,\"dead\":%s}",
+                      id, (double)player_.health(), (double)player_.maxHealth(),
+                      player_.dead() ? "true" : "false");
+        return buf;
     }
 
     // ---------------- menu：模拟菜单按键 ----------------

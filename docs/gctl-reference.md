@@ -173,6 +173,8 @@ gctl state
 | `vy` | 竖直速度（格/秒） |
 | `onGround` | 是否踩在地面上 |
 | `fly` | 是否自由飞行 |
+| `hp` / `maxHp` | 当前 / 最大生命值（20 HP = 10 颗心） |
+| `dead` | 是否已死亡（等待按 R 重生） |
 
 实测：
 
@@ -263,6 +265,19 @@ gctl jump
 ```
 
 只在重力模式有效。跳跃初速 9 格/秒，最高点约 1.23~1.29 格（理论 1.266）。
+
+#### `health` — 查询 / 修改生命值
+
+```powershell
+gctl health              # 只查询
+gctl health damage=7     # 扣 7 HP
+gctl health heal=5       # 回 5 HP（不超过 20）
+gctl health set=12       # 直接设为 12
+gctl health respawn=1    # 请求重生（等价按 R，在出生点满血重生）
+```
+
+响应：`{"ok":true,"hp":13.0,"maxHp":20.0,"dead":false}`。
+坠落伤害由玩家物理自动触发（超过 3 格后每多 1 格扣 1 HP），不需要手动调用。
 
 #### `fly` — 切换/设置飞行模式
 
@@ -730,6 +745,7 @@ gctl capture shots/pose_b.png
 | `mouse` | 位置参数 `dx,dy` | 否 |
 | `clearinput` | — | 否 |
 | `jump` | — | 否 |
+| `health` | `set` / `damage` / `heal` / `respawn` | 否 |
 | `fly` | `on`（可省略=切换） | 否 |
 | `speed` | `up` / `down` / `reset`（可省略=查询） | 否 |
 | `pick` | — | 否 |

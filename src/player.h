@@ -37,6 +37,11 @@ inline constexpr float kPitchLimit = 89.0f;
 // 硬度达到这个值的方块视为「不可挖」（基岩等），徒手永远挖不掉。
 inline constexpr float kUnbreakableHardness = 1e8f;
 
+// 生命值。1 HP = 半颗心，20 HP = 10 颗心（与 Minecraft 一致）。
+inline constexpr float kMaxHealth = 20.0f;
+// 坠落伤害：下落超过 3 格才开始掉血，每多 1 格掉 1 HP。
+inline constexpr float kFallDamageThreshold = 3.0f;
+
 // 玩家输入。刻意独立定义、不复用 input::State，
 // 这样本头不依赖输入采集层（input.h），依赖保持单向。
 struct PlayerInput {
@@ -95,6 +100,7 @@ public:
         pos_ = glm::vec3(x, y, z);
         vel_ = glm::vec3(0.0f);
         onGround_ = false;
+        fallDist_ = 0.0f;
     }
 
     // ---------------- 每帧推进 ----------------
@@ -127,6 +133,7 @@ public:
             pos_ += move * step;
             vel_ = glm::vec3(0.0f);
             onGround_ = false;
+            fallDist_ = 0.0f;
             return;
         }
 
@@ -140,6 +147,8 @@ public:
         body.vel = vel_;
         body.onGround = onGround_;
 
+        const bool wasOnGround = onGround_;
+        const float prevY = pos_.y;
         physics::step(world, body, hv, in.jump, step,
                       /*gravityEnabled=*/true,
                       /*flyVertical=*/0.0f);
@@ -147,6 +156,25 @@ public:
         pos_ = body.pos;
         vel_ = body.vel;
         onGround_ = body.onGround;
+
+        // ---- 坠落距离与落地伤害 ----
+        // 只在「空中且向下」时累积位移；落地那一帧把本帧的下落量也算上。
+        const float drop = prevY - pos_.y;   // 正数 = 向下
+        if (onGround_) {
+            if (!wasOnGround && drop > 0.0f) fallDist_ += drop;
+            if (!wasOnGround) {
+                if (fallDist_ > kFallDamageThreshold) {
+                    const float dmg = std::floor(fallDist_ - kFallDamageThreshold);
+                    if (dmg > 0.0f) {
+                        damage(dmg);
+                        lastFallDamage_ = dmg;
+                    }
+                }
+                fallDist_ = 0.0f;
+            }
+        } else if (vel_.y < 0.0f && drop > 0.0f) {
+            fallDist_ += drop;
+        }
     }
 
     // ---- 速度倍率（- / = / 0 键）----
@@ -166,12 +194,14 @@ public:
         // 只清「开启」的话，从飞行关到重力时会带着飞行给的竖直速度
         // （飞行中 vel.y 恒为 ±8），表现为先继续上升一段再下落。
         vel_.y = 0.0f;
+        fallDist_ = 0.0f;
     }
 
     void teleport(float x, float y, float z) {
         pos_ = glm::vec3(x, y, z);
         vel_ = glm::vec3(0.0f);
         onGround_ = false;
+        fallDist_ = 0.0f;
     }
 
     // 分项设置位姿（控制通道用）。传送到新位置时清竖直速度，
@@ -183,6 +213,7 @@ public:
         if (hasX || hasY || hasZ) {
             vel_ = glm::vec3(0.0f);
             onGround_ = false;
+            fallDist_ = 0.0f;
         }
     }
 
@@ -210,6 +241,35 @@ public:
     float vy() const { return vel_.y; }
     bool onGround() const { return onGround_; }
     bool flyMode() const { return flyMode_; }
+    float health() const { return health_; }
+    float maxHealth() const { return kMaxHealth; }
+    bool dead() const { return health_ <= 0.0f; }
+    float fallDistance() const { return fallDist_; }
+
+    // 落地伤害在 update 里已经扣过血；这里把「这一帧刚造成的伤害」取走，
+    // 供上层写日志 / 放音效（取走即清零）。
+    float takeFallDamage() {
+        const float d = lastFallDamage_;
+        lastFallDamage_ = 0.0f;
+        return d;
+    }
+
+    void setHealth(float h) {
+        if (h < 0.0f) h = 0.0f;
+        if (h > kMaxHealth) h = kMaxHealth;
+        health_ = h;
+    }
+    void damage(float amount) {
+        if (amount <= 0.0f) return;
+        health_ -= amount;
+        if (health_ < 0.0f) health_ = 0.0f;
+    }
+    void heal(float amount) {
+        if (amount <= 0.0f) return;
+        health_ += amount;
+        if (health_ > kMaxHealth) health_ = kMaxHealth;
+    }
+    void resetHealth() { health_ = kMaxHealth; fallDist_ = 0.0f; lastFallDamage_ = 0.0f; }
     float moveSpeed() const { return moveSpeed_; }
     void setMoveSpeed(float s) { if (s > 0.0f) moveSpeed_ = s; }
 
@@ -399,6 +459,9 @@ private:
     float roll_ = 0.0f;
     bool onGround_ = false;
     bool flyMode_ = false;
+    float health_ = kMaxHealth;
+    float fallDist_ = 0.0f;
+    float lastFallDamage_ = 0.0f;
     // 挖掘进度（普通模式按住左键累积）。miningTarget_ 是当前目标方块的哈希，
     // -1 表示没有目标；进度随目标变化清零。
     float miningProgress_ = 0.0f;
