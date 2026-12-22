@@ -517,6 +517,23 @@ gctl renderdist dist=8         # 改成 8（自动重算雾距/远平面，分�
 > 改渲染距离需要重载区块，受每帧加载预算（64 chunk/帧）限制会分帧完成。
 > `pendingLoad` 降到 0 表示完成。R=5→8 需补约 2458 个，约 38 帧。
 
+#### `clouds` — 体积云开关
+
+```powershell
+gctl clouds on      # 开启体积云
+gctl clouds off     # 关闭（只剩固定渐变天空）
+gctl clouds         # 不带参数 = 切换
+```
+
+响应：
+
+```json
+{"ok":true,"id":1,"clouds":true}
+```
+
+启动参数 `--noclouds` 可在开局直接关闭体积云。云层是渲染侧的全屏 ray-march，
+与地形无关，不写存档。
+
 #### `chunks` — Chunk 与网格统计
 
 ```powershell
@@ -772,6 +789,7 @@ gctl capture shots/pose_b.png
 | `spin` | `speed` / `angle` | 否 |
 | `debugcube` | `on`（可省略=切换） | 否 |
 | `renderdist` | `dist`（可省略=查询） | 否 |
+| `clouds` | `on`（可省略=切换） | 否 |
 | `chunks` | — | 否 |
 | `quit` | — | 否 |
 

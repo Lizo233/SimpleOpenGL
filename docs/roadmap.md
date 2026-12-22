@@ -13,6 +13,7 @@
 ## 0. 当前基线（main 分支，单机本地版）
 
 - **世界**：17 种方块（含床）；地形 + 洞穴 + 矿石生成；SQLite 存档。
+- **渲染**：逐面明暗 + 顶点 AO（顶点 7 float）；体积云（`--noclouds` 或 `gctl clouds off` 关闭）。
 - **玩法**：行走 / 飞行 / 跳跃；方块硬度与挖掘时间（飞行模式瞬间挖）；
   逐级挖掘裂纹（Minecraft `destroy_stage` 贴图）；36 格物品栏（9 快捷栏 + 27 背包，64 堆叠）；
   工具与耐久（木/石/铁镐，2×/4×/6×，耐久条，损坏消失）；
@@ -32,11 +33,11 @@
 
 | 功能 | 现状 | 涉及模块 | 代价 |
 |---|---|---|---|
-| 逐面光照 / 方向光 / AO | 无逐面光照，屏幕颜色 = 贴图颜色，所有面亮度相同 | `chunkmesh.h`、`renderer.h` | 中 |
+| 方向光 / 昼夜光照 | 只有固定的逐面明暗 + 顶点 AO，没有随时间变化的太阳光 | `chunkmesh.h`、`renderer.h`、`sky.h` | 中 |
 | 半透明方块（水、玻璃、树叶） | `blocktable.h` 的 `isOpaque()` 已留注释位，需单独渲染 pass | `blocktable.h`、`chunkmesh.h`、`renderer.h` | 中 |
 | 昼夜循环 / 太阳月亮 / 天空随时间 | 天空是固定渐变（`sky.h`），雾色固定 | `sky.h`、`renderer.h` | 中 |
 | 生物群系 | 草地染色只有一个全局 `kGrassTint`，不能按位置变化 | `blocktable.h`、`terrain.h`、`chunkgen.h` | 大 |
-| 水面动画 / 云 | 无 | `renderer.h` | 小~中 |
+| 水面动画 | 无（云已完成） | `renderer.h` | 小~中 |
 | 垂直加载范围优化 | R=16 时 26301 个 chunk，其中 86% 为空，约 103 MB 浪费 | `renderconfig.h`、`worldloader.h` | 小~中 |
 
 ## 2. 玩法
@@ -91,6 +92,8 @@
 | 工具与耐久 | 木/石/铁镐（2×/4×/6×），挖掉方块扣 1 耐久，耐久条，归零损坏；初始背包给一套 + `gctl give` | `tools.h`、`inventory.h`、`renderer.h`、`main.cpp`、`command_handler.h` |
 | 床与重生点 | 床方块（ID 16，`assets/textures/bed.png`）；放下后重生点设为床顶并写存档 meta `respawn_point`，死亡按 R 在重生点复活 | `blocktable.h`、`main.cpp`、`savestate.h` |
 | 挖掘裂纹叠加层 | Minecraft `destroy_stage` 贴图，负坐标正常显示 | `crack.h`、`renderer.h`、`assets/textures/crack/` |
+| 逐面明暗 + 顶点 AO | 六面亮度 1.0/0.5/0.6/0.8，顶点 AO 四档（1.0/0.83/0.66/0.5），跨 chunk 邻居参与 AO 与剔除；顶点 7 float | `chunkmesh.h`、`world.h`、`renderer.h` |
+| 体积云 | 全屏 ray-march（28 步）半透明云层，`--noclouds` / `gctl clouds on|off` 开关 | `renderer.h` |
 | 物品栏与掉落物 | 36 格、64 堆叠、掉落物实体、拾取动画与音效、E 背包界面、v3 存档 | `inventory.h`、`drops.h`、`savestate.h` |
 | 选档界面 | 鼠标悬停 / 点击、5 秒自动进默认世界 | `main.cpp`、`menu.h` |
 | 设置界面鼠标调值 | 点击 `<` `>` 调整渲染距离等 | `main.cpp`、`renderer.h` |
