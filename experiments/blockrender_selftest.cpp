@@ -26,7 +26,7 @@ static void check(bool cond, const char* what) {
 }
 
 // 顶点格式常量（必须与 chunkmesh.h 的 kFloatsPerVertex 一致）
-static constexpr int kFloats = 6;
+static constexpr int kFloats = 7;
 static constexpr int kLayerOffset = 5;
 
 // 造一个只有「中心一格是 target」的 chunk，生成顶点，收集每个面用到的层。

@@ -423,18 +423,26 @@ private:
         {  0,  0, -1 },
     };
 
-    // 把 p 的 6 个相邻 chunk 标脏（已存在才标）。调用方必须持有 chunkMutex_。
+    // 把 p 的 26 个相邻 chunk 标脏（已存在才标）。调用方必须持有 chunkMutex_。
+    // 为什么要连棱/角一起标：顶点 AO 会查带边壳的邻居（ChunkNeighborhood），
+    // 新加载/卸载的邻居 chunk 会改变本 chunk 边缘顶点的 AO，而不仅是面剔除。
     void markNeighborChunksDirtyLocked(const ChunkPos& p) {
-        for (auto& d : kNeighborDir) {
-            auto it = chunks_.find({ p.x + d[0], p.y + d[1], p.z + d[2] });
-            if (it != chunks_.end()) {
-                it->second->dirty.store(true, std::memory_order_relaxed);
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    if (dx == 0 && dy == 0 && dz == 0) continue;
+                    auto it = chunks_.find({ p.x + dx, p.y + dy, p.z + dz });
+                    if (it != chunks_.end()) {
+                        it->second->dirty.store(true, std::memory_order_relaxed);
+                    }
+                }
             }
         }
     }
 
     // 某个方块被改动后，若它位于 chunk 边缘，则标脏对应的相邻 chunk。
-    // 只标「贴着这个方块的那个面方向」——棱和角不共享面，不需要标。
+    // 除了 6 个面方向，还要标棱/角方向的邻居（最多 26 个）：顶点 AO
+    // 会看对角格，方块在边缘 1 格内改动时，对角 chunk 的 AO 也会变。
     // 调用方必须持有 chunkMutex_。
     void markNeighborsDirtyLocked(const ChunkPos& cp, int lx, int ly, int lz) {
         auto mark = [&](int dx, int dy, int dz) {
@@ -443,12 +451,53 @@ private:
                 it->second->dirty.store(true, std::memory_order_relaxed);
             }
         };
-        if (lx == 0)              mark(-1, 0, 0);
-        if (lx == kChunkSize - 1) mark( 1, 0, 0);
-        if (ly == 0)              mark(0, -1, 0);
-        if (ly == kChunkSize - 1) mark(0,  1, 0);
-        if (lz == 0)              mark(0, 0, -1);
-        if (lz == kChunkSize - 1) mark(0, 0,  1);
+        int dxs[2], dys[2], dzs[2];
+        int nx = 0, ny = 0, nz = 0;
+        if (lx == 0)              dxs[nx++] = -1;
+        if (lx == kChunkSize - 1) dxs[nx++] =  1;
+        if (ly == 0)              dys[ny++] = -1;
+        if (ly == kChunkSize - 1) dys[ny++] =  1;
+        if (lz == 0)              dzs[nz++] = -1;
+        if (lz == kChunkSize - 1) dzs[nz++] =  1;
+        for (int i = 0; i < nx; ++i)
+            for (int j = 0; j < ny; ++j)
+                for (int k = 0; k < nz; ++k)
+                    mark(dxs[i], dys[j], dzs[k]);
+    }
+
+    // 拷贝 p 周围 27 个 chunk（含自身）的块数据到一个 18³ 的带边壳里，
+    // 供顶点 AO 查询。outVer[27] 记录每个邻居的版本（索引 (ox+1)*9+(oy+1)*3+(oz+1)），
+    // 缺失的邻居版本记 0（视为空气）。调用方必须持有 chunkMutex_。
+    void copyNeighborhoodLocked(const ChunkPos& p, ChunkNeighborhood& nh,
+                                uint32_t outVer[27]) const {
+        nh.clear();
+        for (int i = 0; i < 27; ++i) outVer[i] = 0;
+        for (int oy = -1; oy <= 1; ++oy) {
+            for (int ox = -1; ox <= 1; ++ox) {
+                for (int oz = -1; oz <= 1; ++oz) {
+                    const int vi = (ox + 1) * 9 + (oy + 1) * 3 + (oz + 1);
+                    auto it = chunks_.find({ p.x + ox, p.y + oy, p.z + oz });
+                    if (it == chunks_.end()) continue;
+                    const Chunk& nb = *it->second;
+                    outVer[vi] = nb.version.load(std::memory_order_relaxed);
+                    // 该 chunk 覆盖本 chunk 局部坐标 [o*16, o*16+15]，
+                    // 与带边壳范围 [-1, 16] 求交后拷贝
+                    const int x0 = std::max(-1, ox * kChunkSize);
+                    const int x1 = std::min(kChunkSize, ox * kChunkSize + kChunkSize - 1);
+                    const int y0 = std::max(-1, oy * kChunkSize);
+                    const int y1 = std::min(kChunkSize, oy * kChunkSize + kChunkSize - 1);
+                    const int z0 = std::max(-1, oz * kChunkSize);
+                    const int z1 = std::min(kChunkSize, oz * kChunkSize + kChunkSize - 1);
+                    for (int y = y0; y <= y1; ++y)
+                        for (int x = x0; x <= x1; ++x)
+                            for (int z = z0; z <= z1; ++z)
+                                nh.set(x, y, z,
+                                       nb.get(x - ox * kChunkSize,
+                                              y - oy * kChunkSize,
+                                              z - oz * kChunkSize));
+                }
+            }
+        }
     }
 
     // 拷贝 p 的 6 个邻居的边缘层到 nf，并把各邻居的版本写进 outVer。
@@ -558,13 +607,16 @@ private:
                 Chunk snapshot;
                 snapshot.pos = chunk->pos;
                 NeighborFaces nf;
+                ChunkNeighborhood nh;
                 uint32_t ver = 0;
                 uint32_t nbVer[6] = {};   // 邻居版本快照，用于算完后校验
+                uint32_t nbVer27[27] = {};   // 27 个邻居（含棱/角）的版本，AO 校验用
                 {
                     std::lock_guard<std::mutex> lk(chunkMutex_);
                     std::memcpy(snapshot.blocks, chunk->blocks, kChunkVolume);
                     ver = chunk->version.load(std::memory_order_relaxed);
                     copyNeighborFacesLocked(chunk->pos, nf, nbVer);
+                    copyNeighborhoodLocked(chunk->pos, nh, nbVer27);
                 }
 
                 // 先清脏标记：期间若有新修改，set() 会重新置 true
@@ -575,7 +627,7 @@ private:
                 res.pos = chunk->pos;
                 res.version = ver;
                 res.playerEdited = chunk->modified.load(std::memory_order_relaxed);
-                buildChunkVertices(snapshot, res.vertices, &nf);
+                buildChunkVertices(snapshot, res.vertices, &nf, &nh);
 
                 // 版本校验：若计算期间内容又变了，丢弃这次结果。
                 //
@@ -596,6 +648,25 @@ private:
                                 ? 0u
                                 : it->second->version.load(std::memory_order_relaxed);
                         if (cur != nbVer[d]) { stale = true; break; }
+                    }
+                    // 棱/角邻居的版本也要校验（AO 会读到它们）
+                    if (!stale) {
+                        for (int oy = -1; oy <= 1 && !stale; ++oy) {
+                            for (int ox = -1; ox <= 1 && !stale; ++ox) {
+                                for (int oz = -1; oz <= 1; ++oz) {
+                                    if (ox == 0 && oy == 0 && oz == 0) continue;
+                                    const int vi = (ox + 1) * 9 + (oy + 1) * 3 + (oz + 1);
+                                    auto it = chunks_.find({ chunk->pos.x + ox,
+                                                             chunk->pos.y + oy,
+                                                             chunk->pos.z + oz });
+                                    const uint32_t cur =
+                                        (it == chunks_.end())
+                                            ? 0u
+                                            : it->second->version.load(std::memory_order_relaxed);
+                                    if (cur != nbVer27[vi]) { stale = true; break; }
+                                }
+                            }
+                        }
                     }
                 }
                 if (stale) {

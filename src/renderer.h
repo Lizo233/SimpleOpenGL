@@ -129,9 +129,11 @@ inline const char* kChunkVertexShader = R"GLSL(
 layout (location = 0) in vec3 aPos;
 layout (location = 1) in vec2 aUV;
 layout (location = 2) in float aLayer;
+layout (location = 3) in float aLight;
 
 out vec2 vUV;
 out float vLayer;
+out float vLight;
 out vec3 vWorldPos;
 
 uniform mat4 uModel;
@@ -142,6 +144,7 @@ void main()
 {
     vUV = aUV;
     vLayer = aLayer;
+    vLight = aLight;
     vec4 world = uModel * vec4(aPos, 1.0);
     vWorldPos = world.xyz;
     gl_Position = uProjection * uView * world;
@@ -152,6 +155,7 @@ inline const char* kChunkFragmentShader = R"GLSL(
 #version 330 core
 in vec2 vUV;
 in float vLayer;
+in float vLight;
 in vec3 vWorldPos;
 out vec4 FragColor;
 
@@ -165,11 +169,154 @@ void main()
 {
     // layer 是 flat 传下来的整数层索引，取该层对应 UV
     vec4 tex = texture(uAtlas, vec3(vUV, vLayer));
+    // 逐面明暗 × 顶点 AO（已在 CPU 烘焙进顶点）
+    vec3 lit = tex.rgb * vLight;
 
     // 距离雾：远处淡入天空色
     float d = length(uEyePos - vWorldPos);
     float fog = clamp((d - uFogStart) / max(uFogEnd - uFogStart, 0.001), 0.0, 1.0);
-    FragColor = vec4(mix(tex.rgb, uFogColor, fog), 1.0);
+    FragColor = vec4(mix(lit, uFogColor, fog), 1.0);
+}
+)GLSL";
+
+// ---------------- 体积云（ray-march 全屏 pass） ----------------
+// 在天空之后、HUD 之前绘制：用一个全屏三角形，逐像素从相机沿视线穿过
+// [kCloudBaseY, kCloudTopY] 的云层，按 3D value noise 累积密度，
+// 并与场景深度比较（深度缓冲由 FBO blit 拷到 uDepthTex），保证云被地形遮挡、
+// 也能在地形前方正确覆盖。
+inline constexpr float kCloudBaseY = 120.0f;
+inline constexpr float kCloudTopY  = 168.0f;
+inline constexpr float kCloudMaxDist = 900.0f;
+
+inline const char* kCloudVertexShader = R"GLSL(
+#version 330 core
+out vec2 vUV;
+void main()
+{
+    // 一个覆盖屏幕的大三角形，不需要顶点缓冲
+    vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0,
+                  (gl_VertexID == 2) ? 3.0 : -1.0);
+    vUV = p * 0.5 + 0.5;
+    gl_Position = vec4(p, 1.0, 1.0);
+}
+)GLSL";
+
+inline const char* kCloudFragmentShader = R"GLSL(
+#version 330 core
+in vec2 vUV;
+out vec4 FragColor;
+
+uniform mat4 uInvViewProj;
+uniform vec3 uCamPos;
+uniform vec3 uFogColor;
+uniform float uTime;
+uniform float uCloudBase;
+uniform float uCloudTop;
+uniform float uCloudMaxDist;
+uniform sampler2D uDepthTex;
+
+float hash31(vec3 p)
+{
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float valueNoise(vec3 p)
+{
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
+    return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+               mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
+}
+
+float fbm2(vec3 p)
+{
+    return 0.62 * valueNoise(p) + 0.38 * valueNoise(p * 2.07 + 17.3);
+}
+
+float cloudDensity(vec3 p)
+{
+    // 高度剖面：云底/云顶圆滑收束，中间饱满
+    float h = clamp((p.y - uCloudBase) / max(uCloudTop - uCloudBase, 0.001), 0.0, 1.0);
+    float profile = smoothstep(0.0, 0.18, h) * smoothstep(1.0, 0.62, h);
+    vec3 q = p * 0.028 + vec3(uTime * 0.008, 0.0, uTime * 0.004);
+    float f = fbm2(q);
+    float d = clamp((f - 0.48) / 0.24, 0.0, 1.0);
+    return d * profile;
+}
+
+void main()
+{
+    vec2 ndc = vUV * 2.0 - 1.0;
+    vec4 p0 = uInvViewProj * vec4(ndc, -1.0, 1.0);
+    vec4 p1 = uInvViewProj * vec4(ndc,  1.0, 1.0);
+    vec3 dir = normalize(p1.xyz / p1.w - p0.xyz / p0.w);
+
+    // 场景距离：深度纹理里 1.0 表示天空/无限远
+    float depth = texture(uDepthTex, vUV).r;
+    float sceneDist = uCloudMaxDist;
+    if (depth < 0.9999) {
+        vec4 wp = uInvViewProj * vec4(ndc, depth * 2.0 - 1.0, 1.0);
+        wp /= wp.w;
+        sceneDist = length(wp.xyz - uCamPos);
+    }
+
+    // 与云层求交
+    if (abs(dir.y) < 1e-5) { FragColor = vec4(0.0); return; }
+    float ta = (uCloudBase - uCamPos.y) / dir.y;
+    float tb = (uCloudTop  - uCamPos.y) / dir.y;
+    float tNear = min(ta, tb);
+    float tFar  = max(ta, tb);
+    if (tFar < 0.0) { FragColor = vec4(0.0); return; }
+    tNear = max(tNear, 0.0);
+    tFar = min(tFar, min(sceneDist, uCloudMaxDist));
+    if (tFar <= tNear) { FragColor = vec4(0.0); return; }
+
+    const int kSteps = 28;
+    float stepLen = (tFar - tNear) / float(kSteps);
+    // 像素抖动起点，打散条带
+    float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    float t = tNear + stepLen * jitter;
+
+    vec3 sunDir = normalize(vec3(0.35, 0.80, 0.25));
+    vec3 litCol = vec3(1.00, 0.98, 0.94);
+    vec3 shadowCol = vec3(0.62, 0.68, 0.78);
+
+    float trans = 1.0;
+    vec3 col = vec3(0.0);
+    for (int i = 0; i < kSteps; ++i) {
+        vec3 p = uCamPos + dir * t;
+        float d = cloudDensity(p);
+        if (d > 0.001) {
+            // 朝太阳方向采一次密度估计阴影（只取一层噪声，省算力）
+            vec3 ps = p + sunDir * 7.0;
+            float ds = clamp((valueNoise(ps * 0.028 + vec3(uTime * 0.008, 0.0, uTime * 0.004)) - 0.48) / 0.24, 0.0, 1.0);
+            float lit = exp(-ds * 2.2);
+            vec3 c = mix(shadowCol, litCol, lit);
+            float a = 1.0 - exp(-d * stepLen * 0.35);
+            col += trans * a * c;
+            trans *= (1.0 - a);
+            if (trans < 0.02) break;
+        }
+        t += stepLen;
+    }
+    float alpha = 1.0 - trans;
+    if (alpha < 0.001) { FragColor = vec4(0.0); return; }
+    vec3 cloud = col / max(alpha, 1e-4);
+    // 距离雾：远处云融入地平线
+    float fog = clamp((tNear - 350.0) / 900.0, 0.0, 1.0);
+    cloud = mix(cloud, uFogColor, fog);
+    FragColor = vec4(cloud, alpha);
 }
 )GLSL";
 
@@ -687,7 +834,7 @@ private:
         glBindVertexArray(dropVao_);
         glBindBuffer(GL_ARRAY_BUFFER, dropVbo_);
         {
-            const GLsizei dstride = 6 * sizeof(float);
+            const GLsizei dstride = 7 * sizeof(float);
             glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, dstride, (void*)0);
             glEnableVertexAttribArray(0);
             glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, dstride,
@@ -696,6 +843,9 @@ private:
             glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, dstride,
                                   (void*)(5 * sizeof(float)));
             glEnableVertexAttribArray(2);
+            glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, dstride,
+                                  (void*)(6 * sizeof(float)));
+            glEnableVertexAttribArray(3);
         }
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindVertexArray(0);
@@ -732,6 +882,24 @@ private:
             skyUProj_ = glGetUniformLocation(skyProgram_, "uProjection");
             skyUZenith_ = glGetUniformLocation(skyProgram_, "uZenith");
             skyUHorizon_ = glGetUniformLocation(skyProgram_, "uHorizon");
+        }
+
+        // ---------------- 体积云 ----------------
+        {
+            cloudProgram_ = createProgram(kCloudVertexShader, kCloudFragmentShader);
+            if (!cloudProgram_) {
+                LOG_ERROR << "云层着色器编译失败";
+                return false;
+            }
+            cloudUInvVP_ = glGetUniformLocation(cloudProgram_, "uInvViewProj");
+            cloudUCamPos_ = glGetUniformLocation(cloudProgram_, "uCamPos");
+            cloudUFogColor_ = glGetUniformLocation(cloudProgram_, "uFogColor");
+            cloudUTime_ = glGetUniformLocation(cloudProgram_, "uTime");
+            cloudUBase_ = glGetUniformLocation(cloudProgram_, "uCloudBase");
+            cloudUTop_ = glGetUniformLocation(cloudProgram_, "uCloudTop");
+            cloudUMaxDist_ = glGetUniformLocation(cloudProgram_, "uCloudMaxDist");
+            cloudUDepth_ = glGetUniformLocation(cloudProgram_, "uDepthTex");
+            glGenVertexArrays(1, &cloudVao_);
         }
 
         glEnable(GL_DEPTH_TEST);
@@ -843,6 +1011,11 @@ private:
         if (skyVao_) { glDeleteVertexArrays(1, &skyVao_); skyVao_ = 0; }
         if (skyVbo_) { glDeleteBuffers(1, &skyVbo_); skyVbo_ = 0; }
         if (skyProgram_) { glDeleteProgram(skyProgram_); skyProgram_ = 0; }
+        if (cloudVao_) { glDeleteVertexArrays(1, &cloudVao_); cloudVao_ = 0; }
+        if (cloudProgram_) { glDeleteProgram(cloudProgram_); cloudProgram_ = 0; }
+        if (cloudDepthFbo_) { glDeleteFramebuffers(1, &cloudDepthFbo_); cloudDepthFbo_ = 0; }
+        if (cloudDepthTex_) { glDeleteTextures(1, &cloudDepthTex_); cloudDepthTex_ = 0; }
+        cloudDepthW_ = cloudDepthH_ = 0;
         if (program_) { glDeleteProgram(program_); program_ = 0; }
     }
 
@@ -851,12 +1024,14 @@ private:
         const auto tFrameStart = std::chrono::steady_clock::now();
         ViewParams cam;
         float spinAngle;
+        double frameTime = 0.0;
         render::RenderConfig cfg;
         {
             std::lock_guard<std::mutex> lk(stateMutex_);
             cam = view_;
             cfg = renderCfg_;
             const double t = glfwGetTime();
+            frameTime = t;
             double ang = (double)spinBaseAngle_ + (double)spinSpeed_ * (t - spinBaseTime_);
             ang = std::fmod(ang, 360.0);
             if (ang < 0.0) ang += 360.0;
@@ -974,6 +1149,10 @@ private:
             glDrawArrays(GL_TRIANGLES, 0, debugcube::kVertexCount);   // 不写死 36
             glBindVertexArray(0);
         }
+
+        // 体积云：全屏 ray-march pass，与场景深度比较，放在不透明几何之后、
+        // 覆盖层（裂纹/HUD/菜单/背包）之前
+        renderClouds(view, projection, cam.eye, fogColor, frameTime, fbw, fbh);
 
         // 挖掘裂纹叠加层：目标方块上的半透明裂纹，随进度逐渐出现
         drawCrackOverlay(view, projection);
@@ -1825,6 +2004,15 @@ public:
     bool hudEnabled() const { return hudVisible_.load(std::memory_order_relaxed); }
     void setHudEnabled(bool v) { hudVisible_.store(v, std::memory_order_relaxed); }
 
+    // 主线程调用：体积云开关（--noclouds / gctl clouds）
+    bool toggleClouds() {
+        const bool v = !cloudsEnabled_.load(std::memory_order_relaxed);
+        cloudsEnabled_.store(v, std::memory_order_relaxed);
+        return v;
+    }
+    bool cloudsEnabled() const { return cloudsEnabled_.load(std::memory_order_relaxed); }
+    void setCloudsEnabled(bool v) { cloudsEnabled_.store(v, std::memory_order_relaxed); }
+
 private:
 
     void processCaptures(int fbw, int fbh) {
@@ -2216,8 +2404,8 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
                 glGenBuffers(1, &gpu.vbo);
                 glBindVertexArray(gpu.vao);
                 glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
-                // 顶点格式：pos(3) + uv(2) + layer(1) = 6 float
-                constexpr GLsizei stride = 6 * sizeof(float);
+                // 顶点格式：pos(3) + uv(2) + layer(1) + light(1) = 7 float
+                constexpr GLsizei stride = 7 * sizeof(float);
                 glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, (void*)0);
                 glEnableVertexAttribArray(0);
                 glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride,
@@ -2226,6 +2414,9 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
                 glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, stride,
                                       (void*)(5 * sizeof(float)));
                 glEnableVertexAttribArray(2);
+                glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, stride,
+                                      (void*)(6 * sizeof(float)));
+                glEnableVertexAttribArray(3);
             } else {
                 glBindVertexArray(gpu.vao);
                 glBindBuffer(GL_ARRAY_BUFFER, gpu.vbo);
@@ -2235,7 +2426,7 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
             glBindBuffer(GL_ARRAY_BUFFER, 0);
             glBindVertexArray(0);
 
-            gpu.vertexCount = (GLsizei)(job.vertices.size() / 6);
+            gpu.vertexCount = (GLsizei)(job.vertices.size() / 7);
             gpu.version = job.version;
 
             // 顺便算世界坐标包围盒（顶点已是世界坐标，pos 在前 3 个 float）。
@@ -2244,7 +2435,7 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
             if (!job.vertices.empty()) {
                 glm::vec3 mn(job.vertices[0], job.vertices[1], job.vertices[2]);
                 glm::vec3 mx = mn;
-                for (size_t v = 0; v + 5 < job.vertices.size(); v += 6) {
+                for (size_t v = 0; v + 6 < job.vertices.size(); v += 7) {
                     mn.x = std::min(mn.x, job.vertices[v + 0]);
                     mn.y = std::min(mn.y, job.vertices[v + 1]);
                     mn.z = std::min(mn.z, job.vertices[v + 2]);
@@ -2327,7 +2518,7 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
         if (ds.empty()) return;
 
         std::vector<float> verts;
-        verts.reserve(ds.size() * 36 * 6);
+        verts.reserve(ds.size() * 36 * 7);
 
         for (const DropView& d : ds) {
             if (d.id == 0 || d.scale <= 0.02f) continue;
@@ -2346,6 +2537,7 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
                 verts.push_back(u);
                 verts.push_back(v);
                 verts.push_back(layer);
+                verts.push_back(1.0f);   // 掉落物不做 AO，保持全亮
             };
             const float x0 = -h, x1 = h, y0 = -h, y1 = h, z0 = -h, z1 = h;
             for (int f = 0; f < 6; ++f) {
@@ -2423,9 +2615,83 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
         glBufferData(GL_ARRAY_BUFFER,
                      (GLsizeiptr)(verts.size() * sizeof(float)),
                      verts.data(), GL_DYNAMIC_DRAW);
-        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 6));
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(verts.size() / 7));
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glBindVertexArray(0);
+    }
+
+    // 云层深度纹理/FBO：尺寸随窗口变化重建
+    void ensureCloudDepth(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        if (cloudDepthFbo_ && cloudDepthW_ == w && cloudDepthH_ == h) return;
+        if (cloudDepthFbo_) { glDeleteFramebuffers(1, &cloudDepthFbo_); cloudDepthFbo_ = 0; }
+        if (cloudDepthTex_) { glDeleteTextures(1, &cloudDepthTex_); cloudDepthTex_ = 0; }
+        glGenTextures(1, &cloudDepthTex_);
+        glBindTexture(GL_TEXTURE_2D, cloudDepthTex_);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, w, h, 0,
+                     GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, 0);
+
+        glGenFramebuffers(1, &cloudDepthFbo_);
+        glBindFramebuffer(GL_FRAMEBUFFER, cloudDepthFbo_);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D,
+                               cloudDepthTex_, 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+        const GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (st != GL_FRAMEBUFFER_COMPLETE) {
+            LOG_WARN << "云层深度 FBO 不完整: 0x" << std::hex << (int)st << std::dec;
+            glDeleteFramebuffers(1, &cloudDepthFbo_); cloudDepthFbo_ = 0;
+            glDeleteTextures(1, &cloudDepthTex_); cloudDepthTex_ = 0;
+            return;
+        }
+        cloudDepthW_ = w;
+        cloudDepthH_ = h;
+    }
+
+    // 渲染线程调用：体积云全屏 pass（ray-march）。
+    void renderClouds(const glm::mat4& view, const glm::mat4& projection,
+                      const glm::vec3& eye, const glm::vec3& fogColor,
+                      double time, int fbw, int fbh) {
+        if (!cloudProgram_ || !cloudsEnabled_.load(std::memory_order_relaxed)) return;
+        ensureCloudDepth(fbw, fbh);
+        if (!cloudDepthFbo_) return;
+
+        // 把当前场景深度拷到纹理：云层据此判断被地形遮挡还是在地形前方
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, cloudDepthFbo_);
+        glBlitFramebuffer(0, 0, fbw, fbh, 0, 0, fbw, fbh,
+                          GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        glUseProgram(cloudProgram_);
+        const glm::mat4 invVP = glm::inverse(projection * view);
+        glUniformMatrix4fv(cloudUInvVP_, 1, GL_FALSE, glm::value_ptr(invVP));
+        glUniform3f(cloudUCamPos_, eye.x, eye.y, eye.z);
+        glUniform3fv(cloudUFogColor_, 1, glm::value_ptr(fogColor));
+        glUniform1f(cloudUTime_, (float)std::fmod(time, 3600.0));
+        glUniform1f(cloudUBase_, kCloudBaseY);
+        glUniform1f(cloudUTop_, kCloudTopY);
+        glUniform1f(cloudUMaxDist_, kCloudMaxDist);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, cloudDepthTex_);
+        glUniform1i(cloudUDepth_, 0);
+
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glBindVertexArray(cloudVao_);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        glDisable(GL_BLEND);
+        glEnable(GL_CULL_FACE);
+        glEnable(GL_DEPTH_TEST);
     }
 
     // 渲染线程调用：在目标方块上叠加挖掘裂纹。
@@ -2566,6 +2832,23 @@ private:
     GLint skyUProj_ = -1;
     GLint skyUZenith_ = -1;
     GLint skyUHorizon_ = -1;
+
+    // 体积云
+    GLuint cloudProgram_ = 0;
+    GLuint cloudVao_ = 0;
+    GLint cloudUInvVP_ = -1;
+    GLint cloudUCamPos_ = -1;
+    GLint cloudUFogColor_ = -1;
+    GLint cloudUTime_ = -1;
+    GLint cloudUBase_ = -1;
+    GLint cloudUTop_ = -1;
+    GLint cloudUMaxDist_ = -1;
+    GLint cloudUDepth_ = -1;
+    GLuint cloudDepthFbo_ = 0;
+    GLuint cloudDepthTex_ = 0;
+    int cloudDepthW_ = 0;
+    int cloudDepthH_ = 0;
+    std::atomic<bool> cloudsEnabled_{true};
     GLint uModel_ = -1;
     GLuint uView_ = 0;
     GLuint uProjection_ = 0;

@@ -107,7 +107,7 @@ static void testMesh() {
         c.set(8, 8, 8, kBlockGrass);
         std::vector<float> v;
         buildChunkVertices(c, v);
-        const int verts = (int)(v.size() / 6);
+        const int verts = (int)(v.size() / 7);
         std::printf("  单方块顶点数 = %d（期望 %d）\n", verts, kFullBlock);
         check(verts == kFullBlock, "单方块应为 36 顶点");
     }
@@ -120,7 +120,7 @@ static void testMesh() {
         c.set(9, 8, 8, kBlockGrass);
         std::vector<float> v;
         buildChunkVertices(c, v);
-        const int verts = (int)(v.size() / 6);
+        const int verts = (int)(v.size() / 7);
         const int expect = kFullBlock * 2 - 2 * kFaceVerts;
         std::printf("  两相邻方块顶点数 = %d（期望 %d）\n", verts, expect);
         check(verts == expect, "两相邻方块顶点数");
@@ -138,7 +138,7 @@ static void testMesh() {
 
         std::vector<float> v;
         buildChunkVertices(c, v);
-        const int verts = (int)(v.size() / 6);
+        const int verts = (int)(v.size() / 7);
         const int expect = (512 + 4 * kChunkSize) * kFaceVerts;
         std::printf("  满层 16x16 顶点数 = %d（期望 %d）\n", verts, expect);
         check(verts == expect, "满层顶点数");
@@ -151,7 +151,7 @@ static void testMesh() {
         c.set(0, 0, 0, kBlockGrass);   // 位于 chunk 角上
         std::vector<float> v;
         buildChunkVertices(c, v);
-        const int verts = (int)(v.size() / 6);
+        const int verts = (int)(v.size() / 7);
         std::printf("  角落方块顶点数 = %d（期望 %d，边缘面可见）\n", verts, kFullBlock);
         check(verts == kFullBlock, "角落方块应为 36 顶点");
     }
@@ -161,7 +161,7 @@ static void testMesh() {
         Chunk c;
         std::vector<float> v;
         buildChunkVertices(c, v);
-        std::printf("  空 chunk 顶点数 = %d（期望 0）\n", (int)(v.size() / 6));
+        std::printf("  空 chunk 顶点数 = %d（期望 0）\n", (int)(v.size() / 7));
         check(v.empty(), "空 chunk 应无顶点");
     }
 

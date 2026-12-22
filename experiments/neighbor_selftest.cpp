@@ -31,7 +31,7 @@ static void fillSolid(Chunk& c) {
 }
 
 static int faceCount(const std::vector<float>& v) {
-    return (int)(v.size() / 6 / 6);   // 每面 6 顶点，每顶点 6 float
+    return (int)(v.size() / 7 / 6);   // 每面 6 顶点，每顶点 7 float
 }
 
 // 1. 单块实心、无邻居：6 个面全部生成

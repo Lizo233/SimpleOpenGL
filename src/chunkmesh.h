@@ -5,8 +5,9 @@
 //   - 邻居越出本 chunk：查 NeighborFaces（调用方拷入的邻居边缘层）；
 //     邻居不存在时视为空气，边缘面照常生成
 //
-// 顶点格式：pos(3) + uv(2) + layer(1) = 6 float
+// 顶点格式：pos(3) + uv(2) + layer(1) + light(1) = 7 float
 //   layer 是 GL_TEXTURE_2D_ARRAY 的层索引，指向 grass_top / grass_side / grass_bottom。
+//   light 是烘焙进顶点的亮度：逐面方向明暗 × 顶点 AO（见 buildChunkVertices）。
 //
 // 注意：侧面用 grass_side 一张贴图即可 —— 该贴图本身就带了顶部草边
 // （第 0~3 行是绿色，第 4 行起是泥土色），所以不必像纯色方案那样拆成两段。
@@ -66,6 +67,29 @@ struct NeighborFaces {
     }
 };
 
+// 带一圈边壳的邻居数据（18×18×18），给顶点 AO 查询用。
+// 面剔除只需要 6 个面层（NeighborFaces），但 AO 还要查棱和角上的方块，
+// 所以单独拷一份 18³ 的块数据。索引坐标是「本 chunk 局部坐标」，
+// 范围 [-1, kChunkSize]；范围外一律空气（与「邻居不存在视为空气」一致）。
+struct ChunkNeighborhood {
+    static constexpr int kPadded = kChunkSize + 2;   // 18
+    uint8_t blocks[kPadded * kPadded * kPadded] = {};
+
+    void clear() { std::memset(blocks, 0, sizeof(blocks)); }
+
+    static bool inRange(int v) { return v >= -1 && v <= kChunkSize; }
+    static int index(int x, int y, int z) {
+        return (x + 1) + kPadded * ((y + 1) + kPadded * (z + 1));
+    }
+    uint8_t at(int x, int y, int z) const {
+        if (!inRange(x) || !inRange(y) || !inRange(z)) return kBlockAir;
+        return blocks[index(x, y, z)];
+    }
+    void set(int x, int y, int z, uint8_t id) {
+        if (inRange(x) && inRange(y) && inRange(z)) blocks[index(x, y, z)] = id;
+    }
+};
+
 // 贴图层索引与「方块 → 六面纹理」映射表都搬到了 blocktable.h。
 // 原来这里写着 `if (blockId == kBlockGrass) {...} return kLayerGrassBottom;`，
 // 加一种方块就得改函数体，而且非草方块六面全部回落成泥土
@@ -79,20 +103,22 @@ struct NeighborFaces {
 // 也就是旧的「边缘面可见」行为。保留这个默认值是为了让自检和老调用点
 // 不必都构造 NeighborFaces。
 inline void buildChunkVertices(const Chunk& chunk, std::vector<float>& out,
-                               const NeighborFaces* neighbors = nullptr) {
+                               const NeighborFaces* neighbors = nullptr,
+                               const ChunkNeighborhood* nbhd = nullptr) {
     out.clear();
 
     const int baseX = chunk.pos.x * kChunkSize;
     const int baseY = chunk.pos.y * kChunkSize;
     const int baseZ = chunk.pos.z * kChunkSize;
 
-    // pos(3) + uv(2) + layer(1)
-    constexpr int kFloatsPerVertex = 6;
+    // pos(3) + uv(2) + layer(1) + light(1)
+    constexpr int kFloatsPerVertex = 7;
 
-    auto push = [&](float x, float y, float z, float u, float v, float layer) {
+    auto push = [&](float x, float y, float z, float u, float v, float layer, float light) {
         out.push_back(x); out.push_back(y); out.push_back(z);
         out.push_back(u); out.push_back(v);
         out.push_back(layer);
+        out.push_back(light);
     };
 
     out.reserve(256 * 6 * kFloatsPerVertex);
@@ -106,6 +132,65 @@ inline void buildChunkVertices(const Chunk& chunk, std::vector<float>& out,
         { -1, 0,  0 },   // 3 -X
         { 0,  0,  1 },   // 4 +Z
         { 0,  0, -1 },   // 5 -Z
+    };
+
+    // ---- 光照：逐面明暗 × 顶点 AO（Minecraft 风格）----
+    // 面方向亮度：顶面最亮、底面最暗、东西（±X）比南北（±Z）略暗。
+    // 这与 Minecraft 的经典取值一致：+Y 1.0 / -Y 0.5 / ±X 0.6 / ±Z 0.8。
+    const float kFaceShade[6] = { 1.0f, 0.5f, 0.6f, 0.6f, 0.8f, 0.8f };
+    // 顶点 AO 四档（0=被两个侧面夹住，最暗；3=完全开阔）
+    const float kAoFactor[4] = { 0.50f, 0.66f, 0.83f, 1.0f };
+    // 每条面法线方向
+    const int kNormal[6][3] = {
+        { 0,  1, 0 }, { 0, -1, 0 }, { 1, 0, 0 },
+        { -1, 0, 0 }, { 0, 0,  1 }, { 0, 0, -1 },
+    };
+    // 每个面内两条切线轴（0=X 1=Y 2=Z）：顶点在角上的符号由切线坐标决定
+    const int kAxisA[6] = { 0, 0, 1, 1, 0, 0 };
+    const int kAxisB[6] = { 2, 2, 2, 2, 1, 1 };
+
+    // 查任意局部坐标是否实心（越界先查带边壳，再退回 NeighborFaces 单面层）
+    auto isSolid = [&](int x, int y, int z) -> bool {
+        if (x >= 0 && x < kChunkSize && y >= 0 && y < kChunkSize &&
+            z >= 0 && z < kChunkSize) {
+            return chunk.get(x, y, z) != kBlockAir;
+        }
+        if (nbhd) return nbhd->at(x, y, z) != kBlockAir;
+        if (neighbors) {
+            const int out = (x < 0 || x >= kChunkSize) +
+                            (y < 0 || y >= kChunkSize) +
+                            (z < 0 || z >= kChunkSize);
+            if (out == 1) return neighbors->at(x, y, z) != kBlockAir;
+        }
+        return false;
+    };
+
+    // 一个面顶点（相对格子原点给出世界坐标）的光照：
+    // 看它前方空气层里「两条切线的相邻格 + 对角格」三个位置，
+    // 两个相邻格都实心时最暗（level 0），否则 3 - (s1 + s2 + corner)。
+    auto vertexLight = [&](int f, int lx, int ly, int lz,
+                           float vx, float vy, float vz) -> float {
+        const int cx = lx + kNormal[f][0];
+        const int cy = ly + kNormal[f][1];
+        const int cz = lz + kNormal[f][2];
+        const float local[3] = {
+            vx - (float)(baseX + lx),
+            vy - (float)(baseY + ly),
+            vz - (float)(baseZ + lz),
+        };
+        const int axA = kAxisA[f], axB = kAxisB[f];
+        const int sa = (local[axA] > 0.5f) ? 1 : -1;
+        const int sb = (local[axB] > 0.5f) ? 1 : -1;
+        int oa[3] = { 0, 0, 0 }; oa[axA] = sa;
+        int ob[3] = { 0, 0, 0 }; ob[axB] = sb;
+        const bool s1 = isSolid(cx + oa[0], cy + oa[1], cz + oa[2]);
+        const bool s2 = isSolid(cx + ob[0], cy + ob[1], cz + ob[2]);
+        const bool c  = isSolid(cx + oa[0] + ob[0], cy + oa[1] + ob[1],
+                                cz + oa[2] + ob[2]);
+        const int level = (s1 && s2)
+                              ? 0
+                              : 3 - ((s1 ? 1 : 0) + (s2 ? 1 : 0) + (c ? 1 : 0));
+        return kFaceShade[f] * kAoFactor[level];
     };
 
     for (int lx = 0; lx < kChunkSize; ++lx) {
@@ -125,78 +210,75 @@ inline void buildChunkVertices(const Chunk& chunk, std::vector<float>& out,
 
                     // 邻居在本 chunk 内：直接查
                     // 越界：查邻居边缘层；邻居不存在则视为空气（边缘面照常生成）
-                    const uint8_t nb = (nx >= 0 && nx < kChunkSize &&
-                                        ny >= 0 && ny < kChunkSize &&
-                                        nz >= 0 && nz < kChunkSize)
-                                           ? chunk.get(nx, ny, nz)
-                                           : (neighbors ? neighbors->at(nx, ny, nz)
-                                                        : kBlockAir);
-                    if (nb != kBlockAir) continue;
+                    if (isSolid(nx, ny, nz)) continue;
 
                     const float layer = (float)layerForFace(id, f);
+                    auto L = [&](float vx, float vy, float vz) {
+                        return vertexLight(f, lx, ly, lz, vx, vy, vz);
+                    };
 
                     switch (f) {
                         case 0:   // +Y 顶面
-                            push(fx,     fy + 1, fz,     0.0f, 0.0f, layer);
-                            push(fx,     fy + 1, fz + 1, 0.0f, 1.0f, layer);
-                            push(fx + 1, fy + 1, fz + 1, 1.0f, 1.0f, layer);
+                            push(fx,     fy + 1, fz,     0.0f, 0.0f, layer, L(fx,     fy + 1, fz));
+                            push(fx,     fy + 1, fz + 1, 0.0f, 1.0f, layer, L(fx,     fy + 1, fz + 1));
+                            push(fx + 1, fy + 1, fz + 1, 1.0f, 1.0f, layer, L(fx + 1, fy + 1, fz + 1));
 
-                            push(fx + 1, fy + 1, fz + 1, 1.0f, 1.0f, layer);
-                            push(fx + 1, fy + 1, fz,     1.0f, 0.0f, layer);
-                            push(fx,     fy + 1, fz,     0.0f, 0.0f, layer);
+                            push(fx + 1, fy + 1, fz + 1, 1.0f, 1.0f, layer, L(fx + 1, fy + 1, fz + 1));
+                            push(fx + 1, fy + 1, fz,     1.0f, 0.0f, layer, L(fx + 1, fy + 1, fz));
+                            push(fx,     fy + 1, fz,     0.0f, 0.0f, layer, L(fx,     fy + 1, fz));
                             break;
 
                         case 1:   // -Y 底面
-                            push(fx,     fy, fz,     0.0f, 1.0f, layer);
-                            push(fx + 1, fy, fz,     1.0f, 1.0f, layer);
-                            push(fx + 1, fy, fz + 1, 1.0f, 0.0f, layer);
+                            push(fx,     fy, fz,     0.0f, 1.0f, layer, L(fx,     fy, fz));
+                            push(fx + 1, fy, fz,     1.0f, 1.0f, layer, L(fx + 1, fy, fz));
+                            push(fx + 1, fy, fz + 1, 1.0f, 0.0f, layer, L(fx + 1, fy, fz + 1));
 
-                            push(fx + 1, fy, fz + 1, 1.0f, 0.0f, layer);
-                            push(fx,     fy, fz + 1, 0.0f, 0.0f, layer);
-                            push(fx,     fy, fz,     0.0f, 1.0f, layer);
+                            push(fx + 1, fy, fz + 1, 1.0f, 0.0f, layer, L(fx + 1, fy, fz + 1));
+                            push(fx,     fy, fz + 1, 0.0f, 0.0f, layer, L(fx,     fy, fz + 1));
+                            push(fx,     fy, fz,     0.0f, 1.0f, layer, L(fx,     fy, fz));
                             break;
 
                         case 2:   // +X
                             // 绕序必须是逆时针（从 +X 外面看）。原来顺序反了，
                             // 开启 GL_CULL_FACE 后这个面会被整个剔掉（出现破洞）。
-                            push(fx + 1, fy,     fz + 1, 1.0f, 1.0f, layer);
-                            push(fx + 1, fy,     fz,     0.0f, 1.0f, layer);
-                            push(fx + 1, fy + 1, fz,     0.0f, 0.0f, layer);
+                            push(fx + 1, fy,     fz + 1, 1.0f, 1.0f, layer, L(fx + 1, fy,     fz + 1));
+                            push(fx + 1, fy,     fz,     0.0f, 1.0f, layer, L(fx + 1, fy,     fz));
+                            push(fx + 1, fy + 1, fz,     0.0f, 0.0f, layer, L(fx + 1, fy + 1, fz));
 
-                            push(fx + 1, fy + 1, fz,     0.0f, 0.0f, layer);
-                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer);
-                            push(fx + 1, fy,     fz + 1, 1.0f, 1.0f, layer);
+                            push(fx + 1, fy + 1, fz,     0.0f, 0.0f, layer, L(fx + 1, fy + 1, fz));
+                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer, L(fx + 1, fy + 1, fz + 1));
+                            push(fx + 1, fy,     fz + 1, 1.0f, 1.0f, layer, L(fx + 1, fy,     fz + 1));
                             break;
 
                         case 3:   // -X
                             // 同理，从 -X 外面看必须逆时针
-                            push(fx, fy,     fz,     1.0f, 1.0f, layer);
-                            push(fx, fy,     fz + 1, 0.0f, 1.0f, layer);
-                            push(fx, fy + 1, fz + 1, 0.0f, 0.0f, layer);
+                            push(fx, fy,     fz,     1.0f, 1.0f, layer, L(fx, fy,     fz));
+                            push(fx, fy,     fz + 1, 0.0f, 1.0f, layer, L(fx, fy,     fz + 1));
+                            push(fx, fy + 1, fz + 1, 0.0f, 0.0f, layer, L(fx, fy + 1, fz + 1));
 
-                            push(fx, fy + 1, fz + 1, 0.0f, 0.0f, layer);
-                            push(fx, fy + 1, fz,     1.0f, 0.0f, layer);
-                            push(fx, fy,     fz,     1.0f, 1.0f, layer);
+                            push(fx, fy + 1, fz + 1, 0.0f, 0.0f, layer, L(fx, fy + 1, fz + 1));
+                            push(fx, fy + 1, fz,     1.0f, 0.0f, layer, L(fx, fy + 1, fz));
+                            push(fx, fy,     fz,     1.0f, 1.0f, layer, L(fx, fy,     fz));
                             break;
 
                         case 4:   // +Z
-                            push(fx,     fy,     fz + 1, 0.0f, 1.0f, layer);
-                            push(fx + 1, fy,     fz + 1, 1.0f, 1.0f, layer);
-                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer);
+                            push(fx,     fy,     fz + 1, 0.0f, 1.0f, layer, L(fx,     fy,     fz + 1));
+                            push(fx + 1, fy,     fz + 1, 1.0f, 1.0f, layer, L(fx + 1, fy,     fz + 1));
+                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer, L(fx + 1, fy + 1, fz + 1));
 
-                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer);
-                            push(fx,     fy + 1, fz + 1, 0.0f, 0.0f, layer);
-                            push(fx,     fy,     fz + 1, 0.0f, 1.0f, layer);
+                            push(fx + 1, fy + 1, fz + 1, 1.0f, 0.0f, layer, L(fx + 1, fy + 1, fz + 1));
+                            push(fx,     fy + 1, fz + 1, 0.0f, 0.0f, layer, L(fx,     fy + 1, fz + 1));
+                            push(fx,     fy,     fz + 1, 0.0f, 1.0f, layer, L(fx,     fy,     fz + 1));
                             break;
 
                         default:  // 5 -Z
-                            push(fx + 1, fy,     fz, 0.0f, 1.0f, layer);
-                            push(fx,     fy,     fz, 1.0f, 1.0f, layer);
-                            push(fx,     fy + 1, fz, 1.0f, 0.0f, layer);
+                            push(fx + 1, fy,     fz, 0.0f, 1.0f, layer, L(fx + 1, fy,     fz));
+                            push(fx,     fy,     fz, 1.0f, 1.0f, layer, L(fx,     fy,     fz));
+                            push(fx,     fy + 1, fz, 1.0f, 0.0f, layer, L(fx,     fy + 1, fz));
 
-                            push(fx,     fy + 1, fz, 1.0f, 0.0f, layer);
-                            push(fx + 1, fy + 1, fz, 0.0f, 0.0f, layer);
-                            push(fx + 1, fy,     fz, 0.0f, 1.0f, layer);
+                            push(fx,     fy + 1, fz, 1.0f, 0.0f, layer, L(fx,     fy + 1, fz));
+                            push(fx + 1, fy + 1, fz, 0.0f, 0.0f, layer, L(fx + 1, fy + 1, fz));
+                            push(fx + 1, fy,     fz, 0.0f, 1.0f, layer, L(fx + 1, fy,     fz));
                             break;
                     }
                 }

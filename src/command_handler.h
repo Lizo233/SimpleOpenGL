@@ -120,6 +120,7 @@ public:
         if (cmd.verb == "debugcube")   return cmdDebugCube(raw, id);
         if (cmd.verb == "sfx")         return cmdSfx(raw, id);
         if (cmd.verb == "hud")         return cmdHud(raw, id);
+        if (cmd.verb == "clouds")      return cmdClouds(raw, id);
         if (cmd.verb == "speed")       return cmdSpeed(raw, id);
         if (cmd.verb == "renderdist")  return cmdRenderDist(raw, id);
         if (cmd.verb == "chunks")      return cmdChunks(id);
@@ -633,6 +634,21 @@ private:
     std::string cmdJump(long long id) {
         input_.requestJump();
         return "{\"ok\":true,\"id\":" + std::to_string(id) + "}";
+    }
+
+    // ---------------- clouds：体积云显示开关 ----------------
+    // on=1 开，on=0 关，不传则切换。
+    std::string cmdClouds(const std::string& raw, long long id) {
+        double v = 0.0;
+        bool on;
+        if (jsonFindNumber(raw, "on", v)) {
+            on = (v != 0.0);
+            renderer_.setCloudsEnabled(on);
+        } else {
+            on = renderer_.toggleClouds();
+        }
+        return "{\"ok\":true,\"id\":" + std::to_string(id) +
+               ",\"clouds\":" + (on ? "true" : "false") + "}";
     }
 
     // ---------------- health：查询 / 修改生命值 ----------------

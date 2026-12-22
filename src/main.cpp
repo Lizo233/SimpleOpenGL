@@ -712,6 +712,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
     int  renderDistOverride = 0; // --dist N：临时覆盖渲染距离（诊断用）
     bool profEnabled = false;    // --prof：输出分段帧耗时
     bool cullOff = false;        // --nocull：关视锥剔除（A/B 对照用）
+    bool cloudsOff = false;      // --noclouds：关体积云（A/B 对照 / 低配用）
     float autoTurnDegPerSec = 0.0f;  // --autoturn N：相机自动转，N 度/秒
     bool autoWalk = false;           // --autowalk：一直按住前进
     std::string recordPath;          // --record <path>：逐帧落 CSV，供离线归因
@@ -733,6 +734,8 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
             rawMouse = true;
         } else if (std::strcmp(argv[i], "--nocull") == 0) {
             cullOff = true;
+        } else if (std::strcmp(argv[i], "--noclouds") == 0) {
+            cloudsOff = true;
         } else if (std::strcmp(argv[i], "--prof") == 0) {
             profEnabled = true;
         } else if (std::strcmp(argv[i], "--dist") == 0 && i + 1 < argc) {
@@ -894,6 +897,7 @@ bool crackShotMode = false;  // --crack：普通模式按住左键到半程，�
     renderer.setFpsCap(fpsCap);
     renderer.setProfiling(profEnabled);
     renderer.setCulling(!cullOff);
+    renderer.setCloudsEnabled(!cloudsOff);
     if (!renderer.start(window, kWidth, kHeight)) {
         std::fprintf(stderr, "渲染线程启动失败\n");
         glfwDestroyWindow(window);

@@ -51,7 +51,7 @@ int main() {
     std::vector<float> verts;
     world::buildChunkVertices(chunk, verts);
 
-    const int floatsPerVert = 6;
+    const int floatsPerVert = 7;
     const int vertCount = (int)(verts.size() / floatsPerVert);
     std::printf("  单方块顶点数 = %d（期望 36）\n", vertCount);
     check(vertCount == 36, "单方块应为 36 顶点");
