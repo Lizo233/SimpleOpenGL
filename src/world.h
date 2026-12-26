@@ -451,8 +451,14 @@ private:
                 it->second->dirty.store(true, std::memory_order_relaxed);
             }
         };
-        int dxs[2], dys[2], dzs[2];
+        int dxs[3], dys[3], dzs[3];
         int nx = 0, ny = 0, nz = 0;
+        // 每个轴：0 表示「本 chunk 这一侧」，边缘再加 ±1。
+        // 必须把 0 也放进去，否则只有棱/角（两个以上轴同时贴边）才会
+        // 进入三重循环，单面贴边的方块（最常见的区块边界）一个邻居都标不到。
+        dxs[nx++] = 0;
+        dys[ny++] = 0;
+        dzs[nz++] = 0;
         if (lx == 0)              dxs[nx++] = -1;
         if (lx == kChunkSize - 1) dxs[nx++] =  1;
         if (ly == 0)              dys[ny++] = -1;
@@ -461,8 +467,10 @@ private:
         if (lz == kChunkSize - 1) dzs[nz++] =  1;
         for (int i = 0; i < nx; ++i)
             for (int j = 0; j < ny; ++j)
-                for (int k = 0; k < nz; ++k)
+                for (int k = 0; k < nz; ++k) {
+                    if (dxs[i] == 0 && dys[j] == 0 && dzs[k] == 0) continue;
                     mark(dxs[i], dys[j], dzs[k]);
+                }
     }
 
     // 拷贝 p 周围 27 个 chunk（含自身）的块数据到一个 18³ 的带边壳里，

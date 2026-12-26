@@ -2354,7 +2354,10 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
             world::MeshResult job;
             {
                 std::lock_guard<std::mutex> lk(uploadMutex_);
-                if (uploadMap_.empty()) return;
+                // 队列空了要用 break 而不是 return：后面还有统计重算，
+                // return 会让 totalVertices_/chunkGpuCount_ 停在旧值上
+                // （改方块后最后一次上传刚好把队列清空，统计就永远不更新）。
+                if (uploadMap_.empty()) break;
                 // 玩家编辑过的 chunk 插队到最前：每帧只有 2 个上传预算，
                 // 新加载的几千个 chunk 不能把「刚放下的方块」挤到队尾
                 // （实测要等 Vertices 稳定方块才出现）。

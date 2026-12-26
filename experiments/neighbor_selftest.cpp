@@ -12,6 +12,7 @@
 
 #include "chunk.h"
 #include "chunkmesh.h"
+#include "world.h"
 
 using namespace world;
 
@@ -170,6 +171,55 @@ static void testPartialNeighbor() {
     check(faceCount(v1) == base - 16, "只应剔除与邻居对齐的 16 个面");
 }
 
+// 6. 区块边界改方块 -> 相邻 chunk 必须被标脏
+//    （回归：旧实现的三重循环漏了「0=本侧」，单面贴边时一个邻居都标不到）
+static void testBoundaryEditMarksNeighborDirty() {
+    std::printf("[test] 区块边界改方块 -> 相邻 chunk 被标脏\n");
+    World w;
+    uint8_t a[kChunkVolume] = {}, b[kChunkVolume] = {};
+    a[blockIndex(15, 8, 8)] = kBlockStone;
+    b[blockIndex(0, 8, 8)] = kBlockStone;
+    w.installChunk({0, 0, 0}, a, true, false);
+    w.installChunk({1, 0, 0}, b, true, false);
+
+    auto ca = w.find({0, 0, 0});
+    auto cb = w.find({1, 0, 0});
+    check(ca && cb, "两个 chunk 都应存在");
+    if (!ca || !cb) return;
+    ca->dirty.store(false);
+    cb->dirty.store(false);
+
+    w.setBlockAt(16, 8, 8, kBlockAir);   // 挖掉 B 的 lx=0 边界块
+    check(ca->dirty.load(), "边界挖方块应把 +X 邻居 chunk 标脏");
+    check(cb->dirty.load(), "被挖的 chunk 自身应标脏");
+
+    // 棱上的方块：两个轴贴边，应标到 3 个邻居（面 + 面 + 棱）
+    uint8_t c[kChunkVolume] = {};
+    uint8_t empty[kChunkVolume] = {};
+    c[blockIndex(15, 0, 8)] = kBlockStone;   // (2,0,0) 的 lx=15、ly=0 棱块
+    w.installChunk({2, 0, 0}, c, true, false);
+    w.installChunk({3, 0, 0}, empty, true, false);
+    w.installChunk({2, -1, 0}, empty, true, false);
+    w.installChunk({3, -1, 0}, empty, true, false);
+    auto cc = w.find({2, 0, 0});
+    auto cxp = w.find({3, 0, 0});
+    auto cym = w.find({2, -1, 0});
+    auto cxy = w.find({3, -1, 0});
+    if (cc && cxp && cym && cxy) {
+        cc->dirty.store(false);
+        cxp->dirty.store(false);
+        cym->dirty.store(false);
+        cxy->dirty.store(false);
+        w.setBlockAt(2 * kChunkSize + 15, 0, 8, kBlockAir);
+        check(cc->dirty.load(), "棱块自身标脏");
+        check(cxp->dirty.load(), "棱块 +X 邻居标脏");
+        check(cym->dirty.load(), "棱块 -Y 邻居标脏");
+        check(cxy->dirty.load(), "棱块 +X/-Y 对角邻居标脏");
+    } else {
+        check(false, "棱测试的四个 chunk 应都存在");
+    }
+}
+
 int main() {
     std::printf("=== 跨 chunk 边缘面剔除自检 ===\n\n");
     testNoNeighbor();
@@ -177,6 +227,7 @@ int main() {
     testNeighborAir();
     testDirectionMapping();
     testPartialNeighbor();
+    testBoundaryEditMarksNeighborDirty();
     std::printf("\n=== 结果：%s（失败 %d 项）===\n",
                 g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
