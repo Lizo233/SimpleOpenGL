@@ -128,6 +128,50 @@ int main() {
         check(near(p.fallDistance(), 0.0f), "teleport 后坠落距离清零");
     }
 
+    // 7. 自然回血：非满血每 5 秒 +1；伤害重置计时；死亡不回血
+    {
+        std::printf("[7] 自然回血 5s +1\n");
+        world::World w;
+        makeGround(w);
+        game::Player p;
+        p.spawn(0.0f, 0.0f, 0.0f);
+        const float dt = 1.0f / 60.0f;
+        auto advance = [&](float seconds) {
+            const int n = (int)(seconds / dt + 0.5f);
+            for (int i = 0; i < n; ++i) {
+                game::PlayerInput in;
+                p.update(in, dt, w);
+            }
+        };
+        p.setHealth(10.0f);
+        advance(4.9f);
+        check(near(p.health(), 10.0f), "4.9 秒还没回血");
+        advance(0.2f);
+        check(near(p.health(), 11.0f), "5 秒后 +1");
+        advance(5.0f);
+        check(near(p.health(), 12.0f), "再过 5 秒再 +1");
+
+        // 受伤重置计时：先攒 4 秒，再受伤，再等 4 秒仍不回血
+        p.setHealth(10.0f);
+        advance(4.0f);
+        p.damage(1.0f);
+        check(near(p.health(), 9.0f), "受伤扣 1");
+        advance(4.0f);
+        check(near(p.health(), 9.0f), "受伤后 4 秒不回血");
+        advance(1.1f);
+        check(near(p.health(), 10.0f), "受伤后满 5 秒 +1");
+
+        // 满血不再累计
+        p.setHealth(20.0f);
+        advance(10.0f);
+        check(near(p.health(), 20.0f), "满血不超过上限");
+
+        // 死亡不回血
+        p.setHealth(0.0f);
+        advance(10.0f);
+        check(near(p.health(), 0.0f) && p.dead(), "死亡不回血");
+    }
+
     std::printf("\n%s (fail=%d)\n", g_fail == 0 ? "HEALTH_SELFTEST PASS" : "HEALTH_SELFTEST FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

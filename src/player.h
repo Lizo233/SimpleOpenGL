@@ -40,6 +40,9 @@ inline constexpr float kUnbreakableHardness = 1e8f;
 
 // 生命值。1 HP = 半颗心，20 HP = 10 颗心（与 Minecraft 一致）。
 inline constexpr float kMaxHealth = 20.0f;
+// 自然回血：非满血且存活时，每 5 秒恢复 1 点生命值
+inline constexpr float kRegenInterval = 5.0f;
+inline constexpr float kRegenAmount = 1.0f;
 // 坠落伤害：下落超过 3 格才开始掉血，每多 1 格掉 1 HP。
 inline constexpr float kFallDamageThreshold = 3.0f;
 
@@ -112,6 +115,9 @@ public:
         if (dt <= 0.0f) return;
         // dt 夹紧由调用方负责（main 里已有），这里再兜一层防止异常大位移
         const float step = (dt > 0.1f) ? 0.1f : dt;
+
+        // 自然回血计时：与物理同帧推进，扣血/满血/死亡时清零。
+        updateRegen(step);
 
         // 水平期望速度：只受 yaw 影响，与俯仰无关（贴地行走手感）
         const float yawRad = glm::radians(yaw_);
@@ -259,18 +265,20 @@ public:
         if (h < 0.0f) h = 0.0f;
         if (h > kMaxHealth) h = kMaxHealth;
         health_ = h;
+        regenTimer_ = 0.0f;
     }
     void damage(float amount) {
         if (amount <= 0.0f) return;
         health_ -= amount;
         if (health_ < 0.0f) health_ = 0.0f;
+        regenTimer_ = 0.0f;
     }
     void heal(float amount) {
         if (amount <= 0.0f) return;
         health_ += amount;
         if (health_ > kMaxHealth) health_ = kMaxHealth;
     }
-    void resetHealth() { health_ = kMaxHealth; fallDist_ = 0.0f; lastFallDamage_ = 0.0f; }
+    void resetHealth() { health_ = kMaxHealth; fallDist_ = 0.0f; lastFallDamage_ = 0.0f; regenTimer_ = 0.0f; }
     float moveSpeed() const { return moveSpeed_; }
     void setMoveSpeed(float s) { if (s > 0.0f) moveSpeed_ = s; }
 
@@ -443,6 +451,24 @@ public:
     float lookSensitivity() const { return lookSens_; }
 
 private:
+    // 自然回血：存活且未满血时累计 dt，每满 5 秒恢复 1 点。
+    // 满血 / 死亡 / 刚受伤时计时清零（伤害后要重新等 5 秒）。
+    void updateRegen(float dt) {
+        if (dead() || health_ >= kMaxHealth) {
+            regenTimer_ = 0.0f;
+            return;
+        }
+        regenTimer_ += dt;
+        while (regenTimer_ >= kRegenInterval) {
+            regenTimer_ -= kRegenInterval;
+            heal(kRegenAmount);
+            if (health_ >= kMaxHealth) {
+                regenTimer_ = 0.0f;
+                break;
+            }
+        }
+    }
+
     // 视角更新：鼠标增量 -> yaw/pitch，含夹紧与归一
     void updateLook(float lookDx, float lookDy) {
         yaw_ += lookDx * lookSens_;
@@ -462,6 +488,7 @@ private:
     bool onGround_ = false;
     bool flyMode_ = false;
     float health_ = kMaxHealth;
+    float regenTimer_ = 0.0f;   // 自然回血累计时间（秒）
     float fallDist_ = 0.0f;
     float lastFallDamage_ = 0.0f;
     // 挖掘进度（普通模式按住左键累积）。miningTarget_ 是当前目标方块的哈希，

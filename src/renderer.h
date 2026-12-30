@@ -1683,6 +1683,63 @@ private:
         b.rect(barX, barY, barW * frac, barH, c);
     }
 
+    // 物品图标：方块画成等轴 3D 小立方体（顶面 / +Z / -X 三面可见，
+    // 六面贴图与明暗取自 blocktable，与掉落物/世界里的方块一致）；
+    // 工具不是方块，仍用平面图标。cx, cy 是格子中心，size 是格子边长。
+    void drawItemIcon(hud::Builder& b, float cx, float cy, float size, uint8_t id) {
+        if (id == world::kBlockAir) return;
+        if (!game::isBlockItem(id)) {
+            const int layer = game::itemIconLayer(id);
+            const float ip = size * 0.075f;
+            b.texRect(cx - size * 0.5f + ip, cy - size * 0.5f + ip,
+                      size - ip * 2.0f, size - ip * 2.0f,
+                      0.0f, 0.0f, 1.0f, 1.0f, (float)layer, hud::kWhite);
+            return;
+        }
+
+        // 等轴投影：绕 Y 45°、绕 X 30°（从上往下看），正交投影到屏幕像素。
+        // 屏幕 y 轴向下，所以 y' 取负。
+        const float sc = 0.29f * size;
+        auto project = [&](float x, float y, float z, float& outX, float& outY) {
+            constexpr float kC45 = 0.70710678f;
+            const float x1 = (x + z) * kC45;
+            const float z1 = (-x + z) * kC45;
+            const float y1 = y * 0.8660254f - z1 * 0.5f;
+            outX = cx + x1 * sc;
+            outY = cy - y1 * sc;
+        };
+        struct FaceCorner { float x, y, z, u, v; };
+        struct IconFace {
+            int blockFace;      // 与 chunkmesh faces[] 同序：0 +Y / 3 -X / 4 +Z
+            float shade;
+            FaceCorner c[4];
+        };
+        static constexpr IconFace kFaces[3] = {
+            // +Y 顶面
+            { 0, 1.0f, { { -1, 1, -1, 0, 0 }, { -1, 1,  1, 0, 1 },
+                         {  1, 1,  1, 1, 1 }, {  1, 1, -1, 1, 0 } } },
+            // +Z
+            { 4, 0.8f, { { -1, -1, 1, 0, 1 }, {  1, -1, 1, 1, 1 },
+                         {  1,  1, 1, 1, 0 }, { -1,  1, 1, 0, 0 } } },
+            // -X
+            { 3, 0.6f, { { -1, -1, -1, 1, 1 }, { -1, -1, 1, 0, 1 },
+                         { -1,  1,  1, 0, 0 }, { -1,  1, -1, 1, 0 } } },
+        };
+        for (const IconFace& f : kFaces) {
+            const float layer = (float)world::layerForFace(id, f.blockFace);
+            const hud::Color col(f.shade, f.shade, f.shade, 1.0f);
+            float px[4], py[4];
+            for (int i = 0; i < 4; ++i) {
+                project(f.c[i].x, f.c[i].y, f.c[i].z, px[i], py[i]);
+            }
+            b.texQuad(px[0], py[0], f.c[0].u, f.c[0].v,
+                      px[1], py[1], f.c[1].u, f.c[1].v,
+                      px[2], py[2], f.c[2].u, f.c[2].v,
+                      px[3], py[3], f.c[3].u, f.c[3].v,
+                      layer, col);
+        }
+    }
+
     void drawInventory(int fbw, int fbh) {
         InventoryOverlay st;
         {
@@ -1757,12 +1814,8 @@ private:
 
             const uint8_t blk = st.ids[i];
             if (blk != world::kBlockAir) {
-                const int layer = game::itemIconLayer(blk);
-                const int ip = 3 * scale;
-                b.texRect(sx + (float)ip, sy + (float)ip,
-                          (float)(slot - ip * 2), (float)(slot - ip * 2),
-                          0.0f, 0.0f, 1.0f, 1.0f,
-                          (float)layer, hud::kWhite);
+                drawItemIcon(b, sx + (float)slot * 0.5f, sy + (float)slot * 0.5f,
+                             (float)slot, blk);
             }
             drawDurabilityBar(b, sx, sy, slot, scale, blk, st.durabilities[i]);
             if (sel) {
@@ -1800,12 +1853,7 @@ private:
         if (st.heldId != 0 && st.heldCount != 0) {
             const float ix = st.cursorX - (float)(slot * 0.5);
             const float iy = st.cursorY - (float)(slot * 0.5);
-            const int layer = game::itemIconLayer(st.heldId);
-            const int ip = 3 * scale;
-            b.texRect(ix + (float)ip, iy + (float)ip,
-                      (float)(slot - ip * 2), (float)(slot - ip * 2),
-                      0.0f, 0.0f, 1.0f, 1.0f,
-                      (float)layer, hud::kWhite);
+            drawItemIcon(b, st.cursorX, st.cursorY, (float)slot, st.heldId);
             drawDurabilityBar(b, ix, iy, slot, scale, st.heldId, st.heldDurability);
             char cbuf[8];
             std::snprintf(cbuf, sizeof(cbuf), "%d", (int)st.heldCount);
@@ -1854,7 +1902,6 @@ private:
 
         const int slot = 40 * scale;          // 格子边长
         const int gap  = 2 * scale;           // 格间距
-        const int pad  = 3 * scale;           // 格子内图标四周留白
         const int barW = n * slot + (n - 1) * gap;
         const int barH = slot;
 
@@ -1870,16 +1917,11 @@ private:
             b.rect(sx, y0, (float)slot, (float)slot,
                    sel ? hud::kSlotBg : hud::kPanelBg);
 
-            // 图标：用方块真实贴图。空格（kBlockAir）不画图标，只留底色。
+            // 图标：方块画成 3D 小立方体，工具用平面图标。空格不画。
             const uint8_t blk = st.hotbarBlocks[i];
             if (blk != world::kBlockAir) {
-                // 图标取「侧面」贴图，因为侧面对方块最有辨识度：
-                // 草方块侧面有草+土两层，一眼能和泥土区分开。
-                const int layer = game::itemIconLayer(blk);   // 方块取 +X 侧面，工具取图标层
-                b.texRect(sx + pad, y0 + pad,
-                          (float)(slot - pad * 2), (float)(slot - pad * 2),
-                          0.0f, 0.0f, 1.0f, 1.0f,
-                          (float)layer, hud::kWhite);
+                drawItemIcon(b, sx + (float)slot * 0.5f, y0 + (float)slot * 0.5f,
+                             (float)slot, blk);
             }
             drawDurabilityBar(b, sx, y0, slot, scale, blk, st.hotbarDurability[i]);
 
@@ -1930,7 +1972,10 @@ private:
                 "0011100",
                 "0001000",
             };
-            const float cell = (float)scale;
+            // 原来的 cell = scale 时心只有 7×6 逻辑像素，1080p 下约 14×12 像素，
+            // 在 80px 的快捷栏格子旁边几乎看不清；放大到 2 倍（约 28×24 像素），
+            // 3 倍又偏大，取 2 倍与快捷栏比例协调。
+            const float cell = 2.0f * (float)scale;
             const float hw = 7.0f * cell;
             const float hh = 6.0f * cell;
             const float gapH = 2.0f * cell;
@@ -2544,7 +2589,11 @@ private:    // 渲染线程调用：从队列取出若干块并上传（每帧�
             };
             const float x0 = -h, x1 = h, y0 = -h, y1 = h, z0 = -h, z1 = h;
             for (int f = 0; f < 6; ++f) {
-            const float layer = (float)game::itemIconLayer(d.id);
+                // 方块掉落物按方块自身的六面贴图渲染（草方块：顶草、底土、侧面草边）；
+                // 工具不是方块，六个面仍用图标层。
+                const float layer = (float)(game::isTool(d.id)
+                                                ? game::itemIconLayer(d.id)
+                                                : world::layerForFace(d.id, f));
                 switch (f) {
                     case 0:
                         push(x0, y1, z0, 0.0f, 0.0f, layer);

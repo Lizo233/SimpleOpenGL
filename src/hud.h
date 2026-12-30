@@ -115,6 +115,23 @@ public:
         push(x,  y,  u0, v0);  push(x1, y1, u1, v1);  push(x,  y1, u0, v1);
     }
 
+    // 任意四边形（四个角各带自己的 uv），用于 3D 方块图标的等轴投影面。
+    // 顶点顺序按「环绕」给出，拆成两个三角形。
+    void texQuad(float x0, float y0, float u0, float v0,
+                 float x1, float y1, float u1, float v1,
+                 float x2, float y2, float u2, float v2,
+                 float x3, float y3, float u3, float v3,
+                 float layer, const Color& c) {
+        auto push = [&](float px, float py, float u, float v) {
+            v_.push_back(px); v_.push_back(py);
+            v_.push_back(c.r); v_.push_back(c.g); v_.push_back(c.b); v_.push_back(c.a);
+            v_.push_back(u); v_.push_back(v);
+            v_.push_back(layer);
+        };
+        push(x0, y0, u0, v0); push(x1, y1, u1, v1); push(x2, y2, u2, v2);
+        push(x0, y0, u0, v0); push(x2, y2, u2, v2); push(x3, y3, u3, v3);
+    }
+
     // 描边（四条细边，避免用线框模式——线宽在不同驱动上不一致）
     void border(float x, float y, float w, float h, float t, const Color& c) {
         rect(x, y, w, t, c);                 // 上
